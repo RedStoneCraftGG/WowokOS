@@ -286,26 +286,25 @@ punya controller. Hasil: `controller_i8042 = tidak ada`,
    atas 2560×1600 dipotong di pojok kiri atas.
 9. **UART MMIO** mengasumsikan register 8-bit stride 1; varian stride 32-bit
    belum didukung.
-10. **Belum ada input.** Keyboard baru di N6, sehingga terminal hanya keluaran.
-11. **Font berasal dari GNU Unifont** (GPLv2+ dengan font embedding exception /
+10. **Font berasal dari GNU Unifont** (GPLv2+ dengan font embedding exception /
     OFL 1.1); lihat README bagian lisensi font.
-12. **Reproducibility** terikat pada toolchain dan konfigurasi QEMU yang
+11. **Reproducibility** terikat pada toolchain dan konfigurasi QEMU yang
     tercatat di atas.
-13. **Checksum RSDP dan setiap tabel ACPI divalidasi**, tetapi isi MADT/FADT
+12. **Checksum RSDP dan setiap tabel ACPI divalidasi**, tetapi isi MADT/FADT
     belum dipakai.
-14. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
+13. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
     manager.
-15. **Interrupt global belum pernah diaktifkan.** Tidak ada `sti`, timer,
+14. **Interrupt global belum pernah diaktifkan.** Tidak ada `sti`, timer,
     LAPIC, atau PIC. Vektor 32–255 menunjuk satu stub "tak terduga".
-16. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
-17. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
-18. **Fitur CPU yang mengubah semantik memori** (NX per-halaman, `CR0.WP`,
+15. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
+16. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
+17. **Fitur CPU yang mengubah semantik memori** (NX per-halaman, `CR0.WP`,
     SMEP, SMAP, PCID) belum diaktifkan; lihat tabel penundaan di README.
-19. **Keyboard hanya PS/2 lewat i8042.** Perangkat USB-only butuh xHCI + HID.
+18. **Keyboard hanya PS/2 lewat i8042.** Perangkat USB-only butuh xHCI + HID.
     Jalur "tanpa controller" hanya diverifikasi lewat build simulasi.
-20. **Kursor selalu di akhir baris.** Panah kiri/kanan, Insert/Delete, dan key
+19. **Kursor selalu di akhir baris.** Panah kiri/kanan, Insert/Delete, dan key
     repeat belum ada. Tab hanya melengkapi nama perintah.
-21. **Tidak ada input dari serial**; konsol serial tetap keluaran saja.
+20. **Tidak ada input dari serial**; konsol serial tetap keluaran saja.
 
 ## Yang belum diuji (dan tidak diklaim)
 
