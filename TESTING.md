@@ -328,7 +328,82 @@ kembali ke nilai awal.
 - Bitmap 512 KiB menambah `.bss` kernel menjadi ~617 KiB. Image masih di bawah
   2 MiB sehingga tetap tercakup satu 2 MiB page dari loader.
 
-## Keterbatasan yang diketahui (status N1–N7.1)
+## N7.2 — kernel-owned paging
+
+### Unit test host
+
+```
+ok  23 lulus, 0 gagal (page table)
+```
+
+| Area | Cakupan |
+|---|---|
+| indeks | PML4/PDPT/PD/PT index untuk higher-half dan framebuffer |
+| walk 2 MiB | offset VA ditambahkan ke basis fisik halaman besar |
+| walk 4 KiB | halaman 4 KiB, termasuk alamat yang belum dipetakan |
+| pemetaan hilang | PDPT tidak ada, PML4 tidak ada, root NULL |
+| collect | 6 halaman teridentifikasi, kapasitas kecil tidak overflow |
+| dedupe | page directory yang dirujuk dua kali hanya dihitung sekali |
+
+### QEMU
+
+```
+-- vmm --
+  vmm_old_cr3 = 0x000000001e52f000
+  vmm_new_cr3 = 0x0000000000100000
+  vmm_table_pages = 12
+  vmm_kernel_pages = 1
+  vmm_fb_pages = 2
+  vmm_identity_kept = 1
+  vmm_identity_bytes = 8589934592
+  vmm_switched = 1
+  vmm_loader_tables = 12
+  vmm_loader_tables_freed = 0
+```
+
+Assert CI memeriksa: CR3 berubah, identity dipertahankan, 12 halaman tabel,
+`loader_tables_freed = 0`, dan baris verifikasi pasca-migrasi.
+
+### Fault injection setelah migrasi
+
+`-DWOS_FAULT_VMM_UNMAP` mengakses `0xFFFFFFFF90000000` — VA di jendela
+higher-half yang sengaja tidak dipetakan — setelah CR3 berpindah.
+
+```
+  vmm_switched = 1
+==== EXCEPTION ====
+  vector   = 0x0e  #PF Page Fault
+  decode   = P=0 W=1 U=0 RSVD=0 I=0
+  rip = 0xffffffff8000033c
+  cr2 = 0xffffffff90000000
+```
+
+Exit 65, `BOOTOK` tidak tercetak, dan dump lengkap — membuktikan exception
+handler N5 tetap berfungsi pada page table baru.
+
+### Akar masalah yang ditemukan di N7.2
+
+Migrasi gagal total pada percobaan pertama: `PML4[0]` tidak pernah tertulis,
+sehingga identity mapping hilang dan validasi BootInfo gagal.
+
+Penyebabnya **undefined behavior di makro**, bukan di logika paging:
+
+```c
+#define PML4_INDEX(va) (((va) >> 39) & 0x1FF)
+...
+pt_set(pml4, PML4_INDEX(0), ...);   /* 0 adalah int, digeser 39 bit */
+```
+
+`(int)0 >> 39` adalah UB di C. Clang memanfaatkannya dan membuang penulisan
+tersebut; disassembly menunjukkan `movq %rax, (%rax)` — alamat dan nilai
+berasal dari register yang sama. Perbaikannya: cast eksplisit ke `uint64_t`
+di dalam makro. Setelah itu migrasi berhasil pada percobaan berikutnya.
+
+Pelajaran: makro yang menggeser bit harus selalu memaksa tipe 64-bit, dan
+kegagalan aneh pada kode yang "jelas benar" layak diperiksa di level
+disassembly sebelum menuduh perangkat keras.
+
+## Keterbatasan yang diketahui (status N1–N7.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -336,8 +411,9 @@ kembali ke nilai awal.
    besar atau alokasi di atas 8 GiB ditolak dengan pesan fatal, bukan ditangani.
 3. **Framebuffer dipetakan UC (PCD)**, bukan write-combining. WC memerlukan
    konfigurasi PAT yang belum ada.
-4. **Page table loader** masih ditandai `WOS_MEM_LOADER` dan sengaja
-   diperlakukan reserved oleh PMM sampai CR3 dimigrasikan di N7.2.
+4. **Page table loader** sudah tidak dipakai setelah migrasi CR3, tetapi
+   **belum dibebaskan**: ditandai `WOS_MEM_LOADER` (reserved) dan belum ada
+   jalur reclaim yang terverifikasi. 12 halaman (~48 KiB) tetap tertahan.
 5. **Belum ada initrd.** Field `initrd_*` selalu nol, flag tidak diset.
 6. **Runtime services tidak dipakai** dan tidak dipetakan. Tidak ada
    `SetVirtualAddressMap`.
@@ -370,6 +446,9 @@ kembali ke nilai awal.
 21. **PMM hanya mengelola sampai 8 GiB** dan hanya `WOS_MEM_USABLE`. RAM di
     atas 8 GiB belum didukung dan tidak diklaim.
 22. **Belum ada heap.** Alokasi masih per halaman; slab/kmalloc baru di N7.4.
+23. **Identity mapping 0–8 GiB masih aktif.** Penghapusannya butuh pemetaan
+    ulang BootInfo/memmap/ACPI ke higher-half lebih dulu.
+24. **NX per halaman, `CR0.WP`, SMEP, SMAP, PCID belum diaktifkan** — N7.3.
 
 ## Yang belum diuji (dan tidak diklaim)
 

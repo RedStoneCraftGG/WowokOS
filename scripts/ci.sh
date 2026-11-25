@@ -126,17 +126,31 @@ grep -q "pmm_allocated_pages = 0" "$NORM" || fail "PMM menyisakan halaman teralo
 grep -q "self-test alokasi/free/double-free lulus" "$NORM" || fail "self-test PMM tidak lulus"
 ok "PMM: statistik dilaporkan, allocated kembali 0 setelah self-test"
 
+grep -q "vmm_switched = 1" "$NORM" || fail "CR3 tidak berpindah"
+grep -q "vmm_identity_kept = 1" "$NORM" || fail "identity mapping tidak dipertahankan"
+grep -q "vmm_table_pages = 12" "$NORM" || fail "jumlah halaman page table tidak sesuai"
+grep -q "vmm_loader_tables_freed = 0" "$NORM" || fail "page table loader dibebaskan terlalu awal"
+old_cr3=$(grep -o 'vmm_old_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
+new_cr3=$(grep -o 'vmm_new_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
+[ -n "$old_cr3" ] && [ -n "$new_cr3" ] || fail "CR3 tidak dilaporkan"
+[ "$old_cr3" != "$new_cr3" ] || fail "CR3 tidak berubah setelah migrasi"
+ok "CR3 berpindah dari loader ($old_cr3) ke kernel ($new_cr3)"
+
+grep -q "CR3 berpindah ke page table kernel; akses terverifikasi" "$NORM" \
+    || fail "verifikasi pasca-migrasi tidak tercatat"
+ok "akses kernel, BootInfo, memmap, framebuffer, serial terverifikasi setelah migrasi"
+
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")
-l_map=$(line_of "usable_bytes" "$NORM")
+l_map=$(line_of "^  usable_bytes" "$NORM")
 l_ok=$(line_of '^BOOTOK$' "$NORM")
 
 [ -n "$l_valid" ] && [ -n "$l_hh" ] && [ -n "$l_map" ] && [ -n "$l_ok" ] || fail "penanda tidak lengkap"
 [ "$l_valid" -lt "$l_ok" ] || fail "BOOTOK dicetak sebelum validasi BootInfo (baris $l_valid vs $l_ok)"
 [ "$l_hh" -lt "$l_ok" ]    || fail "BOOTOK dicetak sebelum bukti higher-half (baris $l_hh vs $l_ok)"
 [ "$l_map" -lt "$l_ok" ]   || fail "BOOTOK dicetak sebelum memory map dikonsumsi (baris $l_map vs $l_ok)"
-ok "urutan: validasi($l_valid) < higher-half($l_hh) < memmap($l_map) < BOOTOK($l_ok)"
+ok "urutan: validasi($l_valid), higher-half($l_hh), memmap($l_map) semuanya sebelum BOOTOK($l_ok)"
 
 # ---------------------------------------------------------------- #
 step "boot dengan CPU kaya fitur (-cpu max)"
@@ -216,6 +230,11 @@ fault_case() {
 fault_case "ud" "WOS_FAULT_UD" "0x06" "#UD Invalid Opcode"
 fault_case "gp" "WOS_FAULT_GP" "0x0d" "error    = 0x0000000000000030"
 fault_case "pf" "WOS_FAULT_PF" "0x0e" "cr2 = 0x0000010000000000"
+
+fault_case "vmm-unmap" "WOS_FAULT_VMM_UNMAP" "0x0e" "cr2 = 0xffffffff90000000"
+grep -q "vmm_switched = 1" "$CI/serial-vmm-unmap.norm" \
+    || fail "vmm-unmap: migrasi CR3 belum terjadi sebelum fault"
+ok "vmm-unmap: #PF terjadi setelah migrasi CR3 dan memuat CR2"
 
 # ---------------------------------------------------------------- #
 step "keyboard tidak tersedia (platform tanpa i8042)"

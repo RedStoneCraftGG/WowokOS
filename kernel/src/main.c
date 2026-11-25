@@ -16,6 +16,7 @@
 #include "wos/input.h"
 #include "wos/log.h"
 #include "wos/mem.h"
+#include "wos/vmm.h"
 #include "wos/panic.h"
 #include "wos/shell.h"
 #include "wos/terminal.h"
@@ -24,6 +25,7 @@ extern uint8_t __kernel_start[];
 extern uint8_t __kernel_end[];
 
 static wos_cpu_t g_cpu;
+static vmm_state_t g_vmm;
 
 #if defined(WOS_FAULT_UD) || defined(WOS_FAULT_GP) || defined(WOS_FAULT_PF)
 /* Fault injection untuk CI. Dijalankan SEBELUM milestone boot ditandai,
@@ -200,6 +202,25 @@ void kernel_main(const wos_bootinfo_t *bi)
         kpanic("pmm self-test gagal");
     klog(WOS_LOG_INFO, "PMM siap; self-test alokasi/free/double-free lulus");
     mem_dump();
+
+    /* --- N7.2: kernel-owned paging --- */
+    if (!vmm_build(&g_vmm, (pmm_t *)mem_pmm(), bi))
+        kpanic("VMM gagal membangun page table");
+    if (!vmm_validate(&g_vmm, (pmm_t *)mem_pmm(), bi))
+        kpanic("page table baru tidak valid sebelum CR3 switch");
+    klog(WOS_LOG_INFO, "page table kernel tervalidasi; memindahkan CR3");
+    vmm_switch(&g_vmm);
+    if (!vmm_post_check(&g_vmm, bi))
+        kpanic("akses gagal setelah CR3 switch");
+    klog(WOS_LOG_INFO, "CR3 berpindah ke page table kernel; akses terverifikasi");
+    vmm_dump(&g_vmm);
+
+#ifdef WOS_FAULT_VMM_UNMAP
+    /* Uji negatif: VA di jendela higher-half yang sengaja tidak dipetakan.
+     * Membuktikan #PF setelah migrasi tetap menghasilkan dump diagnostik. */
+    klog(WOS_LOG_WARN, "fault injection: akses VA yang sengaja tidak dipetakan");
+    *(volatile uint64_t *)(uintptr_t)0xFFFFFFFF90000000ULL = 1;
+#endif
 
     /* --- N6: keyboard dan input (polling, IRQ1 tetap nonaktif) --- */
     int kb_ok = input_init();

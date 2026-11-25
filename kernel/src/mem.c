@@ -44,7 +44,6 @@ void mem_dump(void)
     kprintf_kv("pmm_allocated_pages", g_pmm.allocated_pages);
     kprintf_kv("pmm_free_pages", g_pmm.free_pages);
     kprintf_kv("pmm_usable_bytes", g_pmm.usable_pages * WOS_PAGE_SIZE);
-    kprintf_kv("pmm_usable_bytes", g_pmm.usable_pages * WOS_PAGE_SIZE);
     kprintf_kv("pmm_limit_bytes", g_pmm.limit_bytes);
     kprintf_kv("pmm_map_bytes", g_pmm.map_bytes);
 }

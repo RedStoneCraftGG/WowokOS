@@ -42,6 +42,8 @@ linein.h       editor baris: backspace, tab, riwayat
 shell.h        dispatch perintah
 pmm.h          page allocator fisik (bitmap 2 bit/halaman)
 mem.h          glue PMM tingkat kernel
+paging.h       walker page table 4-level + collect tabel
+vmm.h          page table milik kernel + migrasi CR3
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -71,12 +73,14 @@ linein.c     editor baris + riwayat + completion
 shell.c      perintah help/echo/clear/cpu/mem/hist/version
 pmm.c        bitmap allocator: alloc/contig/free + deteksi double-free (murni)
 mem.c        bitmap statis 512 KiB, self-test PMM
+paging.c     walker page table (murni, dapat diuji host)
+vmm.c        bangun/validasi/migrasi page table kernel
 string.c     runtime freestanding
 ```
 
 **Loader** (`loader/`): `efi.h`, `loader.c`, `trampoline.S`
 **Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`,
-`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`
+`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`, `test_paging.c`
 **Alat** (`tools/`): `genfont.py`, `screenshot.py`, `keytest.py`
 **Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`,
 `input-test.sh`
@@ -143,6 +147,8 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Parsing memory map BootInfo | `pmm_init()` menerima array `wos_memdesc_t` |
 | Reserved region dikecualikan | hanya `WOS_MEM_USABLE` yang allocatable; <1 MiB selalu reserved |
 | Statistik halaman | total/usable/reserved/allocated/free di `pmm_t` |
+| Page table milik kernel | `vmm_build()` dari halaman PMM, tercatat ALLOCATED |
+| Migrasi CR3 aman | validasi sebelum switch, verifikasi sesudahnya |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -204,6 +210,39 @@ Alokasi memakai **next-fit** agar `free` diikuti `alloc` mengembalikan halaman
 yang sama, dan `alloc_contig` mencari rentang berurutan tanpa melewati batas
 region.
 
+## N7.2: kernel-owned paging
+
+Kernel membangun page table sendiri dari halaman PMM lalu memigrasikan CR3.
+
+| Isi page table baru | Jumlah halaman |
+|---|---|
+| PML4 | 1 |
+| PDPT identitas + 8 page directory (0–8 GiB) | 9 |
+| PDPT higher-half + PD kernel/framebuffer | 2 |
+| **Total** | **12** |
+
+**Identity mapping 0–8 GiB sengaja DIPERTAHANKAN.** Alasannya teknis, bukan
+kemalasan: BootInfo, memory map, dan RSDP masih diakses lewat alamat fisik,
+dan halaman page table baru sendiri juga harus tetap dapat ditulis selama
+konstruksi. Menghapusnya sekarang berarti memutus jalur yang masih dipakai.
+
+Prosedur migrasi:
+
+1. `vmm_build()` — alokasikan 12 halaman dari PMM, isi pemetaan.
+2. `vmm_validate()` — **sebelum** CR3 dipindahkan: entry kernel, stack saat
+   ini, BootInfo, memory map, RSDP, framebuffer, satu contoh identity, dan
+   bahwa ke-12 halaman tabel benar-benar berstatus `ALLOCATED` di PMM.
+3. `vmm_switch()` — satu instruksi `mov cr3`.
+4. `vmm_post_check()` — CR3 baru, tulis/baca variabel kernel, baca BootInfo,
+   baca memory map, sentuh satu piksel framebuffer.
+
+**Page table loader: 12 halaman teridentifikasi, TIDAK dibebaskan.**
+Halaman itu ditandai `WOS_MEM_LOADER` sehingga PMM memperlakukannya sebagai
+reserved; tidak ada jalur reclaim yang terverifikasi di tahap ini, dan
+membebaskannya akan melemahkan invarian "reserved tidak pernah dialokasikan"
+yang dibangun di N7.1. Identifikasi dilakukan dengan menelusuri CR3 lama
+sebelum migrasi.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -231,8 +270,8 @@ region.
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.2)
+## Langkah berikutnya (N7.3)
 
-Kernel membangun page table sendiri, mempertahankan higher-half, framebuffer,
-dan stack, lalu memigrasikan CR3 dengan prosedur aman. Page table loader baru
-dibebaskan setelah migrasi terbukti berhasil.
+NX per halaman, `CR0.WP`, validasi mapping read-only dan non-executable, serta
+fault injection untuk pelanggaran permission. Setelah itu N7.4 (heap) dan
+N7.5 (interrupt foundation).

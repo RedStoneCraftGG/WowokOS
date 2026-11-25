@@ -1,0 +1,172 @@
+/*
+ * WowokOS Next - unit test walker page table (N7.2)
+ *
+ * Membangun tabel 4-level palsu di memori host lalu memverifikasi
+ * paging_walk dan paging_collect_tables. Entri berisi pointer memori biasa;
+ * di kernel entri berisi alamat fisik yang identik dengan virtual selama
+ * identity mapping aktif, sehingga kode yang sama berlaku.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wos/paging.h"
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (cond) {                                                     \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);     \
+        }                                                               \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                  \
+    do {                                                                \
+        unsigned long long _a = (unsigned long long)(a);                \
+        unsigned long long _b = (unsigned long long)(b);                \
+        if (_a == _b) {                                                 \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s == %s (0x%llx != 0x%llx)\n",        \
+                   __FILE__, __LINE__, #a, #b, _a, _b);                 \
+        }                                                               \
+    } while (0)
+
+static uint64_t g_pml4[512] __attribute__((aligned(4096)));
+static uint64_t g_pdpt_low[512] __attribute__((aligned(4096)));
+static uint64_t g_pd_low[512] __attribute__((aligned(4096)));
+static uint64_t g_pt[512] __attribute__((aligned(4096)));
+static uint64_t g_pdpt_high[512] __attribute__((aligned(4096)));
+static uint64_t g_pd_high[512] __attribute__((aligned(4096)));
+
+static uint64_t ptr(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
+static void build_tables(void)
+{
+    memset(g_pml4, 0, sizeof(g_pml4));
+    memset(g_pdpt_low, 0, sizeof(g_pdpt_low));
+    memset(g_pd_low, 0, sizeof(g_pd_low));
+    memset(g_pt, 0, sizeof(g_pt));
+    memset(g_pdpt_high, 0, sizeof(g_pdpt_high));
+    memset(g_pd_high, 0, sizeof(g_pd_high));
+
+    /* Identity 0..2 MiB lewat satu 2 MiB page */
+    g_pml4[0] = ptr(g_pdpt_low) | PTE_P | PTE_RW;
+    g_pdpt_low[0] = ptr(g_pd_low) | PTE_P | PTE_RW;
+    g_pd_low[0] = 0x00000000ULL | PTE_P | PTE_RW | PTE_PS;
+
+    /* VA 0x200000..0x201000 lewat 4 KiB page -> 0x300000 */
+    g_pd_low[1] = ptr(g_pt) | PTE_P | PTE_RW;
+    g_pt[0] = 0x300000ULL | PTE_P | PTE_RW;
+
+    /* Higher-half: 0xFFFFFFFF80000000 -> 0x200000 (2 MiB page) */
+    g_pml4[PML4_INDEX(0xFFFFFFFF80000000ULL)] = ptr(g_pdpt_high) | PTE_P | PTE_RW;
+    g_pdpt_high[PDPT_INDEX(0xFFFFFFFF80000000ULL)] = ptr(g_pd_high) | PTE_P | PTE_RW;
+    g_pd_high[0] = 0x200000ULL | PTE_P | PTE_RW | PTE_PS;
+}
+
+static void test_indices(void)
+{
+    printf("[indeks]\n");
+    CHECK_EQ(PML4_INDEX(0xFFFFFFFF80000000ULL), 511);
+    CHECK_EQ(PDPT_INDEX(0xFFFFFFFF80000000ULL), 510);
+    CHECK_EQ(PD_INDEX(0xFFFFFFFF80000000ULL), 0);
+    CHECK_EQ(PD_INDEX(0xFFFFFFFFA0000000ULL), 256);
+    CHECK_EQ(PT_INDEX(0x1234), 1);
+}
+
+static void test_walk_2m(void)
+{
+    printf("[walk halaman 2 MiB]\n");
+    CHECK_EQ(paging_walk(g_pml4, 0x00000000ULL), 0x00000000ULL);
+    CHECK_EQ(paging_walk(g_pml4, 0x00123456ULL), 0x00123456ULL);
+    CHECK_EQ(paging_walk(g_pml4, 0x001FFFFFULL), 0x001FFFFFULL);
+    CHECK_EQ(paging_walk(g_pml4, 0xFFFFFFFF80000000ULL), 0x200000ULL);
+    /* 2 MiB page: offset VA 0x123456 ditambahkan ke basis fisik 0x200000 */
+    CHECK_EQ(paging_walk(g_pml4, 0xFFFFFFFF80123456ULL), 0x323456ULL);
+}
+
+static void test_walk_4k(void)
+{
+    printf("[walk halaman 4 KiB]\n");
+    CHECK_EQ(paging_walk(g_pml4, 0x200000ULL), 0x300000ULL);
+    CHECK_EQ(paging_walk(g_pml4, 0x200FFFULL), 0x300FFFULL);
+    /* halaman berikutnya belum dipetakan */
+    CHECK_EQ(paging_walk(g_pml4, 0x201000ULL), 0);
+}
+
+static void test_walk_missing(void)
+{
+    printf("[pemetaan yang tidak ada]\n");
+    /* PDPT[1] tidak ada */
+    CHECK_EQ(paging_walk(g_pml4, 0x40000000ULL), 0);
+    /* PML4[1] tidak ada */
+    CHECK_EQ(paging_walk(g_pml4, 0x8000000000ULL), 0);
+    /* VA yang sengaja tidak dipetakan di higher-half */
+    CHECK_EQ(paging_walk(g_pml4, 0xFFFFFFFF90000000ULL), 0);
+    /* root NULL */
+    CHECK_EQ(paging_walk(0, 0x1000ULL), 0);
+}
+
+static void test_collect(void)
+{
+    printf("[collect page table]\n");
+    uint64_t out[16];
+    uint64_t n = paging_collect_tables(g_pml4, out, 16);
+    /* pml4, pdpt_low, pd_low, pt, pdpt_high, pd_high */
+    CHECK_EQ(n, 6);
+
+    int has_pml4 = 0, has_pt = 0;
+    for (uint64_t i = 0; i < n && i < 16; i++) {
+        if (out[i] == ptr(g_pml4))
+            has_pml4 = 1;
+        if (out[i] == ptr(g_pt))
+            has_pt = 1;
+    }
+    CHECK(has_pml4);
+    CHECK(has_pt);
+
+    /* kapasitas lebih kecil: jumlah tetap dilaporkan, penulisan dibatasi */
+    uint64_t small[2];
+    CHECK_EQ(paging_collect_tables(g_pml4, small, 2), 6);
+
+    /* root NULL */
+    CHECK_EQ(paging_collect_tables(0, out, 16), 0);
+}
+
+static void test_dedupe(void)
+{
+    printf("[dedupe tabel yang dipakai ulang]\n");
+    build_tables();
+    /* dua entri PDPT menunjuk page directory yang sama */
+    g_pdpt_low[1] = ptr(g_pd_low) | PTE_P | PTE_RW;
+    uint64_t out[16];
+    uint64_t n = paging_collect_tables(g_pml4, out, 16);
+    CHECK_EQ(n, 6); /* tetap 6, bukan 7 */
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("WowokOS Next - unit test page table\n\n");
+
+    build_tables();
+    test_indices();
+    test_walk_2m();
+    test_walk_4k();
+    test_walk_missing();
+    test_collect();
+    test_dedupe();
+
+    printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
