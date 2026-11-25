@@ -21,7 +21,8 @@ mkdir -p "$RUN"
 cp "$VARS_SRC" "$RUN/vars.fd"
 
 echo "== build tanpa hook exit =="
-WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1
+WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 WOS_EXTRA_KERNEL_CFLAGS="${WOS_SHOT_CFLAGS:-}" \
+    bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1
 
 echo "== boot + screendump =="
 python "$ROOT/tools/screenshot.py" \
@@ -30,6 +31,7 @@ python "$ROOT/tools/screenshot.py" \
     --vars "$(w "$RUN/vars.fd")" \
     --esp "$(w "$ROOT/build/esp")" \
     --serial "$(w "$RUN/serial.log")" \
+    --marker "${WOS_SHOT_MARKER:-BOOTOK}" \
     --out "$(w "$RUN/screen.ppm")" \
     --png "$(w "$RUN/screen.png")"
 

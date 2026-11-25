@@ -60,6 +60,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-render.log") (renderer/terminal)
     || { cat "$CI/test-acpi.log"; fail "unit test ACPI gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-acpi.log") (ACPI/SPCR)"
 
+"$ROOT/build/test_exception.exe" > "$CI/test-exception.log" 2>&1 \
+    || { cat "$CI/test-exception.log"; fail "unit test dump exception gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-exception.log") (dump exception)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -92,6 +96,19 @@ ok "DescriptorSize asli dipertahankan"
 grep -q "pixel_format = bgr-reserved-8bit" "$NORM" || fail "format piksel GOP tidak terbaca"
 ok "format piksel GOP terbaca"
 
+grep -q "GDT 64-bit + TSS terpasang" "$NORM" || fail "GDT/TSS tidak terpasang"
+grep -q "IDT 256 entri terpasang" "$NORM" || fail "IDT tidak terpasang"
+grep -q "interrupt global tetap nonaktif" "$NORM" || fail "status interrupt tidak dilaporkan"
+ok "GDT, TSS, dan IDT terpasang; IF tetap 0"
+
+grep -q "vendor = " "$NORM" || fail "vendor CPU tidak terdeteksi"
+grep -q "terdeteksi =" "$NORM" || fail "daftar fitur terdeteksi tidak dicetak"
+grep -q "belum aktif =" "$NORM" || fail "daftar fitur belum aktif tidak dicetak"
+ok "CPUID terdeteksi dan fitur dilaporkan"
+
+if grep -q '^\[debug\]' "$NORM"; then fail "pesan DEBUG lolos pada level INFO"; fi
+ok "filter level log bekerja (tidak ada DEBUG pada INFO)"
+
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")
 l_map=$(line_of "usable_bytes" "$NORM")
@@ -102,6 +119,20 @@ l_ok=$(line_of '^BOOTOK$' "$NORM")
 [ "$l_hh" -lt "$l_ok" ]    || fail "BOOTOK dicetak sebelum bukti higher-half (baris $l_hh vs $l_ok)"
 [ "$l_map" -lt "$l_ok" ]   || fail "BOOTOK dicetak sebelum memory map dikonsumsi (baris $l_map vs $l_ok)"
 ok "urutan: validasi($l_valid) < higher-half($l_hh) < memmap($l_map) < BOOTOK($l_ok)"
+
+# ---------------------------------------------------------------- #
+step "boot dengan CPU kaya fitur (-cpu max)"
+MLOG="$CI/serial-cpumax.log"
+MNORM="$CI/serial-cpumax.norm"
+boot "$MLOG" -cpu max
+mrc=$?
+sed 's/\r$//' "$MLOG" > "$MNORM"
+[ "$mrc" -eq 33 ] || fail "cpu-max: exit code $mrc, bukan 33"
+grep -q '^BOOTOK$' "$MNORM" || fail "cpu-max: BOOTOK tidak muncul"
+grep -q "belum aktif =.*smep" "$MNORM" || fail "cpu-max: smep tidak terdeteksi"
+grep -q "belum aktif =.*smap" "$MNORM" || fail "cpu-max: smap tidak terdeteksi"
+grep -q "belum aktif =.*la57" "$MNORM" || fail "cpu-max: la57 tidak terdeteksi"
+ok "cpu-max: SMEP/SMAP/LA57 terdeteksi dan dilaporkan belum aktif"
 
 # ---------------------------------------------------------------- #
 step "boot headless (tanpa GOP)"
@@ -135,6 +166,38 @@ grep -q "\[PANIC\] magic BootInfo tidak cocok" "$NNORM" || fail "panic yang diha
 ok "panic tepat pada pelanggaran magic"
 if grep -q '^BOOTOK$' "$NNORM"; then fail "BOOTOK tetap tercetak walau BootInfo rusak"; fi
 ok "BOOTOK tidak tercetak saat BootInfo rusak"
+
+
+# ---------------------------------------------------------------- #
+fault_case() {
+    local name="$1" macro="$2" vec="$3" extra="$4"
+    step "fault injection: $name"
+
+    WOS_EXTRA_KERNEL_CFLAGS="-D$macro" bash "$ROOT/build.sh" > "$CI/build-$name.log" 2>&1 \
+        || { tail -20 "$CI/build-$name.log"; fail "$name: build gagal"; }
+
+    local log="$CI/serial-$name.log"
+    local norm="$CI/serial-$name.norm"
+    boot "$log"
+    local frc=$?
+    sed 's/\r$//' "$log" > "$norm"
+
+    [ "$frc" -eq 65 ] || fail "$name: exit $frc, bukan 65"
+    grep -q "==== EXCEPTION ====" "$norm" || fail "$name: dump exception tidak ada"
+    grep -q "vector   = $vec" "$norm" || fail "$name: vektor tidak sesuai"
+    grep -q "rip = 0x" "$norm" || fail "$name: RIP tidak dicetak"
+    grep -q "r15=" "$norm" || fail "$name: register umum tidak lengkap"
+    grep -q "cr3 = 0x" "$norm" || fail "$name: CR3 tidak dicetak"
+    if [ -n "$extra" ]; then
+        grep -q "$extra" "$norm" || fail "$name: '$extra' tidak ditemukan"
+    fi
+    if grep -q '^BOOTOK$' "$norm"; then fail "$name: BOOTOK tetap tercetak"; fi
+    ok "$name: dump lengkap, exit 65, tanpa BOOTOK"
+}
+
+fault_case "ud" "WOS_FAULT_UD" "0x06" "#UD Invalid Opcode"
+fault_case "gp" "WOS_FAULT_GP" "0x0d" "error    = 0x0000000000000030"
+fault_case "pf" "WOS_FAULT_PF" "0x0e" "cr2 = 0x0000010000000000"
 
 # ---------------------------------------------------------------- #
 step "pulihkan build normal"

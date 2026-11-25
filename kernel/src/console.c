@@ -138,18 +138,3 @@ void kprintf_kh(const char *key, uint64_t value)
     kputhex(value);
     kputc('\n');
 }
-
-void kpanic(const char *msg)
-{
-    if (g_has_fb)
-        term_set_color(&g_term, WOS_COLOR_WHITE, WOS_COLOR_RED);
-    kputs("\n[PANIC] ");
-    kputs(msg);
-    kputs("\n");
-#ifdef WOS_TEST_EXIT
-    /* Kode keluar berbeda dari sukses (0x10) agar CI dapat membedakan
-     * panic dari boot normal. Host melihat (0x20 << 1) | 1 = 65. */
-    __asm__ volatile("outb %0, %1" ::"a"((uint8_t)0x20), "Nd"((uint16_t)0x501));
-#endif
-    cpu_halt_forever();
-}

@@ -116,6 +116,7 @@ def main():
     ap.add_argument("--serial", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--png", required=True)
+    ap.add_argument("--marker", default="BOOTOK")
     ap.add_argument("--port", type=int, default=4555)
     ap.add_argument("--timeout", type=float, default=90)
     args = ap.parse_args()
@@ -138,8 +139,8 @@ def main():
     ]
     proc = subprocess.Popen(cmd)
     try:
-        if not wait_for_marker(args.serial, "BOOTOK", args.timeout):
-            print("GAGAL: BOOTOK tidak muncul di log serial", file=sys.stderr)
+        if not wait_for_marker(args.serial, args.marker, args.timeout):
+            print(f"GAGAL: marker {args.marker!r} tidak muncul di log serial", file=sys.stderr)
             return 1
         time.sleep(1.0)
         resp = qmp_command(args.port, [

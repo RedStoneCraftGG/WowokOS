@@ -148,7 +148,63 @@ palet 16 warna, dan `BOOTOK` — dengan warna cyan/hijau dan scroll yang benar
   saat piksel pertama ditulis. Ditemukan karena dump exception OVMF, bukan
   karena asumsi.
 
-## Keterbatasan yang diketahui (status N1–N4)
+## N5 — CPU dan fondasi interrupt
+
+### Unit test host
+
+```
+ok  29 lulus, 0 gagal (dump exception)
+```
+
+| Area | Cakupan |
+|---|---|
+| nama vektor | #UD, #GP, #PF, #DF, vektor di luar 0..31 |
+| error code | vektor mana yang punya error code (8,13,14,... vs 6,3) |
+| dump #UD | vektor, RIP, CR3, 15 register umum, tanpa baris error/CR2 |
+| dump #PF | error code + decode P/W/U, CR2, RIP |
+| RSP ring 0 | dihitung dari alamat frame karena CPU tidak mendorong RSP/SS |
+| RSP ring 3 | memakai nilai dari frame (cs RPL=3) |
+
+### Fault injection (boot nyata di QEMU)
+
+Setiap kasus dibangun terpisah, dijalankan, lalu build normal dipulihkan.
+
+| Kasus | Pemicu | Exit | Bukti di log |
+|---|---|---|---|
+| `#UD` | `ud2` | 65 | `vector = 0x06`, `#UD Invalid Opcode`, RIP, 15 register |
+| `#GP` | muat `DS` dengan selector `0x30` (di luar limit GDT) | 65 | `vector = 0x0d`, `error = 0x...30` |
+| `#PF` | tulis ke `0x0000010000000000` (kanonik, tidak dipetakan) | 65 | `vector = 0x0e`, `cr2 = 0x0000010000000000`, `P=0 W=1` |
+
+Ketiga kasus memastikan: dump tercetak **sebelum** sistem berhenti, `BOOTOK`
+tidak pernah muncul, dan QEMU keluar dengan kode yang dapat dibedakan (65),
+bukan timeout 124.
+
+Catatan: percobaan pertama untuk `#GP` memakai `mov %ax, %ss` dengan selector
+nol, dan **tidak** memicu #GP di QEMU. Diganti dengan selector di luar limit
+GDT yang dijamin gagal.
+
+### Deteksi CPU
+
+Dua model CPU diuji karena keduanya memberi gambaran berbeda:
+
+| Model | terdeteksi | belum aktif |
+|---|---|---|
+| `default` (host passthrough, AMD) | fpu tsc msr pae apic pge clflush sse sse2 fsgsbase nx syscall | pge fsgsbase syscall |
+| `-cpu max` | + x2apic smep smap umip la57 1gb-page | pge x2apic fsgsbase smep smap umip la57 syscall |
+
+Fitur tanpa bit pengaktif (`tsc`, `msr`, `clflush`, `rdrand`, `1gb-page`)
+dilaporkan sebagai aktif bila terdeteksi. Fitur yang punya bit pengaktif
+dibaca dari CR0/CR4/EFER/MSR — misalnya `nx` aktif karena `EFER.NXE` memang
+sudah diset, dan `pge` belum aktif karena `CR4.PGE` masih 0.
+
+### Yang tidak dilakukan N5
+
+- Tidak ada `sti` sama sekali; interrupt global tetap nonaktif.
+- Tidak ada timer, LAPIC, PIC, keyboard, scheduler, atau syscall.
+- IST tidak dipakai; TSS hanya mengisi RSP0.
+- Belum ada unwinder, sehingga dump menyatakan stack trace tidak tersedia.
+
+## Keterbatasan yang diketahui (status N1–N5)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -177,11 +233,19 @@ palet 16 warna, dan `BOOTOK` — dengan warna cyan/hijau dan scroll yang benar
     belum dipakai.
 14. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
     manager.
+15. **Interrupt global belum pernah diaktifkan.** Tidak ada `sti`, timer,
+    LAPIC, atau PIC. Vektor 32–255 menunjuk satu stub "tak terduga".
+16. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
+17. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
+18. **Fitur CPU yang mengubah semantik memori** (NX per-halaman, `CR0.WP`,
+    SMEP, SMAP, PCID) belum diaktifkan; lihat tabel penundaan di README.
 
 ## Yang belum diuji (dan tidak diklaim)
 
 - Boot pada perangkat keras dengan Secure Boot aktif.
-- Keyboard, timer, interrupt, dan syscall — belum ada implementasinya.
+- Keyboard, timer, interrupt perangkat, dan syscall — belum ada implementasinya.
+- Fitur CPU seperti SMEP/SMAP/PCID/LA57 baru sebatas terdeteksi; efeknya
+  belum diuji karena belum diaktifkan.
 - `PixelBitMask` dan `PixelBltOnly` hanya diverifikasi lewat unit test host,
   karena GOP OVMF selalu `bgr-reserved-8bit` sehingga jalur tersebut tidak
   dapat dipicu di QEMU.

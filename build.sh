@@ -40,8 +40,13 @@ KCFLAGS=(
 if [ "${WOS_NO_TEST_EXIT:-0}" != "1" ]; then
     KCFLAGS+=(-DWOS_TEST_EXIT)
 fi
+# Dipakai uji fault injection CI, mis. WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_UD
+if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
+    # shellcheck disable=SC2206
+    KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
+fi
 
-KSRC="main console string fb terminal font8x16 acpi serial"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -50,9 +55,11 @@ for src in $KSRC; do
     KOBJS+=("$OBJK/$src.o")
     echo "   cc  kernel/$src.c"
 done
-"$CC" --target=x86_64-unknown-none -c "$ROOT/kernel/src/entry.S" -o "$OBJK/entry.o"
-KOBJS+=("$OBJK/entry.o")
-echo "   as  kernel/entry.S"
+for src in entry isr; do
+    "$CC" --target=x86_64-unknown-none -c "$ROOT/kernel/src/$src.S" -o "$OBJK/$src.o"
+    KOBJS+=("$OBJK/$src.o")
+    echo "   as  kernel/$src.S"
+done
 
 "$LD" -m elf_x86_64 -T "$ROOT/kernel/linker.ld" -z max-page-size=0x1000 \
       -o "$BUILD/KERNEL.ELF" "${KOBJS[@]}"
@@ -103,6 +110,12 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_acpi.c" \
           "$ROOT/kernel/src/acpi.c"
     echo "   ld  test_acpi.exe"
+
+    echo "== unit test host (dump exception) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_exception.exe" \
+          "$ROOT/tests/test_exception.c" \
+          "$ROOT/kernel/src/exception.c"
+    echo "   ld  test_exception.exe"
 fi
 
 echo

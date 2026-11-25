@@ -10,10 +10,42 @@
 
 #include "wos/bootinfo.h"
 #include "wos/console.h"
+#include "wos/cpu.h"
+#include "wos/gdt.h"
+#include "wos/idt.h"
+#include "wos/log.h"
+#include "wos/panic.h"
 #include "wos/terminal.h"
 
 extern uint8_t __kernel_start[];
 extern uint8_t __kernel_end[];
+
+static wos_cpu_t g_cpu;
+
+#if defined(WOS_FAULT_UD) || defined(WOS_FAULT_GP) || defined(WOS_FAULT_PF)
+/* Fault injection untuk CI. Dijalankan SEBELUM milestone boot ditandai,
+ * sehingga panic di sini tidak mungkin diikuti BOOTOK. */
+static __attribute__((noinline)) void fault_selftest(void)
+{
+#ifdef WOS_FAULT_UD
+    klog(WOS_LOG_WARN, "fault injection: memicu #UD (ud2)");
+    __asm__ volatile("ud2" ::: "memory");
+#endif
+#ifdef WOS_FAULT_GP
+    /* Selector 0x30 berada di luar limit GDT (5 entri = 40 byte),
+     * sehingga pemuatan DS dijamin memicu #GP. Memuat SS dengan selector
+     * nol ternyata tidak selalu memicu #GP di QEMU. */
+    klog(WOS_LOG_WARN, "fault injection: memicu #GP (muat DS dengan selector 0x30)");
+    __asm__ volatile("movw $0x30, %%ax\n\tmovw %%ax, %%ds" ::: "rax", "memory");
+#endif
+#ifdef WOS_FAULT_PF
+    klog(WOS_LOG_WARN, "fault injection: memicu #PF (tulis ke 0x0000010000000000)");
+    volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)0x0000010000000000ULL;
+    *p = 0xDEADBEEFCAFEBABEULL;
+#endif
+    klog(WOS_LOG_ERROR, "fault injection tidak memicu exception (bug uji)");
+}
+#endif
 
 static const char *mem_type_name(uint32_t t)
 {
@@ -129,6 +161,20 @@ void kernel_main(const wos_bootinfo_t *bi)
     kputs("[ok] BootInfo tervalidasi (magic, version, size, checksum)\n");
     console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
 
+    /* --- N5: fondasi CPU dan interrupt --- */
+    cpu_detect(&g_cpu);
+    klog(WOS_LOG_INFO, "CPUID selesai");
+    klog_hex(WOS_LOG_DEBUG, "cpuid_max_leaf", g_cpu.max_leaf);
+    klog_hex(WOS_LOG_DEBUG, "cpuid_max_ext_leaf", g_cpu.max_ext_leaf);
+
+    gdt_init();
+    klog(WOS_LOG_INFO, "GDT 64-bit + TSS terpasang (CS=0x08, DS=0x10, TR=0x18)");
+
+    idt_init();
+    klog(WOS_LOG_INFO, "IDT 256 entri terpasang; interrupt global tetap nonaktif (IF=0)");
+
+    cpu_dump(&g_cpu);
+
     kputs("\n-- handoff --\n");
     kprintf_kh("bootinfo_ptr", (uint64_t)(uintptr_t)bi);
     kprintf_kh("kernel_entry_runtime", (uint64_t)(uintptr_t)&kernel_main);
@@ -206,10 +252,24 @@ void kernel_main(const wos_bootinfo_t *bi)
     console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
     kputs("  palet 16 warna\n");
 
-    console_set_color(WOS_COLOR_LIGHT_GREEN, WOS_COLOR_BLACK);
-    kputs("\nBOOTOK\n");
-    console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
-    kputs("[wos] kernel mencapai titik henti; sistem idle.\n");
+#if defined(WOS_FAULT_UD) || defined(WOS_FAULT_GP) || defined(WOS_FAULT_PF)
+    fault_selftest();
+#endif
+
+    /* Milestone boot baru ditandai setelah semua inisialisasi selesai.
+     * Bila panic sudah terjadi, BOOTOK tidak akan pernah diumumkan. */
+    boot_mark_ready();
+
+    if (boot_can_announce()) {
+        console_set_color(WOS_COLOR_LIGHT_GREEN, WOS_COLOR_BLACK);
+        kputs("\nBOOTOK\n");
+        console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
+        kputs("[wos] kernel mencapai titik henti; sistem idle.\n");
+    } else {
+        console_set_color(WOS_COLOR_YELLOW, WOS_COLOR_BLACK);
+        kputs("\n[wos] BOOTOK ditahan: milestone boot tidak selesai\n");
+        console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
+    }
 
 #ifdef WOS_TEST_EXIT
     /* Hook CI: isa-debug-exit QEMU. Exit code host = (0x10 << 1) | 1 = 33.
