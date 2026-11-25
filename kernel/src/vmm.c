@@ -15,6 +15,7 @@
  */
 #include "wos/console.h"
 #include "wos/cpu.h"
+#include "wos/heap.h"
 #include "wos/log.h"
 #include "wos/paging.h"
 #include "wos/string.h"
@@ -456,6 +457,18 @@ int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
     return 1;
 }
 
+uint64_t vmm_pat_read(void)
+{
+    uint64_t msr = cpu_read_msr(WOS_PAT_MSR);
+#ifdef WOS_FAULT_PAT_NONUC
+    /* Nilai sintetis: entri 3 (indeks MMIO) diubah menjadi WC. MSR asli
+     * TIDAK ditulis — tujuannya hanya membuktikan bahwa kernel berhenti
+     * mengklaim UC ketika tabel PAT tidak mendukungnya. */
+    msr = (msr & ~(0xFFULL << 24)) | ((uint64_t)WOS_PAT_TYPE_WC << 24);
+#endif
+    return msr;
+}
+
 /* Membersihkan TLB dengan memuat ulang CR3. PGE tidak dipakai, jadi semua
  * entri non-global ikut terbuang. */
 static void tlb_flush(void)
@@ -483,6 +496,15 @@ int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
 
     const int nx = (cpu_read_efer() & EFER_NXE_BIT) != 0;
     const uint64_t mmio_flags = paging_mmio_flags(nx);
+
+    /* PCD=1 PWT=1 PAT=0 hanya berarti UC bila entri PAT indeks 3 memang UC.
+     * Tanpa pemeriksaan ini, "UC" hanyalah asumsi tentang nilai MSR. */
+    pat_table_t pat;
+    pat_decode(vmm_pat_read(), &pat);
+    if (!pat_mmio_is_uc(&pat)) {
+        klog(WOS_LOG_ERROR, "vmm: PAT indeks 3 bukan UC; pemetaan MMIO ditolak");
+        return 0;
+    }
 
     uint64_t pages = 0;
     uint64_t splits = 0;
@@ -569,6 +591,11 @@ int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
             klog(WOS_LOG_ERROR, "vmm: validasi atribut MMIO gagal");
             return 0;
         }
+        /* Tipe cache efektif, bukan hanya bit PCD/PWT. */
+        if (pat_type_from_pte(&pat, leaf, 0) != WOS_PAT_TYPE_UC) {
+            klog(WOS_LOG_ERROR, "vmm: tipe cache MMIO bukan UC setelah dipetakan");
+            return 0;
+        }
     }
 
     if (va_out)
@@ -580,6 +607,105 @@ int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
         stat->reused_table = reused;
     }
     return 1;
+}
+
+static void audit_va(const uint64_t *l4, const pat_table_t *pat, uint64_t va, int *index_out,
+                     int *type_out)
+{
+    uint64_t e = paging_walk_entry(l4, va);
+    if (e == 0) {
+        *index_out = -1;
+        *type_out = -1;
+        return;
+    }
+    int large = (e & PTE_PS) != 0;
+    *index_out = pat_index_from_pte(e, large);
+    *type_out = pat_type_from_pte(pat, e, large);
+}
+
+int vmm_cache_audit(vmm_cache_audit_t *out, const wos_bootinfo_t *bi)
+{
+    if (out == 0)
+        return 0;
+    memset(out, 0, sizeof(*out));
+
+    out->pat_msr = vmm_pat_read();
+#ifdef WOS_FAULT_PAT_NONUC
+    out->pat_synthetic = 1;
+#endif
+    pat_decode(out->pat_msr, &out->pat);
+    out->pat_default = (out->pat_msr == WOS_PAT_DEFAULT);
+
+    out->mmio_index = pat_index(0, 1, 1);
+    out->mmio_type = pat_lookup(&out->pat, 0, 1, 1);
+    out->mmio_uc = (out->mmio_type == WOS_PAT_TYPE_UC);
+
+    const uint64_t *l4 = (const uint64_t *)(uintptr_t)(cpu_read_cr3() & PTE_ADDR_MASK);
+
+    audit_va(l4, &out->pat, (uint64_t)(uintptr_t)__kernel_text_start, &out->kernel_index,
+             &out->kernel_type);
+    audit_va(l4, &out->pat, WOS_HEAP_VMA, &out->heap_index, &out->heap_type);
+    /* RAM identitas biasa: halaman 2 MiB di bawah image kernel. */
+    audit_va(l4, &out->pat, 0x100000ULL, &out->ram_index, &out->ram_type);
+
+    if (bi != 0 && bi->fb.virt_base != 0)
+        audit_va(l4, &out->pat, bi->fb.virt_base, &out->fb_index, &out->fb_type);
+    else {
+        out->fb_index = -1;
+        out->fb_type = -1;
+    }
+
+    /* Framebuffer boleh UC atau UC- (keduanya tidak menyimpan data di cache),
+     * tetapi tidak boleh WB/WT/WC. */
+    out->fb_ok = (out->fb_index < 0) || (out->fb_type == WOS_PAT_TYPE_UC) ||
+                 (out->fb_type == WOS_PAT_TYPE_UC_MINUS);
+
+    out->ok = out->mmio_uc && out->kernel_type == WOS_PAT_TYPE_WB &&
+              out->heap_type == WOS_PAT_TYPE_WB && out->ram_type == WOS_PAT_TYPE_WB &&
+              out->fb_ok;
+    return out->ok;
+}
+
+void vmm_cache_dump(const vmm_cache_audit_t *a)
+{
+    kputs("\n-- cache (PAT) --\n");
+    kprintf_kh("pat_msr", a->pat_msr);
+    kprintf_kv("pat_default_value", a->pat_default ? 1 : 0);
+    kprintf_kv("pat_synthetic", a->pat_synthetic ? 1 : 0);
+
+    for (int i = 0; i < WOS_PAT_ENTRIES; i++) {
+        kputs("  pat[");
+        kputdec((uint64_t)i);
+        kputs("] = ");
+        kputdec(a->pat.type[i]);
+        kputs(" ");
+        kputs(pat_type_name(a->pat.type[i]));
+        kputs("\n");
+    }
+
+    kprintf_kv("pat_mmio_index", (uint64_t)a->mmio_index);
+    kputs("  pat_mmio_type = ");
+    kputs(pat_type_name(a->mmio_type));
+    kputs("\n");
+    kprintf_kv("pat_mmio_uc", a->mmio_uc ? 1 : 0);
+
+    kprintf_kv("cache_kernel_index", (uint64_t)a->kernel_index);
+    kputs("  cache_kernel_type = ");
+    kputs(pat_type_name(a->kernel_type));
+    kputs("\n");
+    kprintf_kv("cache_heap_index", (uint64_t)a->heap_index);
+    kputs("  cache_heap_type = ");
+    kputs(pat_type_name(a->heap_type));
+    kputs("\n");
+    kprintf_kv("cache_ram_index", (uint64_t)a->ram_index);
+    kputs("  cache_ram_type = ");
+    kputs(pat_type_name(a->ram_type));
+    kputs("\n");
+    kprintf_kv("cache_fb_index", (uint64_t)a->fb_index);
+    kputs("  cache_fb_type = ");
+    kputs(pat_type_name(a->fb_type));
+    kputs("\n");
+    kprintf_kv("cache_audit_ok", a->ok ? 1 : 0);
 }
 
 void vmm_dump(const vmm_state_t *st)

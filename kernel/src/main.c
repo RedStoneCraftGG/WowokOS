@@ -299,6 +299,16 @@ void kernel_main(const wos_bootinfo_t *bi)
     kprintf_kv("heap_table_pages", heap_tables);
     kheap_dump();
 
+    /* --- N7.5b review: audit tipe cache dari IA32_PAT ---
+     * Memastikan PCD=1 PWT=1 PAT=0 memang UC, dan bahwa pemetaan lain tidak
+     * berubah tipe cache tanpa sengaja. Tidak mengubah konfigurasi apa pun. */
+    vmm_cache_audit_t cache;
+    if (!vmm_cache_audit(&cache, bi))
+        klog(WOS_LOG_ERROR, "audit cache: ada pemetaan dengan tipe tidak diharapkan");
+    else
+        klog(WOS_LOG_INFO, "audit cache: MMIO UC, kernel/heap/RAM WB, framebuffer tidak WB");
+    vmm_cache_dump(&cache);
+
     /* --- N7.5a: fondasi interrupt controller --- */
     wos_acpi_t acpi;
     madt_info_t madt;

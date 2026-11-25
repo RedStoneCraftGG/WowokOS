@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "wos/bootinfo.h"
+#include "wos/pat.h"
 #include "wos/pmm.h"
 
 /*
@@ -92,6 +93,40 @@ typedef struct {
  */
 int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
                  vmm_mmio_stat_t *stat);
+
+/* IA32_PAT efektif. Dengan -DWOS_FAULT_PAT_NONUC nilainya disintesis (entri 3
+ * dibuat bukan UC) TANPA menulis MSR, untuk menguji jalur penolakan. */
+uint64_t vmm_pat_read(void);
+
+typedef struct {
+    uint64_t pat_msr;
+    pat_table_t pat;
+    int pat_default;   /* sama dengan nilai reset 0x0007040600070406 */
+    int pat_synthetic; /* nilai dari fault injection, MSR tidak diubah */
+
+    int mmio_index; /* indeks untuk PAT=0 PCD=1 PWT=1 */
+    int mmio_type;
+    int mmio_uc;
+
+    int kernel_index;
+    int kernel_type;
+    int heap_index;
+    int heap_type;
+    int ram_index;
+    int ram_type;
+    int fb_index;
+    int fb_type;
+    int fb_ok;
+
+    int ok;
+} vmm_cache_audit_t;
+
+/*
+ * Memeriksa tipe cache efektif dari pemetaan yang sudah aktif: kernel, heap,
+ * RAM identitas, dan framebuffer. Tidak mengubah apa pun.
+ */
+int vmm_cache_audit(vmm_cache_audit_t *out, const wos_bootinfo_t *bi);
+void vmm_cache_dump(const vmm_cache_audit_t *a);
 
 void vmm_dump(const vmm_state_t *st);
 

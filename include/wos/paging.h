@@ -69,7 +69,9 @@ int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt);
 
 /*
  * Atribut untuk halaman MMIO perangkat: present, writable, NX, dan
- * uncacheable (PCD|PWT). Tanpa PAT, kombinasi PCD=1 PWT=1 berarti UC.
+ * PCD|PWT. Kombinasi ini memilih indeks PAT 3; apakah indeks itu benar-benar
+ * UC bergantung pada IA32_PAT dan diverifikasi di vmm_map_mmio() lewat
+ * pat_mmio_is_uc(), bukan diasumsikan.
  */
 uint64_t paging_mmio_flags(int nx);
 

@@ -88,6 +88,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-heap.log") (heap)"
     || { cat "$CI/test-apic.log"; fail "unit test APIC gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-apic.log") (APIC/routing)"
 
+"$ROOT/build/test_pat.exe" > "$CI/test-pat.log" 2>&1 \
+    || { cat "$CI/test-pat.log"; fail "unit test PAT gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-pat.log") (PAT)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -198,6 +202,19 @@ grep -q "irq_route_cascade = 1" "$NORM" || fail "IRQ2 kaskade tidak dilaporkan"
 grep -q "irq_route_conflicts = 0" "$NORM" || fail "ada konflik routing"
 grep -q "apic_irq_global_enabled = 0" "$NORM" || fail "IF aktif setelah inisialisasi APIC"
 ok "APIC: LAPIC MMIO UC, 24 redirection entry dimask, 15 route, IF tetap 0"
+
+grep -q "pat_msr = 0x0007040600070406" "$NORM" || fail "IA32_PAT tidak sesuai nilai reset"
+grep -q "pat_default_value = 1" "$NORM" || fail "IA32_PAT bukan nilai default"
+grep -q 'pat\[3\] = 0 UC' "$NORM" || fail "entri PAT indeks 3 bukan UC"
+grep -q "pat_mmio_index = 3" "$NORM" || fail "indeks PAT MMIO bukan 3"
+grep -q "pat_mmio_type = UC" "$NORM" || fail "tipe MMIO bukan UC"
+grep -q "pat_mmio_uc = 1" "$NORM" || fail "MMIO tidak terverifikasi UC"
+grep -q "cache_kernel_type = WB" "$NORM" || fail "kernel bukan WB"
+grep -q "cache_heap_type = WB" "$NORM" || fail "heap bukan WB"
+grep -q "cache_ram_type = WB" "$NORM" || fail "RAM identitas bukan WB"
+grep -q "cache_fb_type = UC-" "$NORM" || fail "framebuffer bukan UC-"
+grep -q "cache_audit_ok = 1" "$NORM" || fail "audit cache gagal"
+ok "PAT: indeks 3 = UC, kernel/heap/RAM WB, framebuffer UC-, tidak ada yang berubah"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
@@ -341,6 +358,7 @@ apic_fallback_case() {
 
 apic_fallback_case "apic-none" "WOS_FAULT_APIC_NONE" "apic_status = cpuid-tidak-mendukung"
 apic_fallback_case "apic-mmio" "WOS_FAULT_APIC_MMIO" "apic_mmio_failed = 1"
+apic_fallback_case "pat-nonuc" "WOS_FAULT_PAT_NONUC" "pat_mmio_uc = 0"
 
 # ---------------------------------------------------------------- #
 step "input keyboard (QMP send-key)"

@@ -299,7 +299,7 @@ Permission per region (halaman 4 KiB, bukan 2 MiB, agar bisa dibedakan):
 | `.text` | 10 | `P`, read-only, executable |
 | `.rodata` | 3 | `P`, read-only, NX |
 | `.data` + `.bss` + stack kernel | 155 | `P\|RW`, NX |
-| Framebuffer | 2 (2 MiB) | `P\|RW\|PCD`, NX |
+| Framebuffer | 2 (2 MiB) | `P\|RW\|PCD`, NX → indeks PAT 2 = UC- |
 | Page table (via identity) | 14 | `P\|RW`, NX |
 | Identity 0–8 GiB lainnya | — | `P\|RW\|PS`, NX |
 
@@ -478,6 +478,49 @@ palsu yang akan menyembunyikan masalah nyata.
 Konflik GSI atau vektor tidak diperbaiki diam-diam: route ditandai
 `konflik-gsi`/`konflik-vektor` dan dihitung.
 
+
+### Verifikasi PAT (review N7.5b)
+
+Klaim "MMIO UC" tidak boleh berhenti pada bit `PCD|PWT`. `IA32_PAT` (MSR
+`0x277`) bisa saja berisi tabel lain, dan kombinasi `PCD=1 PWT=1 PAT=0`
+memilih **indeks 3**. Kernel membaca MSR itu dan men-decode delapan entrinya
+sebelum mengklaim apa pun:
+
+```
+pat_msr = 0x0007040600070406     pat_default_value = 1     pat_synthetic = 0
+pat[0] = 6 WB    pat[1] = 4 WT    pat[2] = 7 UC-   pat[3] = 0 UC
+pat[4] = 6 WB    pat[5] = 4 WT    pat[6] = 7 UC-   pat[7] = 0 UC
+pat_mmio_index = 3   pat_mmio_type = UC   pat_mmio_uc = 1
+
+cache_kernel_index = 0  cache_kernel_type = WB
+cache_heap_index   = 0  cache_heap_type   = WB
+cache_ram_index    = 0  cache_ram_type    = WB
+cache_fb_index     = 2  cache_fb_type     = UC-
+cache_audit_ok = 1
+```
+
+Indeks dipilih dengan `indeks = PWT | (PCD<<1) | (PAT<<2)`, di mana bit PAT
+adalah bit 7 untuk halaman 4 KiB dan bit 12 untuk halaman 2 MiB. Kernel
+memeriksa **dua kali**: sebelum memetakan (`vmm_map_mmio` menolak bila indeks 3
+bukan UC) dan sesudahnya (tipe efektif dihitung dari entri PTE hasil, bukan
+dari niat).
+
+Kalau indeks 3 bukan UC, kernel **tidak** mengubah `IA32_PAT` — mengubahnya
+akan mengubah tipe cache pemetaan lain secara global. Yang dilakukan: pemetaan
+MMIO ditolak, APIC dianggap tidak siap, dan PIC tetap dipakai dalam keadaan
+dimask. Build `-DWOS_FAULT_PAT_NONUC` mensintesis PAT dengan entri 3 = WC
+(tanpa menulis MSR) dan membuktikan jalur itu:
+
+```
+pat_synthetic = 1     pat[3] = 1 WC     pat_mmio_uc = 0
+[error] vmm: PAT indeks 3 bukan UC; pemetaan MMIO ditolak
+apic_mmio_failed = 1  apic_ready = 0    apic_fallback_pic = 1    BOOTOK
+```
+
+**Temuan review:** dokumentasi sebelumnya menyebut framebuffer "UC (PCD)".
+Dengan PAT default, `PCD=1 PWT=0` adalah indeks 2 = **UC-**, bukan UC. Klaim
+itu dikoreksi; pemetaannya sendiri tidak diubah karena tidak diperlukan.
+
 ### Fallback
 
 Kalau APIC tidak tersedia, gagal divalidasi, atau pemetaan MMIO gagal, kernel
@@ -489,7 +532,10 @@ tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
    itu ditolak dengan pesan fatal.
-2. **Framebuffer dipetakan UC (PCD)**, bukan write-combining (butuh PAT).
+2. **Framebuffer dipetakan `PCD` saja**, yang dengan PAT default berarti
+   **UC-** (bukan UC, bukan WC). Untuk buffer tampilan ini aman: tidak ada
+   data yang disimpan di cache dan tidak ada efek samping baca. Write-combining
+   tetap belum mungkin tanpa PAT kustom.
 3. **Grid terminal dibatasi 320×100 sel** (statis, belum ada heap).
 4. **Page table loader** sudah tidak dipakai setelah migrasi CR3, tetapi belum
    dibebaskan: ditandai `WOS_MEM_LOADER` dan 12 halaman (~48 KiB) tertahan.

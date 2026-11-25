@@ -723,14 +723,63 @@ Ketiga kasus mempertahankan `irq_pic_masked = 1` dan
 - **Entry yang dimask diberi vector 0xFF**, sehingga unmask tak sengaja
   berujung spurious, bukan vektor tanpa handler.
 
+
+### Verifikasi PAT (review N7.5b)
+
+```
+ok  75 lulus, 0 gagal (PAT)
+```
+
+| Area | Cakupan |
+|---|---|
+| decode nilai reset | `0x0007040600070406` → WB, WT, UC-, UC, WB, WT, UC-, UC |
+| decode ekstrem | MSR 0 → semua UC; MSR `~0` → semua UC- (hanya bit 0..2 dipakai) |
+| pemilihan indeks | `PWT \| PCD<<1 \| PAT<<2` untuk kedelapan kombinasi |
+| lookup | WB/WT/UC-/UC sesuai indeks; tabel NULL → -1 |
+| MMIO UC | indeks 3 = UC pada PAT default; entri 3 = WC atau WB → bukan UC |
+| indeks dari PTE | 4 KiB memakai bit 7 sebagai PAT, 2 MiB memakai bit 12 |
+| tipe efektif | kernel/heap/RAM = WB, framebuffer = UC-, MMIO = UC |
+| entri tidak present | -1, bukan ditebak |
+
+Log boot:
+
+```
+-- cache (PAT) --
+  pat_msr = 0x0007040600070406
+  pat_default_value = 1        pat_synthetic = 0
+  pat[0] = 6 WB    pat[1] = 4 WT    pat[2] = 7 UC-   pat[3] = 0 UC
+  pat[4] = 6 WB    pat[5] = 4 WT    pat[6] = 7 UC-   pat[7] = 0 UC
+  pat_mmio_index = 3           pat_mmio_type = UC    pat_mmio_uc = 1
+  cache_kernel_index = 0       cache_kernel_type = WB
+  cache_heap_index = 0         cache_heap_type = WB
+  cache_ram_index = 0          cache_ram_type = WB
+  cache_fb_index = 2           cache_fb_type = UC-
+  cache_audit_ok = 1
+```
+
+`vmm_map_mmio()` memeriksa PAT **sebelum** menulis entri dan menghitung tipe
+efektif dari entri hasil **sesudahnya**. `-DWOS_FAULT_PAT_NONUC` mensintesis
+PAT dengan entri 3 = WC tanpa menulis MSR:
+
+```
+pat_synthetic = 1   pat[3] = 1 WC   pat_mmio_uc = 0   cache_audit_ok = 0
+[error] vmm: PAT indeks 3 bukan UC; pemetaan MMIO ditolak
+apic_mmio_failed = 1   apic_ready = 0   apic_fallback_pic = 1   BOOTOK
+```
+
+**Temuan:** dokumentasi sebelumnya menyebut framebuffer "UC (PCD)". Dengan PAT
+default `PCD=1 PWT=0` adalah indeks 2 = **UC-**. Klaim dikoreksi; pemetaan
+tidak diubah karena tidak diperlukan.
+
 ## Keterbatasan yang diketahui (status N1–N7.5b)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
 2. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages. Mesin dengan RAM
    besar atau alokasi di atas 8 GiB ditolak dengan pesan fatal, bukan ditangani.
-3. **Framebuffer dipetakan UC (PCD)**, bukan write-combining. WC memerlukan
-   konfigurasi PAT yang belum ada.
+3. **Framebuffer dipetakan `PCD` saja** → dengan PAT default berarti **UC-**
+   (bukan UC). Untuk buffer tampilan ini aman. WC memerlukan PAT kustom yang
+   belum ada.
 4. **Page table loader** sudah tidak dipakai setelah migrasi CR3, tetapi
    **belum dibebaskan**: ditandai `WOS_MEM_LOADER` (reserved) dan belum ada
    jalur reclaim yang terverifikasi. 12 halaman (~48 KiB) tetap tertahan.
