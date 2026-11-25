@@ -148,13 +148,12 @@ palet 16 warna, dan `BOOTOK` — dengan warna cyan/hijau dan scroll yang benar
   saat piksel pertama ditulis. Ditemukan karena dump exception OVMF, bukan
   karena asumsi.
 
-## Keterbatasan yang diketahui
+## Keterbatasan yang diketahui (status N1–N4)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
 2. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages. Mesin dengan RAM
-   besar atau alokasi di atas 8 GiB akan ditolak dengan pesan fatal, bukan
-   ditangani.
+   besar atau alokasi di atas 8 GiB ditolak dengan pesan fatal, bukan ditangani.
 3. **Framebuffer dipetakan UC (PCD)**, bukan write-combining. WC memerlukan
    konfigurasi PAT yang belum ada.
 4. **Page table loader** masih ditandai `WOS_MEM_LOADER`; kernel wajib
@@ -162,24 +161,29 @@ palet 16 warna, dan `BOOTOK` — dengan warna cyan/hijau dan scroll yang benar
 5. **Belum ada initrd.** Field `initrd_*` selalu nol, flag tidak diset.
 6. **Runtime services tidak dipakai** dan tidak dipetakan. Tidak ada
    `SetVirtualAddressMap`.
-7. **Serial diasumsikan COM1 `0x3F8`** dengan uji loopback. SPCR belum dibaca
-   (dikerjakan di N4).
-8. **Belum ada output grafis.** GOP hanya dikumpulkan dan dipetakan; belum ada
-   renderer (N4).
-9. **Verifikasi checksum RSDP** belum dilakukan; RSDP hanya ditemukan lewat
-   configuration table.
-10. **Reproducibility** terikat pada toolchain dan konfigurasi QEMU yang
-    tercatat di atas.
-11. **Grid terminal dibatasi 320×100 sel** (statis, belum ada heap). Layar
-    di atas 2560×1600 dipotong.
-12. **UART MMIO** mengasumsikan register 8-bit stride 1.
-13. **Belum ada input**: keyboard belum diimplementasikan (N6), sehingga
-    terminal hanya keluaran.
-14. **Font berasal dari GNU Unifont** (GPLv2+ dengan font embedding exception /
+7. **Serial**: SPCR dibaca bila tersedia; bila tidak, fallback COM1 `0x3F8`
+   dengan uji loopback. UART yang gagal uji loopback dianggap tidak ada dan
+   kernel tetap berjalan tanpa serial.
+8. **Grid terminal dibatasi 320×100 sel** (statis, belum ada heap). Layar di
+   atas 2560×1600 dipotong di pojok kiri atas.
+9. **UART MMIO** mengasumsikan register 8-bit stride 1; varian stride 32-bit
+   belum didukung.
+10. **Belum ada input.** Keyboard baru di N6, sehingga terminal hanya keluaran.
+11. **Font berasal dari GNU Unifont** (GPLv2+ dengan font embedding exception /
     OFL 1.1); lihat README bagian lisensi font.
+12. **Reproducibility** terikat pada toolchain dan konfigurasi QEMU yang
+    tercatat di atas.
+13. **Checksum RSDP dan setiap tabel ACPI divalidasi**, tetapi isi MADT/FADT
+    belum dipakai.
+14. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
+    manager.
 
 ## Yang belum diuji (dan tidak diklaim)
 
 - Boot pada perangkat keras dengan Secure Boot aktif.
-- Keyboard, timer, interrupt, syscall — belum ada implementasinya.
-- Perilaku saat GOP `PixelBltOnly` atau `PixelBitMask` (ditangani di N4).
+- Keyboard, timer, interrupt, dan syscall — belum ada implementasinya.
+- `PixelBitMask` dan `PixelBltOnly` hanya diverifikasi lewat unit test host,
+  karena GOP OVMF selalu `bgr-reserved-8bit` sehingga jalur tersebut tidak
+  dapat dipicu di QEMU.
+- Jalur SPCR hanya diverifikasi lewat unit test dengan tabel ACPI buatan,
+  karena OVMF tidak menyediakan tabel SPCR.
