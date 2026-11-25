@@ -8,6 +8,7 @@
 #include "wos/cpu.h"
 #include "wos/input.h"
 #include "wos/linein.h"
+#include "wos/mem.h"
 #include "wos/shell.h"
 #include "wos/string.h"
 
@@ -65,6 +66,19 @@ static void cmd_mem(void)
     kputs(" byte\n  total  = ");
     kputdec(total);
     kputs(" byte\n");
+
+    const pmm_t *p = mem_pmm();
+    kputs("  pmm total/usable/reserved = ");
+    kputdec(p->pages);
+    kputs("/");
+    kputdec(p->usable_pages);
+    kputs("/");
+    kputdec(p->reserved_pages);
+    kputs("\n  pmm allocated/free = ");
+    kputdec(p->allocated_pages);
+    kputs("/");
+    kputdec(p->free_pages);
+    kputs("\n");
 }
 
 static void cmd_hist(void)

@@ -46,7 +46,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -128,6 +128,12 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_kbqueue.c" \
           "$ROOT/kernel/src/kbqueue.c"
     echo "   ld  test_kbqueue.exe"
+
+    echo "== unit test host (PMM) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_pmm.exe" \
+          "$ROOT/tests/test_pmm.c" \
+          "$ROOT/kernel/src/pmm.c"
+    echo "   ld  test_pmm.exe"
 fi
 
 echo

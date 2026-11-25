@@ -266,7 +266,69 @@ punya controller. Hasil: `controller_i8042 = tidak ada`,
 - Loop idle memakai `pause` + polling, bukan `hlt`: dengan `IF=0`, `hlt`
   tidak akan pernah dibangunkan.
 
-## Keterbatasan yang diketahui (status N1–N6)
+## N7.1 — physical memory manager
+
+### Unit test host
+
+```
+ok  461 lulus, 0 gagal (PMM)
+```
+
+| Area | Cakupan |
+|---|---|
+| init dan statistik | total 800 halaman, usable 512, reserved 288, allocated 0 |
+| reserved | halaman 0, area <1 MiB, dan region kernel berstatus reserved |
+| alokasi | alamat selaras 4096, halaman pertama `0x100000`, berurutan |
+| lubang reserved | setelah 256 halaman pertama, alokasi melompat ke `0x210000` |
+| free dan pakai ulang | halaman yang dibebaskan dikembalikan oleh alokasi berikutnya |
+| double-free | `pmm_free` kedua mengembalikan -1, statistik tidak berubah |
+| free tidak sah | alamat reserved, alamat 0, alamat tidak selaras, n = 0 → -1 |
+| exhaustion | 512 alokasi sampai habis, alokasi berikutnya 0, free lalu alloc berhasil |
+| kontigu | 4 halaman berurutan; kontigu tidak melewati batas region |
+| konsistensi | usable + reserved = total; allocated + free = usable |
+| bitmap kecil | jumlah halaman dipotong ke kapasitas bitmap, tanpa overflow |
+
+### QEMU
+
+Log boot memuat:
+
+```
+-- pmm --
+  pmm_total_pages = 2097152
+  pmm_usable_pages = 117594
+  pmm_reserved_pages = 1979558
+  pmm_allocated_pages = 0
+  pmm_free_pages = 117594
+  pmm_usable_bytes = 481665024
+  pmm_limit_bytes = 8589934592
+  pmm_map_bytes = 524288
+```
+
+`pmm_total_pages` adalah jumlah halaman yang **dicakup bitmap** (8 GiB alamat),
+bukan jumlah RAM terpasang. RAM guest 512 MiB; usable 117594 halaman ≈ 459 MiB
+setelah dikurangi area rendah, image kernel, dan region yang ditandai firmware.
+
+Assert CI:
+
+- `pmm_usable_pages` > 0
+- `pmm_allocated_pages = 0` setelah self-test (tidak ada kebocoran)
+- baris `self-test alokasi/free/double-free lulus`
+
+Self-test di kernel mengalokasikan 8 halaman + 1 rentang kontigu 4 halaman,
+memeriksa alignment, keunikan, dan bahwa alamatnya di atas 1 MiB, lalu
+membebaskan semuanya dan memastikan double-free ditolak serta statistik
+kembali ke nilai awal.
+
+### Catatan N7.1
+
+- Bitmap 2 bit per halaman dipilih agar double-free terdeteksi. Dengan 1 bit
+  saja, `free` pada halaman reserved tidak dapat dibedakan dari `free` ganda.
+- `WOS_MEM_LOADER` **tidak** dijadikan allocatable. Page table loader masih
+  menjadi CR3 aktif, jadi membebaskannya di N7.1 akan merusak kernel.
+- Bitmap 512 KiB menambah `.bss` kernel menjadi ~617 KiB. Image masih di bawah
+  2 MiB sehingga tetap tercakup satu 2 MiB page dari loader.
+
+## Keterbatasan yang diketahui (status N1–N7.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -274,8 +336,8 @@ punya controller. Hasil: `controller_i8042 = tidak ada`,
    besar atau alokasi di atas 8 GiB ditolak dengan pesan fatal, bukan ditangani.
 3. **Framebuffer dipetakan UC (PCD)**, bukan write-combining. WC memerlukan
    konfigurasi PAT yang belum ada.
-4. **Page table loader** masih ditandai `WOS_MEM_LOADER`; kernel wajib
-   menganggapnya hidup sampai CR3 diganti di N7.
+4. **Page table loader** masih ditandai `WOS_MEM_LOADER` dan sengaja
+   diperlakukan reserved oleh PMM sampai CR3 dimigrasikan di N7.2.
 5. **Belum ada initrd.** Field `initrd_*` selalu nol, flag tidak diset.
 6. **Runtime services tidak dipakai** dan tidak dipetakan. Tidak ada
    `SetVirtualAddressMap`.
@@ -305,6 +367,9 @@ punya controller. Hasil: `controller_i8042 = tidak ada`,
 19. **Kursor selalu di akhir baris.** Panah kiri/kanan, Insert/Delete, dan key
     repeat belum ada. Tab hanya melengkapi nama perintah.
 20. **Tidak ada input dari serial**; konsol serial tetap keluaran saja.
+21. **PMM hanya mengelola sampai 8 GiB** dan hanya `WOS_MEM_USABLE`. RAM di
+    atas 8 GiB belum didukung dan tidak diklaim.
+22. **Belum ada heap.** Alokasi masih per halaman; slab/kmalloc baru di N7.4.
 
 ## Yang belum diuji (dan tidak diklaim)
 

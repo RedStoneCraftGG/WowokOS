@@ -1,4 +1,4 @@
-# WowokOS Next — implementasi N1–N6
+# WowokOS Next — implementasi N1–N7 (bertahap)
 
 Implementasi bertahap dari **WOS-N0 rev 0.2**.
 
@@ -6,6 +6,7 @@ Implementasi bertahap dari **WOS-N0 rev 0.2**.
 |---|---|
 | N1–N3 (boot sampai `BOOTOK` di higher-half) | `wos-next-n1-n3-bootok` |
 | N1–N4 (TerminalWork, font, SPCR) | `wos-next-n1-n4-baseline` |
+| N1–N6 (keyboard dan input) | `wos-next-n1-n6-baseline` |
 
 Status: **lulus di QEMU + OVMF** (`scripts/ci.sh`), belum diuji pada
 perangkat keras fisik.
@@ -39,6 +40,8 @@ kbqueue.h      queue event + penghitung overflow
 input.h        perekat controller -> decoder -> queue
 linein.h       editor baris: backspace, tab, riwayat
 shell.h        dispatch perintah
+pmm.h          page allocator fisik (bitmap 2 bit/halaman)
+mem.h          glue PMM tingkat kernel
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -66,12 +69,14 @@ kbqueue.c    ring buffer event + overflow (murni)
 input.c      polling: controller -> decoder -> queue
 linein.c     editor baris + riwayat + completion
 shell.c      perintah help/echo/clear/cpu/mem/hist/version
+pmm.c        bitmap allocator: alloc/contig/free + deteksi double-free (murni)
+mem.c        bitmap statis 512 KiB, self-test PMM
 string.c     runtime freestanding
 ```
 
 **Loader** (`loader/`): `efi.h`, `loader.c`, `trampoline.S`
 **Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`,
-`test_scancode.c`, `test_kbqueue.c`
+`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`
 **Alat** (`tools/`): `genfont.py`, `screenshot.py`, `keytest.py`
 **Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`,
 `input-test.sh`
@@ -135,6 +140,9 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Event queue + overflow | `kbqueue.c`, penghitung `dropped` |
 | Polling karena IF=0 | `input_poll()` dari loop idle, tanpa IRQ1 |
 | Tanpa i8042 tetap boot | `-DWOS_FAULT_NO_PS2` diuji, status dilaporkan |
+| Parsing memory map BootInfo | `pmm_init()` menerima array `wos_memdesc_t` |
+| Reserved region dikecualikan | hanya `WOS_MEM_USABLE` yang allocatable; <1 MiB selalu reserved |
+| Statistik halaman | total/usable/reserved/allocated/free di `pmm_t` |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -166,6 +174,36 @@ Perintah: `help`, `echo`, `clear`, `cpu`, `mem`, `hist`, `version`.
 dan jalur EOI baru ada di N7. Karena `hlt` dengan IF=0 tidak akan pernah
 bangun, loop idle memakai `pause` + polling, bukan `hlt`.
 
+## N7.1: physical memory manager
+
+Bitmap **2 bit per halaman** — bukan 1 bit — supaya double-free dapat
+dideteksi: `free` hanya sah bila status halaman benar-benar `ALLOCATED`.
+
+| Status | Arti |
+|---|---|
+| `00` | bebas, boleh dialokasikan |
+| `01` | reserved (firmware, MMIO, kernel, loader, area <1 MiB) |
+| `10` | sedang dialokasikan |
+
+Keputusan penting:
+
+- **Hanya `WOS_MEM_USABLE` yang dialokasikan.** `WOS_MEM_LOADER` sengaja
+  diperlakukan reserved karena page table loader masih dipakai sampai CR3
+  dimigrasikan di N7.2. Membebaskannya lebih awal akan membuat kernel
+  kehilangan halaman yang sedang menopang dirinya sendiri.
+- **Halaman di bawah 1 MiB tidak pernah diberikan** (IVT, BDA, area firmware).
+- **Reserved menang atas usable** bila entri memory map bertumpang tindih:
+  pass pertama membuka rentang usable, pass kedua menutup kembali rentang
+  non-usable.
+- **Batas 8 GiB**, sama dengan jendela identitas loader. RAM di atas itu
+  belum didukung dan tidak diklaim.
+- Bitmap 512 KiB berada di `.bss` image kernel, sehingga otomatis termasuk
+  region `WOS_MEM_KERNEL` dan tidak mungkin diberikan oleh allocator.
+
+Alokasi memakai **next-fit** agar `free` diikuti `alloc` mengembalikan halaman
+yang sama, dan `alloc_contig` mencari rentang berurutan tanpa melewati batas
+region.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -193,8 +231,8 @@ bangun, loop idle memakai `pause` + polling, bukan `hlt`.
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7)
+## Langkah berikutnya (N7.2)
 
-PMM, paging, dan heap: kernel membangun page table sendiri lalu mengganti CR3,
-menyalakan NX/WP, dan menyiapkan jalur EOI sehingga IRQ1 dan timer bisa
-diaktifkan dengan aman.
+Kernel membangun page table sendiri, mempertahankan higher-half, framebuffer,
+dan stack, lalu memigrasikan CR3 dengan prosedur aman. Page table loader baru
+dibebaskan setelah migrasi terbukti berhasil.

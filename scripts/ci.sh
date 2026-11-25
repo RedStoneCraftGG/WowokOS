@@ -72,6 +72,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-scancode.log") (decoder scancode
     || { cat "$CI/test-kbqueue.log"; fail "unit test queue keyboard gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kbqueue.log") (queue keyboard)"
 
+"$ROOT/build/test_pmm.exe" > "$CI/test-pmm.log" 2>&1 \
+    || { cat "$CI/test-pmm.log"; fail "unit test PMM gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-pmm.log") (PMM)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -116,6 +120,12 @@ ok "CPUID terdeteksi dan fitur dilaporkan"
 
 if grep -q '^\[debug\]' "$NORM"; then fail "pesan DEBUG lolos pada level INFO"; fi
 ok "filter level log bekerja (tidak ada DEBUG pada INFO)"
+
+grep -qE "pmm_usable_pages = [1-9][0-9]*" "$NORM" || fail "PMM tidak melaporkan halaman usable"
+grep -q "pmm_allocated_pages = 0" "$NORM" || fail "PMM menyisakan halaman teralokasi setelah self-test"
+grep -q "self-test alokasi/free/double-free lulus" "$NORM" || fail "self-test PMM tidak lulus"
+ok "PMM: statistik dilaporkan, allocated kembali 0 setelah self-test"
+
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")

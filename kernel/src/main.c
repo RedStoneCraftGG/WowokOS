@@ -15,6 +15,7 @@
 #include "wos/idt.h"
 #include "wos/input.h"
 #include "wos/log.h"
+#include "wos/mem.h"
 #include "wos/panic.h"
 #include "wos/shell.h"
 #include "wos/terminal.h"
@@ -191,6 +192,14 @@ void kernel_main(const wos_bootinfo_t *bi)
     klog(WOS_LOG_INFO, "IDT 256 entri terpasang; interrupt global tetap nonaktif (IF=0)");
 
     cpu_dump(&g_cpu);
+
+    /* --- N7.1: physical memory manager --- */
+    if (!mem_init(bi))
+        kpanic("PMM gagal diinisialisasi");
+    if (!mem_selftest())
+        kpanic("pmm self-test gagal");
+    klog(WOS_LOG_INFO, "PMM siap; self-test alokasi/free/double-free lulus");
+    mem_dump();
 
     /* --- N6: keyboard dan input (polling, IRQ1 tetap nonaktif) --- */
     int kb_ok = input_init();
