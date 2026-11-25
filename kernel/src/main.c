@@ -1,14 +1,16 @@
 /*
- * WowokOS Next - kernel main (N1/N3 verification)
+ * WowokOS Next - kernel main (N1/N3 verification + N4 terminal)
  *
  * Tujuan tahap ini: membuktikan bahwa kernel berjalan di higher-half
- * setelah ExitBootServices, dengan BootInfo yang valid dari loader.
+ * setelah ExitBootServices dengan BootInfo yang valid, lalu mengaktifkan
+ * terminal teks di atas GOP.
  */
 #include <stddef.h>
 #include <stdint.h>
 
 #include "wos/bootinfo.h"
 #include "wos/console.h"
+#include "wos/terminal.h"
 
 extern uint8_t __kernel_start[];
 extern uint8_t __kernel_end[];
@@ -70,15 +72,36 @@ static void dump_memmap(const wos_bootinfo_t *bi)
     kprintf_kv("usable_bytes", usable);
 }
 
+static void dump_console(void)
+{
+    const wos_term_t *t = console_terminal();
+
+    kputs("\n-- console --\n");
+    kputs("  serial = ");
+    kputs(console_has_serial() ? "aktif" : "tidak tersedia");
+    if (console_has_serial()) {
+        kputs(" base=");
+        kputhex(console_serial_base());
+        kputs(" spcr=");
+        kputs(console_serial_from_spcr() ? "ya" : "tidak");
+    }
+    kputs("\n");
+
+    kputs("  framebuffer = ");
+    kputs(console_has_framebuffer() ? "aktif" : "tidak tersedia");
+    kputs("\n");
+    if (console_has_framebuffer()) {
+        kprintf_kv("term_cols", t->cols);
+        kprintf_kv("term_rows", t->rows);
+        kprintf_kv("term_cells", (uint64_t)t->cols * t->rows);
+    }
+}
+
 void kernel_main(const wos_bootinfo_t *bi)
 {
-    console_init();
+    console_early_init();
 
-    kputs("\n");
-    kputs("=================================================\n");
-    kputs("  WowokOS Next  -  kernel N1 (higher-half)\n");
-    kputs("=================================================\n");
-
+    /* Validasi kontrak sebelum BootInfo dipakai untuk apa pun. */
     if (bi == NULL)
         kpanic("loader memberikan BootInfo NULL");
     if (bi->magic != WOS_BOOTINFO_MAGIC)
@@ -92,7 +115,19 @@ void kernel_main(const wos_bootinfo_t *bi)
     if (bi->memmap_desc_size != WOS_MEMDESC_SIZE)
         kpanic("ukuran descriptor memory map tidak dikenal");
 
+    /* Baru setelah kontrak valid: aktifkan SPCR dan terminal. */
+    console_platform_init(bi);
+
+    console_set_color(WOS_COLOR_LIGHT_CYAN, WOS_COLOR_BLACK);
+    kputs("\n");
+    kputs("=================================================\n");
+    kputs("  WowokOS Next  -  kernel N4 (TerminalWork)\n");
+    kputs("=================================================\n");
+    console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
+
+    console_set_color(WOS_COLOR_LIGHT_GREEN, WOS_COLOR_BLACK);
     kputs("[ok] BootInfo tervalidasi (magic, version, size, checksum)\n");
+    console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
 
     kputs("\n-- handoff --\n");
     kprintf_kh("bootinfo_ptr", (uint64_t)(uintptr_t)bi);
@@ -103,8 +138,8 @@ void kernel_main(const wos_bootinfo_t *bi)
     kprintf_kh("page_table_root", bi->page_table_root);
     kprintf_kh("stack_phys", bi->stack_phys);
     kprintf_kv("stack_size", bi->stack_size);
-    kprintf_kh("loader_image_start", (uint64_t)(uintptr_t)__kernel_start);
-    kprintf_kh("loader_image_end", (uint64_t)(uintptr_t)__kernel_end);
+    kprintf_kh("image_start", (uint64_t)(uintptr_t)__kernel_start);
+    kprintf_kh("image_end", (uint64_t)(uintptr_t)__kernel_end);
 
     kputs("\n-- bootinfo --\n");
     kprintf_kh("version", bi->version);
@@ -161,7 +196,19 @@ void kernel_main(const wos_bootinfo_t *bi)
         kputs("  tidak ada\n");
     }
 
+    dump_console();
+
+    kputs("\n-- warna terminal --\n");
+    for (int c = 0; c < 16; c++) {
+        console_set_color((uint8_t)c, WOS_COLOR_BLACK);
+        kputs("##");
+    }
+    console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
+    kputs("  palet 16 warna\n");
+
+    console_set_color(WOS_COLOR_LIGHT_GREEN, WOS_COLOR_BLACK);
     kputs("\nBOOTOK\n");
+    console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
     kputs("[wos] kernel mencapai titik henti; sistem idle.\n");
 
 #ifdef WOS_TEST_EXIT

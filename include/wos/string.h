@@ -1,0 +1,16 @@
+#ifndef WOS_STRING_H
+#define WOS_STRING_H
+
+#include <stddef.h>
+
+/*
+ * Deklarasi runtime freestanding (WOS-N0 bagian 11).
+ * Implementasi ada di kernel/src/string.c. Header ini dipakai sebagai
+ * pengganti <string.h> pada build kernel yang tidak punya libc.
+ */
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+
+#endif /* WOS_STRING_H */

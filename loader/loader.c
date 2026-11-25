@@ -31,7 +31,12 @@
 #define PTE_PCD 0x010ULL /* cache disable -> UC */
 
 #define PDPT_KERNEL_IDX 510 /* 0xFFFFFFFF80000000 */
-#define PDPT_FB_IDX 488     /* 0xFFFFFFFFA0000000 */
+/*
+ * 0xFFFFFFFFA0000000 berada di PDPT yang sama dengan kernel (510),
+ * tepat 512 MiB di atasnya, yaitu PD index 256. Framebuffer dipetakan
+ * di page directory kernel, bukan di PDPT terpisah.
+ */
+#define FB_PD_INDEX 256
 
 #define EFI_POOL_LOADER_DATA EfiLoaderData
 
@@ -212,8 +217,8 @@ static uint64_t build_page_tables(uint64_t kernel_size, uint64_t fb_phys, uint64
     uint64_t kpages = (kernel_size + LARGE_PAGE - 1) / LARGE_PAGE;
     if (kpages == 0)
         kpages = 1;
-    if (kpages > 512)
-        fail("image kernel melebihi 1 GiB jendela higher-half");
+    if (kpages > FB_PD_INDEX)
+        fail("image kernel melebihi 512 MiB jendela higher-half");
     for (uint64_t i = 0; i < kpages; i++)
         pd_kernel[i] = (KERNEL_LMA + i * LARGE_PAGE) | PTE_P | PTE_RW | PTE_PS;
 
@@ -225,12 +230,11 @@ static uint64_t build_page_tables(uint64_t kernel_size, uint64_t fb_phys, uint64
         uint64_t base = fb_phys - off;
         uint64_t span = fb_size + off;
         uint64_t npages = (span + LARGE_PAGE - 1) / LARGE_PAGE;
-        if (npages > 512)
-            fail("framebuffer melebihi 1 GiB jendela pemetaan");
-        uint64_t *pd_fb = (uint64_t *)alloc_pages(1);
-        pdpt_high[PDPT_FB_IDX] = (uint64_t)(uintptr_t)pd_fb | PTE_P | PTE_RW;
+        if (FB_PD_INDEX + npages > 512)
+            fail("framebuffer melebihi jendela pemetaan 512 MiB");
         for (uint64_t i = 0; i < npages; i++)
-            pd_fb[i] = (base + i * LARGE_PAGE) | PTE_P | PTE_RW | PTE_PS | PTE_PCD;
+            pd_kernel[FB_PD_INDEX + i] =
+                (base + i * LARGE_PAGE) | PTE_P | PTE_RW | PTE_PS | PTE_PCD;
         *out_fb_virt = FB_VIRT_BASE + off;
     }
 

@@ -1,6 +1,6 @@
-# Hasil pengujian — baseline N1–N3
+# Hasil pengujian — N1–N4
 
-Tag: `wos-next-n1-n3-bootok`
+Baseline N1–N3: tag `wos-next-n1-n3-bootok`
 Spesifikasi acuan: WOS-N0 rev 0.2
 
 ## Lingkungan uji
@@ -92,6 +92,62 @@ Kode keluar QEMU:
 | 65 | kernel panic (kontrak dilanggar) |
 | 124 | timeout, tidak ada `isa-debug-exit` |
 
+## N4 — TerminalWork, font, SPCR
+
+### Unit test host
+
+`bash build.sh` mengompilasi `fb.c`, `terminal.c`, `font8x16.c`, dan `acpi.c`
+untuk host lalu `scripts/ci.sh` menjalankannya:
+
+```
+ok  81 lulus, 0 gagal (renderer/terminal)
+ok  27 lulus, 0 gagal (ACPI/SPCR)
+```
+
+| Area | Cakupan |
+|---|---|
+| format piksel | RGB, BGR, `PixelBitMask` (RGB565), mask nol, `PixelBltOnly`, base NULL |
+| pitch | pitch berpadding (offset = y·pitch + x·4), pitch < width·4 ditolak |
+| batas | koordinat negatif, x/y di luar dimensi, tulisan di luar `size`, guard byte |
+| font | jumlah piksel glyph = popcount data font, spasi kosong, char di luar rentang |
+| scroll | invariant: baris 0 setelah scroll == baris 1 sebelumnya, di grid **dan** di piksel |
+| backspace | kursor mundur dan sel dikosongkan |
+| headless | `fb` tidak ready → terminal nonaktif, `term_putc` tidak menyentuh memori |
+| warna | atribut per sel tidak berubah oleh `set_color` berikutnya |
+| ACPI | SPCR via XSDT (I/O port), SPCR MMIO, fallback RSDT rev 1, checksum rusak, tanpa SPCR |
+
+### Matriks boot
+
+| Konfigurasi | Hasil |
+|---|---|
+| QEMU q35 + OVMF, 1280×800 | BOOTOK, terminal 160×50, exit 33 |
+| `-vga none` | BOOTOK, headless, serial tetap aktif, exit 33 |
+| BootInfo dirusak (fault injection) | panic, tanpa BOOTOK, exit 65 |
+
+Pada mode headless, loader mencetak `[warn] GOP tidak tersedia, boot headless`
+dan kernel mencetak `framebuffer = tidak tersedia` sambil tetap mencapai
+`BOOTOK` — bukti serial tidak bergantung pada GOP.
+
+### Verifikasi visual
+
+`bash scripts/screenshot.sh` menghasilkan `build/shot/screen.png` (1280×800)
+lewat QMP `screendump`. Yang terlihat: banner, dump BootInfo, memory map,
+palet 16 warna, dan `BOOTOK` — dengan warna cyan/hijau dan scroll yang benar
+(konten awal sudah tergulir karena keluaran melebihi 50 baris).
+
+### Catatan N4
+
+- OVMF mengekspos GOP `bgr-reserved-8bit`. Jalur `PixelBitMask` dan
+  `PixelBltOnly` tidak dapat dipicu di QEMU ini, jadi keduanya diverifikasi
+  lewat unit test host.
+- OVMF tidak menyediakan tabel SPCR, sehingga di QEMU yang terpakai adalah
+  jalur fallback COM1 `0x3F8`. Jalur SPCR diverifikasi lewat unit test dengan
+  tabel ACPI buatan.
+- Bug yang ditemukan dan diperbaiki selama N4: indeks PDPT framebuffer
+  semula 488, seharusnya `PD[256]` pada PDPT 510 — menyebabkan page fault
+  saat piksel pertama ditulis. Ditemukan karena dump exception OVMF, bukan
+  karena asumsi.
+
 ## Keterbatasan yang diketahui
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
@@ -114,6 +170,13 @@ Kode keluar QEMU:
    configuration table.
 10. **Reproducibility** terikat pada toolchain dan konfigurasi QEMU yang
     tercatat di atas.
+11. **Grid terminal dibatasi 320×100 sel** (statis, belum ada heap). Layar
+    di atas 2560×1600 dipotong.
+12. **UART MMIO** mengasumsikan register 8-bit stride 1.
+13. **Belum ada input**: keyboard belum diimplementasikan (N6), sehingga
+    terminal hanya keluaran.
+14. **Font berasal dari GNU Unifont** (GPLv2+ dengan font embedding exception /
+    OFL 1.1); lihat README bagian lisensi font.
 
 ## Yang belum diuji (dan tidak diklaim)
 

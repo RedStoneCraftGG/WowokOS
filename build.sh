@@ -33,19 +33,29 @@ KCFLAGS=(
     --target=x86_64-unknown-none
     -mno-red-zone -mcmodel=kernel -fno-pic
     -mgeneral-regs-only -mno-mmx -mno-sse -mno-80387
-    -nostdlib -DWOS_TEST_EXIT
+    -nostdlib
 )
+# WOS_NO_TEST_EXIT=1 dipakai saat mengambil screenshot: kernel tidak boleh
+# mematikan QEMU lewat isa-debug-exit sebelum layar sempat diambil.
+if [ "${WOS_NO_TEST_EXIT:-0}" != "1" ]; then
+    KCFLAGS+=(-DWOS_TEST_EXIT)
+fi
 
-echo "== kernel (N1) =="
-for src in main console string; do
+KSRC="main console string fb terminal font8x16 acpi serial"
+
+echo "== kernel (N1-N4) =="
+KOBJS=()
+for src in $KSRC; do
     "$CC" "${KCFLAGS[@]}" -c "$ROOT/kernel/src/$src.c" -o "$OBJK/$src.o"
+    KOBJS+=("$OBJK/$src.o")
     echo "   cc  kernel/$src.c"
 done
 "$CC" --target=x86_64-unknown-none -c "$ROOT/kernel/src/entry.S" -o "$OBJK/entry.o"
+KOBJS+=("$OBJK/entry.o")
 echo "   as  kernel/entry.S"
 
 "$LD" -m elf_x86_64 -T "$ROOT/kernel/linker.ld" -z max-page-size=0x1000 \
-      -o "$BUILD/KERNEL.ELF" "$OBJK/entry.o" "$OBJK/main.o" "$OBJK/console.o" "$OBJK/string.o"
+      -o "$BUILD/KERNEL.ELF" "${KOBJS[@]}"
 echo "   ld  KERNEL.ELF"
 
 echo "== loader (N2/N3) =="
@@ -75,6 +85,25 @@ echo "   as  loader/trampoline.S"
 echo "   ld  BOOTX64.EFI"
 
 cp "$BUILD/KERNEL.ELF" "$ESP/EFI/WOWOK/KERNEL.ELF"
+
+if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
+    HOSTCC=("$CC" --target=x86_64-w64-mingw32 -std=c11 -O1 -g -Wall -Wextra
+            -Wno-unused-parameter -I"$ROOT/include")
+
+    echo "== unit test host (renderer + terminal) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_render.exe" \
+          "$ROOT/tests/test_render.c" \
+          "$ROOT/kernel/src/fb.c" \
+          "$ROOT/kernel/src/terminal.c" \
+          "$ROOT/kernel/src/font8x16.c"
+    echo "   ld  test_render.exe"
+
+    echo "== unit test host (ACPI + SPCR) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_acpi.exe" \
+          "$ROOT/tests/test_acpi.c" \
+          "$ROOT/kernel/src/acpi.c"
+    echo "   ld  test_acpi.exe"
+fi
 
 echo
 echo "== hasil =="
