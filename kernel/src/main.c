@@ -12,7 +12,9 @@
 #include "wos/console.h"
 #include "wos/cpu.h"
 #include "wos/gdt.h"
+#include "wos/heap.h"
 #include "wos/idt.h"
+#include "wos/kmem.h"
 #include "wos/input.h"
 #include "wos/log.h"
 #include "wos/mem.h"
@@ -220,6 +222,21 @@ void kernel_main(const wos_bootinfo_t *bi)
         kpanic("baca sah dari .text/.rodata gagal");
     klog(WOS_LOG_INFO, "CR3 berpindah; proteksi NX/WP aktif dan akses terverifikasi");
     vmm_dump(&g_vmm);
+
+    /* --- N7.4: kernel heap --- */
+    uint64_t heap_pages = 0;
+    uint64_t heap_tables = 0;
+    if (!vmm_map_range((pmm_t *)mem_pmm(), WOS_HEAP_VMA, WOS_HEAP_SIZE, &heap_pages,
+                       &heap_tables))
+        kpanic("gagal memetakan rentang virtual heap");
+    if (!kheap_init((void *)(uintptr_t)WOS_HEAP_VMA, WOS_HEAP_SIZE))
+        kpanic("gagal inisialisasi heap");
+    if (!kheap_selftest())
+        kpanic("heap self-test gagal");
+    klog(WOS_LOG_INFO, "heap siap; self-test alignment/split/coalesce/exhaustion lulus");
+    kprintf_kv("heap_pmm_pages", heap_pages);
+    kprintf_kv("heap_table_pages", heap_tables);
+    kheap_dump();
 
 #ifdef WOS_FAULT_NX_EXEC
     klog(WOS_LOG_WARN, "fault injection: eksekusi halaman NX (.rodata)");

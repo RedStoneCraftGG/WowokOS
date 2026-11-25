@@ -76,6 +76,14 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kbqueue.log") (queue keyboard)"
     || { cat "$CI/test-pmm.log"; fail "unit test PMM gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-pmm.log") (PMM)"
 
+"$ROOT/build/test_paging.exe" > "$CI/test-paging.log" 2>&1 \
+    || { cat "$CI/test-paging.log"; fail "unit test page table gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-paging.log") (page table)"
+
+"$ROOT/build/test_heap.exe" > "$CI/test-heap.log" 2>&1 \
+    || { cat "$CI/test-heap.log"; fail "unit test heap gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-heap.log") (heap)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -148,6 +156,16 @@ grep -qE "prot_text_pages = [1-9]" "$NORM" || fail "tidak ada halaman .text terp
 grep -qE "prot_rodata_pages = [1-9]" "$NORM" || fail "tidak ada halaman .rodata terproteksi"
 grep -qE "prot_data_pages = [1-9]" "$NORM" || fail "tidak ada halaman .data terproteksi"
 ok "NX aktif (EFER.NXE=1), CR0.WP=1, permission per region diterapkan"
+
+grep -q "heap_size = 2097152" "$NORM" || fail "ukuran heap tidak sesuai"
+grep -q "heap_pmm_pages = 512" "$NORM" || fail "halaman PMM heap tidak sesuai"
+grep -q "heap_table_pages = 1" "$NORM" || fail "halaman page table heap tidak sesuai"
+grep -q "heap_used_bytes = 0" "$NORM" || fail "heap menyisakan blok terpakai setelah self-test"
+grep -q "heap_blocks = 1" "$NORM" || fail "heap tidak menyatu kembali setelah self-test"
+grep -q "heap_healthy = 1" "$NORM" || fail "invarian heap tidak sehat"
+grep -q "self-test alignment/split/coalesce/exhaustion lulus" "$NORM" \
+    || fail "self-test heap tidak lulus"
+ok "heap: 2 MiB di 0xffffffff88000000, 512 halaman PMM, kembali ke 1 blok kosong"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")

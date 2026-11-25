@@ -63,6 +63,14 @@ int vmm_post_check(const vmm_state_t *st, const wos_bootinfo_t *bi);
 /* Baca sah dari .text dan .rodata; harus berhasil di bawah proteksi. */
 int vmm_read_check(void);
 
+/*
+ * Memetakan rentang VA baru dengan halaman PMM, permission RW + NX.
+ * Dipakai heap (N7.4). Gagal bila rentang sudah dipetakan atau memakai
+ * halaman 2 MiB.
+ */
+int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
+                  uint64_t *tables_out);
+
 void vmm_dump(const vmm_state_t *st);
 
 #endif /* WOS_VMM_H */

@@ -386,6 +386,76 @@ int vmm_read_check(void)
     return 1;
 }
 
+int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
+                  uint64_t *tables_out)
+{
+    if (bytes == 0)
+        return 0;
+
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    uint64_t *l4 = (uint64_t *)(uintptr_t)(cr3 & PTE_ADDR_MASK);
+
+    uint64_t pages = 0;
+    uint64_t tables = 0;
+    uint64_t start = va & ~0xFFFULL;
+    uint64_t end = va + bytes;
+
+    for (uint64_t a = start; a < end; a += WOS_PAGE_SIZE) {
+        uint64_t e = l4[PML4_INDEX(a)];
+        if ((e & PTE_P) == 0)
+            return 0;
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+        e = pdpt[PDPT_INDEX(a)];
+        if ((e & PTE_P) == 0 || (e & PTE_PS))
+            return 0;
+        uint64_t *pd = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+
+        uint64_t pi = PD_INDEX(a);
+        uint64_t pe = pd[pi];
+        uint64_t *pt;
+
+        if ((pe & PTE_P) == 0) {
+            uint64_t t = pmm_alloc(pmm);
+            if (t == 0)
+                return 0;
+            volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)t;
+            for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+                z[i] = 0;
+            pt = (uint64_t *)(uintptr_t)t;
+            pt_set(pd, pi, t | PTE_P | PTE_RW);
+            tables++;
+        } else {
+            if (pe & PTE_PS)
+                return 0; /* jangan menimpa halaman besar yang sudah ada */
+            pt = (uint64_t *)(uintptr_t)(pe & PTE_ADDR_MASK);
+        }
+
+        uint64_t idx = PT_INDEX(a);
+        if (pt[idx] & PTE_P)
+            return 0; /* sudah dipetakan: menolak menimpa */
+
+        uint64_t pa = pmm_alloc(pmm);
+        if (pa == 0)
+            return 0;
+        volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)pa;
+        for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+            z[i] = 0;
+        pt_set(pt, idx, pa | PTE_P | PTE_RW | PTE_NX);
+        pages++;
+    }
+
+    /* Tidak ada entri lama, tetapi flush tetap dilakukan agar aman. */
+    uint64_t self = cr3;
+    __asm__ volatile("movq %0, %%cr3" ::"r"(self) : "memory");
+
+    if (pages_out)
+        *pages_out = pages;
+    if (tables_out)
+        *tables_out = tables;
+    return 1;
+}
+
 void vmm_dump(const vmm_state_t *st)
 {
     kputs("\n-- vmm --\n");

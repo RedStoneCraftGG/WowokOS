@@ -472,7 +472,76 @@ pelanggaran proteksi dari halaman yang memang tidak dipetakan.
   proteksi aktif (`vmm_read_check`), jadi #PF di atas memang karena
   pelanggaran permission, bukan karena pemetaan rusak.
 
-## Keterbatasan yang diketahui (status N1–N7.3)
+## N7.4 — kernel heap
+
+### Unit test host
+
+```
+ok  268 lulus, 0 gagal (heap)
+```
+
+| Area | Cakupan |
+|---|---|
+| inisialisasi | satu blok, `free_bytes = size - 32`, heap belum siap menolak alokasi |
+| alignment | 64 alokasi ukuran 1..64, semua selaras 16 dan 8 |
+| ukuran nol | NULL dan `fail_calls` bertambah, metadata tidak berubah |
+| overflow | `~0ULL`, `~0ULL-8`, dan `calloc(2, ~0ULL)` ditolak |
+| split | 3 alokasi → 4 blok; bebaskan semuanya → 1 blok |
+| coalesce | bebas blok tengah tidak menyatu dengan tetangga terpakai |
+| double-free | ditolak, `bad_free_calls` bertambah, heap tetap sehat |
+| pointer asing | NULL diabaikan; alamat luar, tidak selaras, dan di luar rentang ditolak |
+| calloc | isi nol terbukti, `calloc(0,16)` → NULL |
+| fragmentasi | heap diisi penuh, satu blok tengah dibebaskan, permintaan 4096 gagal walau 1024 berhasil |
+| exhaustion | terisi sampai NULL, metadata tetap konsisten, free semua → 1 blok |
+| statistik | `used + free = size - 32 * blocks` |
+
+### QEMU — heap saat boot
+
+```
+  heap_pmm_pages = 512
+  heap_table_pages = 1
+
+-- heap --
+  heap_va_base = 0xffffffff88000000
+  heap_va_end = 0xffffffff88200000
+  heap_size = 2097152
+  heap_used_bytes = 0
+  heap_free_bytes = 2097120
+  heap_blocks = 1
+  heap_alloc_calls = 2000
+  heap_free_calls = 2000
+  heap_fail_calls = 5
+  heap_bad_free_calls = 4
+  heap_healthy = 1
+```
+
+Self-test boot melakukan: 8 alokasi ukuran berbeda (alignment + keunikan),
+`kmalloc(0)`, double-free, pointer asing, `calloc`, split/coalesce, isi heap
+sampai habis dengan blok 1024 byte (±1985 blok), bebaskan selang-seling untuk
+membuktikan fragmentasi (permintaan 4096 gagal, 1024 berhasil), lalu bebaskan
+sisanya. Hasil akhir: `used = 0`, `blocks = 1`, `free = 2097120` — statistik
+kembali ke kondisi awal persis.
+
+`heap_fail_calls = 5` dan `heap_bad_free_calls = 4` adalah **hasil yang
+diharapkan** dari kasus negatif yang sengaja dijalankan self-test, bukan
+kebocoran.
+
+### Catatan N7.4
+
+- `heap_check()` sengaja menghitung ulang statistik dengan menelusuri seluruh
+  blok, bukan memelihara penghitung yang bisa melenceng. Ini juga yang membuat
+  assert `heap_healthy = 1` bermakna.
+- Self-test menyimpan pointer hasil alokasi di array statis (16 KiB `.bss`),
+  bukan di heap — memakai heap untuk mencatat dirinya sendiri akan membuat uji
+  exhaustion tidak valid.
+- Ditemukan saat integrasi: uji fragmentasi pertama memakai heap 2 MiB sehingga
+  permintaan 4096 tetap berhasil dari sisa ruang di ujung heap. Uji diperbaiki
+  dengan mengisi heap sampai penuh lebih dulu.
+- Celah proses: unit test `test_paging` sudah ada sejak N7.2 tetapi belum
+  pernah dijalankan `scripts/ci.sh`. Sekarang sudah ditambahkan bersama
+  `test_heap`, sehingga CI menjalankan delapan suite.
+
+## Keterbatasan yang diketahui (status N1–N7.4)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -514,7 +583,8 @@ pelanggaran proteksi dari halaman yang memang tidak dipetakan.
 20. **Tidak ada input dari serial**; konsol serial tetap keluaran saja.
 21. **PMM hanya mengelola sampai 8 GiB** dan hanya `WOS_MEM_USABLE`. RAM di
     atas 8 GiB belum didukung dan tidak diklaim.
-22. **Belum ada heap.** Alokasi masih per halaman; slab/kmalloc baru di N7.4.
+22. **Heap hanya satu instance global** berukuran tetap 2 MiB; belum ada
+    pertumbuhan dinamis maupun slab untuk alokasi kecil.
 23. **Identity mapping 0–8 GiB masih aktif.** Penghapusannya butuh pemetaan
     ulang BootInfo/memmap/ACPI ke higher-half lebih dulu.
 24. **SMEP, SMAP, PCID, dan SYSCALL belum diaktifkan.** NX dan `CR0.WP` sudah

@@ -43,7 +43,9 @@ shell.h        dispatch perintah
 pmm.h          page allocator fisik (bitmap 2 bit/halaman)
 mem.h          glue PMM tingkat kernel
 paging.h       walker page table 4-level + collect tabel
-vmm.h          page table milik kernel + migrasi CR3
+vmm.h          page table milik kernel, migrasi CR3, map rentang baru
+heap.h         allocator free-list (murni, dapat diuji host)
+kmem.h         API kernel: kmalloc/kfree/kcalloc
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -74,13 +76,15 @@ shell.c      perintah help/echo/clear/cpu/mem/hist/version
 pmm.c        bitmap allocator: alloc/contig/free + deteksi double-free (murni)
 mem.c        bitmap statis 512 KiB, self-test PMM
 paging.c     walker page table (murni, dapat diuji host)
-vmm.c        bangun/validasi/migrasi page table kernel
+vmm.c        bangun/validasi/migrasi page table kernel, vmm_map_range
+heap.c       allocator free-list: split/coalesce/validasi (murni)
+kmem.c       instance heap global + self-test boot
 string.c     runtime freestanding
 ```
 
 **Loader** (`loader/`): `efi.h`, `loader.c`, `trampoline.S`
 **Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`,
-`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`, `test_paging.c`
+`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`, `test_paging.c`, `test_heap.c`
 **Alat** (`tools/`): `genfont.py`, `screenshot.py`, `keytest.py`
 **Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`,
 `input-test.sh`
@@ -155,6 +159,11 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | `.rodata` read-only + NX | idem |
 | `.data`/`.bss`/stack writable + NX | idem |
 | Audit alias W^X | alias identity jendela kernel diberi permission sama, selalu NX |
+| Heap dengan rentang VA eksplisit | `WOS_HEAP_VMA` 0xFFFFFFFF88000000, 2 MiB |
+| Backing heap dari PMM | `vmm_map_range()` memetakan 512 halaman RW+NX |
+| Split/coalesce | `heap_alloc`/`heap_free` dengan boundary tag |
+| Ukuran nol eksplisit | `heap_alloc(h, 0)` mengembalikan NULL dan dihitung `fail_calls` |
+| Tanpa heap di jalur panic | `panic.c`, `idt.c`, `exception.c` tidak memanggil kmalloc |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -295,6 +304,40 @@ Ketiganya menghasilkan dump register lengkap di serial **dan** TerminalWork,
 exit 65, dan tidak pernah diikuti `BOOTOK`. Baca sah dari `.text` dan
 `.rodata` (`vmm_read_check()`) tetap berhasil di bawah proteksi.
 
+## N7.4: kernel heap
+
+| Properti | Nilai |
+|---|---|
+| Rentang virtual | `0xFFFFFFFF88000000` – `0xFFFFFFFF88200000` |
+| Ukuran | 2 MiB (2097152 byte) |
+| Halaman PMM | 512 |
+| Halaman page table | 1 |
+| Overhead per blok | 32 byte header |
+| Alignment payload | 16 byte (memenuhi 8 dan 16) |
+| Strategi | free-list first-fit + boundary tag |
+
+Allocator memakai **boundary tag** (`size`, `prev_size`, `magic`, `free`) sehingga
+coalesce bisa dilakukan ke kiri maupun kanan, dan `magic` membuat double-free
+serta pointer asing terdeteksi alih-alih merusak metadata.
+
+Perilaku penting:
+
+- **Ukuran nol** mengembalikan NULL secara eksplisit; tidak ada blok yang dibuat.
+- **Overflow** pada pembulatan ukuran dan penambahan header diperiksa sebelum
+  pencarian blok, sehingga permintaan `~0ULL` gagal tanpa menyentuh metadata.
+- **Exhaustion** hanya membaca metadata; kegagalan tidak meninggalkan state
+  setengah jadi.
+- **Fragmentasi eksternal** diuji: lubang-lubang 1024 byte yang berjumlah besar
+  tetap tidak dapat memenuhi permintaan 4096 byte yang utuh.
+- **Statistik** tidak disimpan sebagai penghitung yang bisa melenceng, tetapi
+  dihitung ulang oleh `heap_check()` yang menelusuri seluruh blok dan
+  memverifikasi magic, rantai `prev_size`, total ukuran, dan tidak adanya dua
+  blok bebas bersebelahan.
+
+**Heap tidak dipakai di jalur kritis.** `panic.c`, `idt.c` (dispatch exception),
+dan `exception.c` tidak memanggil `kmalloc`; `kheap_ready()` menjadi gerbang
+agar heap tidak dipakai sebelum `heap_init` selesai.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -322,8 +365,7 @@ exit 65, dan tidak pernah diikuti `BOOTOK`. Baca sah dari `.text` dan
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.4)
+## Langkah berikutnya (N7.5)
 
-Kernel heap freestanding: allocator dengan split/coalesce, diuji untuk
-alignment, exhaustion, fragmentasi, dan double-free — dan tidak dipakai di
-jalur exception/panic.
+Interrupt foundation: evaluasi PIC/APIC dari MADT, jalur EOI, timer, lalu
+mengaktifkan interrupt secara bertahap — IRQ1 keyboard paling akhir.
