@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "wos/acpi.h"
+#include "wos/apic_hw.h"
 #include "wos/bootinfo.h"
 #include "wos/console.h"
 #include "wos/cpu.h"
@@ -33,6 +34,7 @@ extern uint8_t __kernel_rodata_start[];
 
 static wos_cpu_t g_cpu;
 static vmm_state_t g_vmm;
+static apic_state_t g_apic;
 
 #if defined(WOS_FAULT_UD) || defined(WOS_FAULT_GP) || defined(WOS_FAULT_PF)
 /* Fault injection untuk CI. Dijalankan SEBELUM milestone boot ditandai,
@@ -320,6 +322,18 @@ void kernel_main(const wos_bootinfo_t *bi)
         kpanic("self-test jalur IRQ gagal");
     klog(WOS_LOG_INFO, "PIC di-remap ke 0x20; seluruh IRQ dimask; IF tetap 0");
     irq_dump();
+
+    /* --- N7.5b: Local APIC dan I/O APIC ---
+     * Tidak ada sti, tidak ada unmask, tidak ada timer. Kalau APIC tidak
+     * tersedia, PIC tetap dipakai dan tetap dimask. */
+    int apic_ok = apic_platform_init(&g_apic, &g_cpu, have_madt ? &madt : 0,
+                                     (pmm_t *)mem_pmm());
+    if (apic_ok)
+        klog(WOS_LOG_INFO,
+             "Local APIC + I/O APIC siap; LVT dan redirection entry dimask, IF tetap 0");
+    else
+        klog(WOS_LOG_WARN, "APIC tidak siap; fallback PIC (tetap dimask, tanpa interrupt)");
+    apic_dump(&g_apic);
 
 #ifdef WOS_FAULT_NX_EXEC
     klog(WOS_LOG_WARN, "fault injection: eksekusi halaman NX (.rodata)");

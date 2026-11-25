@@ -607,7 +607,123 @@ GSI 2 pada mesin ini. Itu sebabnya routing tidak boleh diasumsikan `irq == gsi`.
   Tanpa mask, IRQ yang tertunda bisa langsung masuk begitu `sti` dijalankan.
 - Belum ada `sti` di mana pun. LAPIC belum disentuh sama sekali (N7.5b).
 
-## Keterbatasan yang diketahui (status N1–N7.5a)
+## N7.5b — Local APIC dan I/O APIC
+
+### Unit test host
+
+```
+ok  71 lulus, 0 gagal (page table)   ← naik dari 43
+ok 433 lulus, 0 gagal (APIC/routing)
+```
+
+`test_paging` kini juga menguji operasi yang dipakai pemetaan MMIO:
+
+| Area | Cakupan |
+|---|---|
+| pecah 2 MiB | 512 entri 4 KiB, atribut dipertahankan, PS dibuang, alamat naik 4 KiB |
+| pecah ditolak | entri kosong, entri 4 KiB, argumen NULL, entri dengan PAT besar |
+| atribut MMIO | `P\|RW\|PCD\|PWT\|NX`, tanpa `PS` |
+| konflik leaf | entri menunjuk alamat fisik lain terdeteksi |
+| jendela identitas | hanya satu halaman jadi UC; 511 lainnya tetap RW+NX tanpa PCD |
+| tanpa alias | alamat fisik itu muncul tepat sekali di tabel |
+
+`test_apic` menguji seluruh logika APIC lewat fake register (LAPIC array 4 KiB,
+I/O APIC array per indeks):
+
+| Area | Cakupan |
+|---|---|
+| CPUID tanpa APIC | `cpuid-tidak-mendukung` |
+| APIC disabled | `IA32_APIC_BASE.EN = 0` → `apic-disabled` |
+| x2APIC | bit 10 MSR → `x2apic-belum-didukung` |
+| alamat tidak valid | nol, di atas 4 GiB, tidak selaras (dari override MADT) |
+| bit rendah MSR | dimask, bukan dianggap tidak selaras |
+| MADT berbeda | dilaporkan `madt_mismatch`, MSR tetap dipakai |
+| override MADT | alamat override menang, `used_override = 1` |
+| MADT tanpa LAPIC/IOAPIC | ditolak dengan alasan |
+| LAPIC normal | ID, versi, max LVT, 6 LVT dimask, TPR 0xFF, SVR 0xFF tanpa EN |
+| LAPIC gagal | MMIO 0xFFFFFFFF, versi 0, versi asing, max LVT < 5, readback tidak jujur |
+| `lapic_enable` | jalur aktivasi terpisah bekerja (tidak dipanggil kernel) |
+| IOAPIC normal | 24 entry dari register Version, semuanya dimask + readback |
+| IOAPIC gagal | tidak ada perangkat, versi asing, 256 entry, selector tidak stabil, readback tidak jujur |
+| routing ISO | IRQ0 → GSI2, IRQ5 level active-high |
+| routing tanpa ISO | identitas IRQ → GSI |
+| kaskade | IRQ2 tidak dirutekan, tidak dihitung konflik |
+| GSI di luar rentang | `gsi-di-luar-rentang`, bukan dipaksa |
+| konflik GSI | dua IRQ ke pin sama → ditandai, dihitung |
+| batas vektor | basis 0x7E membuat IRQ3+ ditolak (di atas 0x7F) |
+| tanpa I/O APIC | semua `gsi-di-luar-rentang`, tidak crash |
+
+### QEMU — register APIC
+
+```
+-- apic --
+  apic_cpuid_apic = 1              apic_cpuid_x2apic = 0
+  apic_base_msr = 0x00000000fee00900
+  apic_status = ok                 apic_madt_ok = 1
+  apic_ready = 1                   apic_fallback_pic = 0
+  apic_mmio_failed = 0             apic_eoi_count = 0
+  apic_irq1_active = 0             apic_irq_global_enabled = 0
+
+  apic_lapic_phys = 0xfee00000     apic_lapic_va = 0xfee00000
+  apic_lapic_mmio_pages = 1        apic_lapic_mmio_split = 1
+  apic_lapic_mmio_tables = 1
+  apic_lapic_id = 0                apic_lapic_version = 0x14
+  apic_lapic_max_lvt = 5           apic_lapic_lvt_masked = 6
+  apic_lapic_svr = 0xff            apic_lapic_enabled = 0
+  apic_lapic_tpr = 0xff
+  apic_boot_apic_id = 0            apic_lapic_id_matches = 1
+  apic_lapic_in_madt = 1           apic_lapic_processor_enabled = 1
+
+  apic_ioapic_count = 1
+  ioapic[0] id=0 madt_id=0 id_match=1 version=0x20 gsi_base=0
+            redir=24 masked=24 phys=0xfec00000 mmio_split=1
+```
+
+I/O APIC QEMU q35 melaporkan versi `0x20` (bukan `0x11`), dan jumlah entry
+diturunkan dari register Version — bukan diasumsikan 24.
+
+### QEMU — routing
+
+```
+irq_route_valid = 15   irq_route_cascade = 1
+irq_route_no_gsi = 0   irq_route_conflicts = 0
+
+route[0]  irq=0  gsi=2  vector=0x30 ioapic=0 redir=2  polarity=default     trigger=default status=ok
+route[1]  irq=1  gsi=1  vector=0x31 ioapic=0 redir=1  polarity=default     trigger=default status=ok
+route[2]  irq=2  gsi=2  vector=0x32 ioapic=- redir=0  polarity=default     trigger=default status=cascade
+route[5]  irq=5  gsi=5  vector=0x35 ioapic=0 redir=5  polarity=active-high trigger=level   status=ok
+route[9]  irq=9  gsi=9  vector=0x39 ioapic=0 redir=9  polarity=active-high trigger=level   status=ok
+```
+
+### Fallback PIC
+
+| Build | `apic_status` | `apic_ready` | `fallback_pic` | Exit | BOOTOK |
+|---|---|---|---|---|---|
+| normal | `ok` | 1 | 0 | 33 | ya |
+| `WOS_FAULT_APIC_NONE` | `cpuid-tidak-mendukung` | 0 | 1 | 33 | ya |
+| `WOS_FAULT_APIC_MMIO` | `ok` | 0 | 1 | 33 | ya |
+
+Ketiga kasus mempertahankan `irq_pic_masked = 1` dan
+`apic_irq_global_enabled = 0`.
+
+### Catatan N7.5b
+
+- **Alias cache adalah masalah nyata, bukan teoretis.** Memetakan APIC ke VA
+  baru dengan UC sambil membiarkan identity WB menghasilkan dua pemetaan untuk
+  satu alamat fisik. Karena itu halaman 2 MiB dipecah di tempat dan hanya
+  halaman register yang diubah menjadi UC.
+- **`vmm_map_mmio()` menolak menimpa entri yang menunjuk alamat fisik lain.**
+  Menimpanya akan memetakan ulang halaman lain secara diam-diam.
+- **IRQ2 harus dikecualikan dari routing.** Tanpa itu, IRQ2 (tanpa ISO)
+  memetakan ke GSI2 dan berbenturan dengan IRQ0 yang di-override ke GSI2 —
+  konflik palsu yang menyembunyikan masalah sebenarnya.
+- **`SVR.EN` sengaja tidak diset.** Mengaktifkan LAPIC sebelum handler ada
+  berarti membuka jalur interrupt yang belum siap; `lapic_enable()` disiapkan
+  untuk N7.5c.
+- **Entry yang dimask diberi vector 0xFF**, sehingga unmask tak sengaja
+  berujung spurious, bukan vektor tanpa handler.
+
+## Keterbatasan yang diketahui (status N1–N7.5b)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -637,12 +753,14 @@ GSI 2 pada mesin ini. Itu sebabnya routing tidak boleh diasumsikan `irq == gsi`.
 13. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
     manager.
 14. **Interrupt global belum pernah diaktifkan.** PIC sudah di-remap dan
-    dimask, tetapi belum ada `sti`, LAPIC, timer, maupun routing I/O APIC.
-    Vektor 32–255 masih menunjuk satu stub "tak terduga".
+    dimask, LAPIC dan I/O APIC sudah dikonfigurasi, tetapi belum ada `sti`,
+    timer, maupun redirection entry yang di-unmask. Vektor 32–255 masih
+    menunjuk satu stub "tak terduga".
 15. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
 16. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
-17. **Fitur CPU yang mengubah semantik memori** (NX per-halaman, `CR0.WP`,
-    SMEP, SMAP, PCID) belum diaktifkan; lihat tabel penundaan di README.
+17. **Belum ada dukungan PAT**, sehingga tipe cache hanya dapat dipilih lewat
+    `PCD`/`PWT` (WB, WT, UC-, UC); write-combining untuk framebuffer belum
+    mungkin.
 18. **Keyboard hanya PS/2 lewat i8042.** Perangkat USB-only butuh xHCI + HID.
     Jalur "tanpa controller" hanya diverifikasi lewat build simulasi.
 19. **Kursor selalu di akhir baris.** Panah kiri/kanan, Insert/Delete, dan key
@@ -656,11 +774,19 @@ GSI 2 pada mesin ini. Itu sebabnya routing tidak boleh diasumsikan `irq == gsi`.
     ulang BootInfo/memmap/ACPI ke higher-half lebih dulu.
 24. **SMEP, SMAP, PCID, dan SYSCALL belum diaktifkan.** NX dan `CR0.WP` sudah
     aktif sejak N7.3; SMEP/SMAP butuh pemisahan peta user/kernel (N8).
+25. **Hanya xAPIC.** x2APIC dilaporkan `x2apic-belum-didukung` dan memakai
+    fallback PIC. MSI/MSI-X belum ada; routing hanya lewat pin I/O APIC.
+26. **Local APIC software-disabled** pada N7.5b (`SVR.EN = 0`).
+    `lapic_enable()` sudah ada dan diuji, tetapi belum dipanggil.
+27. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
+    tidak ada alias dengan cache type berbeda.
+28. **IRQ1 belum aktif**; input masih polling seperti N6.
 
 ## Yang belum diuji (dan tidak diklaim)
 
 - Boot pada perangkat keras dengan Secure Boot aktif.
-- Timer, interrupt perangkat, dan syscall — belum ada implementasinya.
+- Timer dan syscall — belum ada implementasinya. Interrupt perangkat belum
+  pernah dikirim; APIC baru dikonfigurasi, belum dipakai menerima interrupt.
 - Keyboard pada perangkat keras fisik dan keyboard USB belum diuji.
 - Fitur CPU seperti SMEP/SMAP/PCID/LA57 baru sebatas terdeteksi; efeknya
   belum diuji karena belum diaktifkan.

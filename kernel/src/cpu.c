@@ -87,7 +87,7 @@ void cpu_detect(wos_cpu_t *c)
         c->vendor[i] = 0;
     c->max_leaf = c->max_ext_leaf = 0;
     c->family = c->model = c->stepping = 0;
-    c->f_edx = c->f_ecx = c->e_edx = c->e_ecx = 0;
+    c->f_ebx = c->f_edx = c->f_ecx = c->e_edx = c->e_ecx = 0;
     c->x_ebx = c->x_ecx = c->x_edx = 0;
     c->has_leaf1 = c->has_ext = c->has_leaf7 = 0;
 
@@ -100,6 +100,7 @@ void cpu_detect(wos_cpu_t *c)
 
     if (c->max_leaf >= 1) {
         cpuid(1, 0, &a, &b, &cc, &d);
+        c->f_ebx = b; /* [31:24] = initial APIC ID */
         c->f_ecx = cc;
         c->f_edx = d;
         c->stepping = a & 0xF;

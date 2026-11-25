@@ -46,7 +46,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -141,6 +141,13 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_paging.c" \
           "$ROOT/kernel/src/paging.c"
     echo "   ld  test_paging.exe"
+
+    echo "== unit test host (APIC) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_apic.exe" \
+          "$ROOT/tests/test_apic.c" \
+          "$ROOT/kernel/src/apic.c" \
+          "$ROOT/kernel/src/irqroute.c"
+    echo "   ld  test_apic.exe"
 
     echo "== unit test host (heap) =="
     "${HOSTCC[@]}" -o "$BUILD/test_heap.exe" \

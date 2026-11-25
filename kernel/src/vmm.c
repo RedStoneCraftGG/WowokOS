@@ -456,6 +456,132 @@ int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
     return 1;
 }
 
+/* Membersihkan TLB dengan memuat ulang CR3. PGE tidak dipakai, jadi semua
+ * entri non-global ikut terbuang. */
+static void tlb_flush(void)
+{
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("movq %0, %%cr3" ::"r"(cr3) : "memory");
+}
+
+int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
+                 vmm_mmio_stat_t *stat)
+{
+    if (pmm == 0 || bytes == 0)
+        return 0;
+    if ((phys & 0xFFFULL) != 0)
+        return 0;
+    if (phys + bytes < phys) /* overflow */
+        return 0;
+    if (phys + bytes > WOS_VMM_IDENTITY_BYTES)
+        return 0; /* di luar jendela identitas yang dipetakan loader */
+
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    uint64_t *l4 = (uint64_t *)(uintptr_t)(cr3 & PTE_ADDR_MASK);
+
+    const int nx = (cpu_read_efer() & EFER_NXE_BIT) != 0;
+    const uint64_t mmio_flags = paging_mmio_flags(nx);
+
+    uint64_t pages = 0;
+    uint64_t splits = 0;
+    uint64_t tables = 0;
+    int reused = 0;
+
+    for (uint64_t a = phys; a < phys + bytes; a += WOS_PAGE_SIZE) {
+        uint64_t e = l4[PML4_INDEX(a)];
+        if ((e & PTE_P) == 0) {
+            klog(WOS_LOG_ERROR, "vmm: MMIO di luar PML4 yang terpetakan");
+            return 0;
+        }
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+        e = pdpt[PDPT_INDEX(a)];
+        if ((e & PTE_P) == 0 || (e & PTE_PS)) {
+            klog(WOS_LOG_ERROR, "vmm: MMIO tidak dapat ditelusuri ke page directory");
+            return 0;
+        }
+        uint64_t *pd = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+
+        uint64_t pi = PD_INDEX(a);
+        uint64_t pe = pd[pi];
+        uint64_t *pt;
+
+        if ((pe & PTE_P) == 0) {
+            /* Jendela identitas seharusnya sudah memetakan seluruh 0..8 GiB.
+             * Membuat pemetaan baru di sini berarti menebak, jadi ditolak. */
+            klog(WOS_LOG_ERROR, "vmm: halaman MMIO belum dipetakan");
+            return 0;
+        }
+
+        if (pe & PTE_PS) {
+            uint64_t t = pmm_alloc(pmm);
+            if (t == 0) {
+                klog(WOS_LOG_ERROR, "vmm: PMM habis untuk memecah halaman MMIO");
+                return 0;
+            }
+            volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)t;
+            for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+                z[i] = 0;
+
+            pt = (uint64_t *)(uintptr_t)t;
+            if (!paging_split_large(pd, pi, pt)) {
+                klog(WOS_LOG_ERROR, "vmm: entri 2 MiB tidak dapat dipecah (PAT?)");
+                pmm_free(pmm, t, 1);
+                return 0;
+            }
+            /* Entri PD baru tidak butuh PCD: atribut cache ditentukan entri
+             * leaf 4 KiB, bukan page directory. */
+            pt_set(pd, pi, t | PTE_P | PTE_RW);
+            tables++;
+            splits++;
+        } else {
+            pt = (uint64_t *)(uintptr_t)(pe & PTE_ADDR_MASK);
+            reused = 1;
+        }
+
+        uint64_t idx = PT_INDEX(a);
+        uint64_t leaf = pt[idx];
+        if (paging_leaf_mismatch(leaf, a)) {
+            /* Alias fisik yang berbeda: menimpanya akan memetakan ulang
+             * halaman lain secara diam-diam. */
+            klog(WOS_LOG_ERROR, "vmm: entri leaf menunjuk alamat fisik lain");
+            return 0;
+        }
+        if (leaf & PTE_PS) {
+            klog(WOS_LOG_ERROR, "vmm: entri leaf 4 KiB tidak valid");
+            return 0;
+        }
+
+        pt_set(pt, idx, a | mmio_flags);
+        pages++;
+    }
+
+    tlb_flush();
+
+    /* Validasi hasil: setiap halaman harus terbaca sebagai UC dan menunjuk
+     * alamat fisik yang sama. */
+    for (uint64_t a = phys; a < phys + bytes; a += WOS_PAGE_SIZE) {
+        uint64_t leaf = paging_walk_entry(l4, a);
+        if ((leaf & PTE_P) == 0 || (leaf & PTE_PS) ||
+            (leaf & (PTE_PCD | PTE_PWT)) != (PTE_PCD | PTE_PWT) ||
+            (leaf & PTE_ADDR_MASK) != a) {
+            klog(WOS_LOG_ERROR, "vmm: validasi atribut MMIO gagal");
+            return 0;
+        }
+    }
+
+    if (va_out)
+        *va_out = phys; /* identity: VA == PA */
+    if (stat) {
+        stat->pages = pages;
+        stat->split_pages = splits;
+        stat->table_pages = tables;
+        stat->reused_table = reused;
+    }
+    return 1;
+}
+
 void vmm_dump(const vmm_state_t *st)
 {
     kputs("\n-- vmm --\n");

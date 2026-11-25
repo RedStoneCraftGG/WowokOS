@@ -42,6 +42,7 @@ static uint64_t g_pml4[512] __attribute__((aligned(4096)));
 static uint64_t g_pdpt_low[512] __attribute__((aligned(4096)));
 static uint64_t g_pd_low[512] __attribute__((aligned(4096)));
 static uint64_t g_pt[512] __attribute__((aligned(4096)));
+static uint64_t g_pt2[512] __attribute__((aligned(4096)));
 static uint64_t g_pdpt_high[512] __attribute__((aligned(4096)));
 static uint64_t g_pd_high[512] __attribute__((aligned(4096)));
 
@@ -56,6 +57,7 @@ static void build_tables(void)
     memset(g_pdpt_low, 0, sizeof(g_pdpt_low));
     memset(g_pd_low, 0, sizeof(g_pd_low));
     memset(g_pt, 0, sizeof(g_pt));
+    memset(g_pt2, 0, sizeof(g_pt2));
     memset(g_pdpt_high, 0, sizeof(g_pdpt_high));
     memset(g_pd_high, 0, sizeof(g_pd_high));
 
@@ -217,6 +219,104 @@ static void test_walk_entry(void)
     g_pd_low[2] = 0;
 }
 
+static void test_split_large(void)
+{
+    printf("[pecah halaman 2 MiB]\n");
+    build_tables();
+
+    /* index 2 = halaman 2 MiB pada 0x400000 */
+    g_pd_low[2] = 0x400000ULL | PTE_P | PTE_RW | PTE_PS | PTE_NX;
+    memset(g_pt2, 0, sizeof(g_pt2));
+
+    CHECK_EQ(paging_split_large(g_pd_low, 2, g_pt2), 1);
+    /* atribut dipertahankan, PS dibuang, alamat bertambah 4 KiB per entri */
+    CHECK_EQ(g_pt2[0], 0x400000ULL | PTE_P | PTE_RW | PTE_NX);
+    CHECK_EQ(g_pt2[1], 0x401000ULL | PTE_P | PTE_RW | PTE_NX);
+    CHECK_EQ(g_pt2[511], 0x5FF000ULL | PTE_P | PTE_RW | PTE_NX);
+    CHECK_EQ(g_pt2[0] & PTE_PS, 0);
+
+    /* seluruh 512 entri terisi: tidak ada lubang di region itu */
+    int present = 0;
+    for (int i = 0; i < 512; i++)
+        if (g_pt2[i] & PTE_P)
+            present++;
+    CHECK_EQ(present, 512);
+
+    /* entri yang bukan 2 MiB ditolak */
+    CHECK_EQ(paging_split_large(g_pd_low, 1, g_pt2), 0);
+    /* entri kosong ditolak */
+    CHECK_EQ(paging_split_large(g_pd_low, 5, g_pt2), 0);
+    /* argumen NULL ditolak */
+    CHECK_EQ(paging_split_large(0, 0, g_pt2), 0);
+    CHECK_EQ(paging_split_large(g_pd_low, 2, 0), 0);
+
+    /* PAT halaman besar tidak dapat dipindahkan ke entri 4 KiB -> ditolak */
+    g_pd_low[4] = 0x800000ULL | PTE_P | PTE_RW | PTE_PS | PTE_PAT_LARGE;
+    CHECK_EQ(paging_split_large(g_pd_low, 4, g_pt2), 0);
+    g_pd_low[4] = 0;
+}
+
+static void test_mmio_flags(void)
+{
+    printf("[atribut halaman MMIO]\n");
+    uint64_t f = paging_mmio_flags(1);
+    CHECK_EQ(f & PTE_P, PTE_P);
+    CHECK_EQ(f & PTE_RW, PTE_RW);
+    CHECK_EQ(f & PTE_PCD, PTE_PCD);
+    CHECK_EQ(f & PTE_PWT, PTE_PWT);
+    CHECK_EQ(f & PTE_NX, PTE_NX);
+    CHECK_EQ(f & PTE_PS, 0);
+
+    f = paging_mmio_flags(0);
+    CHECK_EQ(f & PTE_NX, 0);
+    CHECK_EQ(f & (PTE_PCD | PTE_PWT), PTE_PCD | PTE_PWT);
+
+    /* deteksi entri leaf yang menunjuk alamat fisik lain */
+    CHECK_EQ(paging_leaf_mismatch(0, 0x1000), 0);
+    CHECK_EQ(paging_leaf_mismatch(0x1000ULL | PTE_P, 0x1000), 0);
+    CHECK_EQ(paging_leaf_mismatch(0x2000ULL | PTE_P, 0x1000), 1);
+}
+
+static void test_mmio_identity_window(void)
+{
+    printf("[MMIO pada jendela identitas]\n");
+    build_tables();
+
+    /* halaman 2 MiB identitas 0x600000..0x7FFFFF */
+    g_pd_low[3] = 0x600000ULL | PTE_P | PTE_RW | PTE_PS | PTE_NX;
+    memset(g_pt2, 0, sizeof(g_pt2));
+    CHECK_EQ(paging_split_large(g_pd_low, 3, g_pt2), 1);
+
+    /* hanya satu halaman yang diubah menjadi UC */
+    uint64_t va = 0x600000ULL + 0x3000ULL;
+    uint64_t idx = PT_INDEX(va);
+    g_pt2[idx] = va | paging_mmio_flags(1);
+
+    /* halaman lain tetap RW+NX tanpa PCD: atribut cache tidak bocor */
+    int plain = 0;
+    for (int i = 0; i < 512; i++) {
+        if ((uint64_t)i == idx)
+            continue;
+        if ((g_pt2[i] & PTE_PCD) == 0 && (g_pt2[i] & PTE_NX))
+            plain++;
+    }
+    CHECK_EQ(plain, 511);
+
+    /* alamat fisik itu hanya punya SATU pemetaan di tabel ini */
+    int hits = 0;
+    for (int i = 0; i < 512; i++)
+        if ((g_pt2[i] & PTE_ADDR_MASK) == (va & PTE_ADDR_MASK))
+            hits++;
+    CHECK_EQ(hits, 1);
+
+    /* setelah entri PD diganti PT, walker melihat entri 4 KiB */
+    g_pd_low[3] = ptr(g_pt2) | PTE_P | PTE_RW;
+    uint64_t e = paging_walk_entry(g_pml4, va);
+    CHECK_EQ(e & PTE_PS, 0);
+    CHECK_EQ(e & (PTE_PCD | PTE_PWT), PTE_PCD | PTE_PWT);
+    CHECK_EQ(e & PTE_ADDR_MASK, va);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -231,6 +331,9 @@ int main(void)
     test_dedupe();
     test_flags_policy();
     test_walk_entry();
+    test_split_large();
+    test_mmio_flags();
+    test_mmio_identity_window();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

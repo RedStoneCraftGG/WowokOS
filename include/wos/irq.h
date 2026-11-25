@@ -37,6 +37,9 @@ void irq_spurious(uint32_t vector);
 uint64_t irq_eoi_count(void);
 uint64_t irq_spurious_count(void);
 
+/* RFLAGS.IF yang sebenarnya, dibaca dari register — bukan konstanta. */
+int irq_interrupts_enabled(void);
+
 int irq_selftest(void);
 void irq_dump(void);
 

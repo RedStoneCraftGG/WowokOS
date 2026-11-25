@@ -130,3 +130,40 @@ uint64_t paging_kernel_flags(uint64_t va, uint64_t text_start, uint64_t rodata_s
 
     return PTE_P | PTE_RW | nx_bit; /* .data/.bss: writable, NX */
 }
+
+int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt)
+{
+    if (pd == 0 || pt == 0)
+        return 0;
+
+    uint64_t e = pd[index];
+    if ((e & PTE_P) == 0 || (e & PTE_PS) == 0)
+        return 0;
+
+    /* Tanpa dukungan PAT, bit 12 pada halaman 2 MiB berarti PAT dan tidak
+     * dapat dipindahkan ke entri 4 KiB (di sana bit 12 adalah bagian
+     * alamat). Menyalinnya akan menghasilkan alamat fisik yang salah,
+     * jadi entri seperti ini ditolak alih-alih ditebak. */
+    if (e & PTE_PAT_LARGE)
+        return 0;
+
+    uint64_t base = e & PTE_2M_MASK;
+    uint64_t flags = e & ~(PTE_2M_MASK | PTE_PS | PTE_PAT_LARGE);
+
+    for (uint64_t i = 0; i < 512; i++)
+        pt[i] = (base + i * 0x1000ULL) | flags;
+
+    return 1;
+}
+
+uint64_t paging_mmio_flags(int nx)
+{
+    return PTE_P | PTE_RW | PTE_PCD | PTE_PWT | (nx ? PTE_NX : 0);
+}
+
+int paging_leaf_mismatch(uint64_t leaf, uint64_t expect_pa)
+{
+    if ((leaf & PTE_P) == 0)
+        return 0;
+    return (leaf & PTE_ADDR_MASK) != (expect_pa & PTE_ADDR_MASK);
+}

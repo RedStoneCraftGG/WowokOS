@@ -13,6 +13,7 @@ typedef struct wos_cpu {
     uint32_t model;
     uint32_t stepping;
 
+    uint32_t f_ebx; /* leaf 1 EBX (bit 31:24 = initial APIC ID) */
     uint32_t f_edx; /* leaf 1 EDX */
     uint32_t f_ecx; /* leaf 1 ECX */
     uint32_t e_edx; /* leaf 0x80000001 EDX */

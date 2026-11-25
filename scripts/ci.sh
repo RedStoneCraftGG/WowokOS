@@ -84,6 +84,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-paging.log") (page table)"
     || { cat "$CI/test-heap.log"; fail "unit test heap gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-heap.log") (heap)"
 
+"$ROOT/build/test_apic.exe" > "$CI/test-apic.log" 2>&1 \
+    || { cat "$CI/test-apic.log"; fail "unit test APIC gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-apic.log") (APIC/routing)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -176,6 +180,24 @@ grep -q "irq_global_enabled = 0" "$NORM" || fail "interrupt global aktif padahal
 grep -q "PIC di-remap ke 0x20; seluruh IRQ dimask; IF tetap 0" "$NORM" \
     || fail "status remap PIC tidak dilaporkan"
 ok "MADT tervalidasi, PIC di-remap+dimask, RFLAGS.IF tetap 0"
+
+grep -q "apic_status = ok" "$NORM" || fail "status APIC bukan ok"
+grep -q "apic_ready = 1" "$NORM" || fail "APIC tidak siap"
+grep -q "apic_fallback_pic = 0" "$NORM" || fail "fallback PIC aktif padahal APIC siap"
+grep -q "apic_lapic_mmio_split = 1" "$NORM" || fail "halaman 2 MiB LAPIC tidak dipecah"
+grep -q "apic_lapic_mmio_pages = 1" "$NORM" || fail "halaman MMIO LAPIC tidak dipetakan"
+grep -q "apic_lapic_enabled = 0" "$NORM" || fail "Local APIC diaktifkan padahal belum boleh"
+grep -q "apic_lapic_svr = 0x00000000000000ff" "$NORM" || fail "spurious vector bukan 0xFF"
+grep -q "apic_lapic_tpr = 0x00000000000000ff" "$NORM" || fail "TPR bukan 0xFF"
+grep -q "apic_lapic_lvt_masked = 6" "$NORM" || fail "LVT tidak seluruhnya dimask"
+grep -q "apic_lapic_id_matches = 1" "$NORM" || fail "APIC ID MMIO tidak cocok dengan CPUID"
+grep -q "apic_ioapic_count = 1" "$NORM" || fail "I/O APIC tidak terinisialisasi"
+grep -q "redir=24 masked=24" "$NORM" || fail "redirection entry tidak seluruhnya dimask"
+grep -q "irq_route_valid = 15" "$NORM" || fail "jumlah route valid tidak sesuai"
+grep -q "irq_route_cascade = 1" "$NORM" || fail "IRQ2 kaskade tidak dilaporkan"
+grep -q "irq_route_conflicts = 0" "$NORM" || fail "ada konflik routing"
+grep -q "apic_irq_global_enabled = 0" "$NORM" || fail "IF aktif setelah inisialisasi APIC"
+ok "APIC: LAPIC MMIO UC, 24 redirection entry dimask, 15 route, IF tetap 0"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
@@ -291,6 +313,34 @@ grep -q "controller_i8042 = tidak ada" "$KNORM" || fail "tanpa-ps2: status contr
 grep -q "keyboard = tidak tersedia" "$KNORM" || fail "tanpa-ps2: status keyboard tidak dilaporkan"
 grep -q '^BOOTOK$' "$KNORM" || fail "tanpa-ps2: BOOTOK tidak muncul"
 ok "tanpa-ps2: kernel tetap boot dan melaporkan keyboard tidak tersedia"
+
+# ---------------------------------------------------------------- #
+apic_fallback_case() {
+    local name="$1" macro="$2" expect="$3"
+    step "APIC fallback: $name"
+
+    WOS_EXTRA_KERNEL_CFLAGS="-D$macro" bash "$ROOT/build.sh" \
+        > "$CI/build-$name.log" 2>&1 \
+        || { tail -20 "$CI/build-$name.log"; fail "$name: build gagal"; }
+
+    local log="$CI/serial-$name.log"
+    local norm="$CI/serial-$name.norm"
+    boot "$log"
+    local rc=$?
+    sed 's/\r$//' "$log" > "$norm"
+
+    [ "$rc" -eq 33 ] || fail "$name: exit $rc, bukan 33"
+    grep -q '^BOOTOK$' "$norm" || fail "$name: BOOTOK tidak muncul"
+    grep -q "$expect" "$norm" || fail "$name: '$expect' tidak ditemukan"
+    grep -q "apic_ready = 0" "$norm" || fail "$name: APIC dilaporkan siap"
+    grep -q "apic_fallback_pic = 1" "$norm" || fail "$name: fallback PIC tidak dilaporkan"
+    grep -q "irq_pic_masked = 1" "$norm" || fail "$name: PIC tidak dimask"
+    grep -q "apic_irq_global_enabled = 0" "$norm" || fail "$name: IF aktif"
+    ok "$name: fallback PIC, PIC tetap dimask, BOOTOK, IF=0"
+}
+
+apic_fallback_case "apic-none" "WOS_FAULT_APIC_NONE" "apic_status = cpuid-tidak-mendukung"
+apic_fallback_case "apic-mmio" "WOS_FAULT_APIC_MMIO" "apic_mmio_failed = 1"
 
 # ---------------------------------------------------------------- #
 step "input keyboard (QMP send-key)"

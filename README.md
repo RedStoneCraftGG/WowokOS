@@ -48,6 +48,9 @@ heap.h         allocator free-list (murni, dapat diuji host)
 kmem.h         API kernel: kmalloc/kfree/kcalloc
 madt.h         parser MADT/APIC (murni, dapat diuji host)
 irq.h          rentang vektor, remap PIC, jalur EOI/spurious
+apic.h         LAPIC xAPIC + I/O APIC lewat akses register abstrak
+irqroute.h     tabel IRQ -> GSI -> vektor (murni)
+apic_hw.h      glue kernel: MMIO, init LAPIC/IOAPIC, dump
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -83,12 +86,16 @@ heap.c       allocator free-list: split/coalesce/validasi (murni)
 kmem.c       instance heap global + self-test boot
 madt.c       parser MADT defensif (murni)
 irq.c        remap + mask PIC, EOI, hitungan spurious
+apic.c       LAPIC/IOAPIC init lewat akses register abstrak (murni)
+irqroute.c   routing IRQ -> GSI -> vektor, deteksi konflik (murni)
+apic_hw.c    pemetaan MMIO UC, orkestrasi init, dump register
 string.c     runtime freestanding
 ```
 
 **Loader** (`loader/`): `efi.h`, `loader.c`, `trampoline.S`
 **Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`,
-`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`, `test_paging.c`, `test_heap.c`
+`test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`, `test_paging.c`,
+`test_heap.c`, `test_apic.c`
 **Alat** (`tools/`): `genfont.py`, `screenshot.py`, `keytest.py`
 **Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`,
 `input-test.sh`
@@ -172,6 +179,11 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Rentang vektor bebas tabrakan | 0x20–0x2F PIC, 0x30–0x7F perangkat, 0xFF spurious |
 | PIC di-remap dan dimask | `irq_init()`, IMR dibaca kembali = 0xFF |
 | EOI dan spurious | `irq_eoi()` dan `irq_spurious()` dengan penghitung terpisah |
+| xAPIC, bukan x2APIC | `apic_platform_check()` menolak x2APIC secara eksplisit |
+| APIC ID divalidasi | register MMIO vs CPUID.1:EBX[31:24] vs MADT |
+| MMIO UC tanpa alias | halaman 2 MiB dipecah; hanya halaman APIC jadi PCD\|PWT |
+| Redirection entry dimask | 24/24 diverifikasi dengan readback |
+| Konflik routing ditolak | GSI/vektor duplikat ditandai, tidak "diperbaiki" |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -392,17 +404,100 @@ irq_global_enabled = 0
 jalur EOI secara langsung (IRQ0 dan IRQ14 → master+slave) dan satu spurious.
 Spurious **tidak** mengirim EOI, sesuai perilaku 8259/LAPIC.
 
+## N7.5b: Local APIC dan I/O APIC
+
+### Strategi pemetaan MMIO
+
+`0xFEC00000` (I/O APIC) dan `0xFEE00000` (Local APIC) **sudah** berada di
+dalam jendela identitas 0–8 GiB, dan jendela itu memakai halaman 2 MiB.
+Ada dua pilihan yang tampak wajar, dan keduanya salah:
+
+1. **Memetakan ulang APIC ke VA baru dengan PCD.** Ini membuat dua pemetaan
+   untuk satu alamat fisik dengan cache type berbeda (WB di identity, UC di
+   VA baru). Alias seperti itu dapat menghasilkan akses dengan atribut yang
+   tidak konsisten dan justru dilarang oleh requirement.
+2. **Membiarkannya WB.** Akses MMIO dengan cache write-back bisa membaca nilai
+   basi dari cache, dan write bisa tertahan — register APIC bukan memori biasa.
+
+Yang dipakai: **halaman 2 MiB yang menaungi APIC dipecah di tempat** menjadi
+512 entri 4 KiB dengan atribut identik (`paging_split_large`), lalu **hanya
+halaman register APIC** diubah menjadi UC (`PCD|PWT`). Jadi:
+
+- tetap satu pemetaan per alamat fisik — tidak ada alias;
+- halaman lain di region 2 MiB itu tidak berubah atributnya;
+- `vmm_map_mmio()` memverifikasi setiap entri hasil: `P`, bukan `PS`,
+  `PCD|PWT` terpasang, dan alamat fisiknya sama. Kalau ada entri lama yang
+  menunjuk alamat fisik lain, pemetaan **ditolak**, bukan ditimpa.
+
+Tanpa PAT, `PCD=1 PWT=1` berarti UC. Entri 2 MiB yang memakai bit PAT (bit 12)
+ditolak oleh `paging_split_large()`, karena bit itu tidak dapat dipindahkan ke
+entri 4 KiB (di sana bit 12 adalah bagian alamat).
+
+### Local APIC
+
+```
+apic_base_msr = 0xfee00900          (EN=1, x2APIC=0, BSP=1)
+apic_lapic_id = 0                  apic_lapic_version = 0x14   max_lvt = 5
+apic_lapic_svr = 0xff              apic_lapic_enabled = 0
+apic_lapic_tpr = 0xff              apic_lapic_lvt_masked = 6
+```
+
+Urutan inisialisasi sengaja: **mask seluruh LVT → TPR = 0xFF → program
+spurious vector**. Bit `SVR.EN` **tidak** diset. Membiarkan APIC
+software-disabled adalah pilihan sadar: mengaktifkannya berarti membuka jalur
+interrupt yang handler-nya belum ada. `lapic_enable()` sudah tersedia dan
+diuji, tetapi hanya akan dipanggil di N7.5c setelah timer siap.
+
+### I/O APIC
+
+```
+ioapic[0] id=0 madt_id=0 id_match=1 version=0x20 gsi_base=0 redir=24 masked=24
+```
+
+Jumlah entry berasal dari register Version (`(ver >> 16) & 0xFF` + 1), bukan
+diasumsikan 24. Seluruh 24 entry dimask dan **dibaca kembali**; readback yang
+tidak menunjukkan bit mask membuat inisialisasi gagal. Entry yang dimask diberi
+vector `0xFF`, sehingga kalau suatu saat tidak sengaja di-unmask, interrupt
+diperlakukan sebagai spurious — bukan dikirim ke vektor tanpa handler.
+
+### Routing IRQ → GSI → vektor
+
+```
+route[0]  irq=0  gsi=2  vector=0x30 ioapic=0 redir=2  status=ok
+route[1]  irq=1  gsi=1  vector=0x31 ioapic=0 redir=1  status=ok
+route[2]  irq=2  gsi=2  vector=0x32 ioapic=-  redir=0  status=cascade
+route[5]  irq=5  gsi=5  vector=0x35 ioapic=0 redir=5  status=ok  (active-high, level)
+irq_route_valid = 15   cascade = 1   no_gsi = 0   conflicts = 0
+```
+
+IRQ2 adalah jalur kaskade PIC, jadi tidak dirutekan lewat I/O APIC kecuali
+MADT memberi override eksplisit untuknya. Tanpa aturan itu, IRQ2 akan memetakan
+ke GSI2 dan **berbenturan dengan IRQ0 yang di-override ke GSI2** — konflik
+palsu yang akan menyembunyikan masalah nyata.
+
+Konflik GSI atau vektor tidak diperbaiki diam-diam: route ditandai
+`konflik-gsi`/`konflik-vektor` dan dihitung.
+
+### Fallback
+
+Kalau APIC tidak tersedia, gagal divalidasi, atau pemetaan MMIO gagal, kernel
+**tetap boot**: `apic_fallback_pic = 1`, PIC tetap di-remap dan tetap dimask,
+tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
+(`WOS_FAULT_APIC_NONE`, `WOS_FAULT_APIC_MMIO`).
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
    itu ditolak dengan pesan fatal.
 2. **Framebuffer dipetakan UC (PCD)**, bukan write-combining (butuh PAT).
 3. **Grid terminal dibatasi 320×100 sel** (statis, belum ada heap).
-4. **Page table loader** masih `WOS_MEM_LOADER` sampai CR3 diganti di N7.
+4. **Page table loader** sudah tidak dipakai setelah migrasi CR3, tetapi belum
+   dibebaskan: ditandai `WOS_MEM_LOADER` dan 12 halaman (~48 KiB) tertahan.
 5. **Belum ada initrd**; field `initrd_*` selalu nol.
 6. **UART MMIO** mengasumsikan register 8-bit stride 1.
-7. **Interrupt global tidak pernah diaktifkan** — belum ada `sti`, timer,
-   maupun driver LAPIC/PIC.
+7. **Interrupt global belum pernah diaktifkan** — tidak ada `sti`, timer,
+   maupun IRQ perangkat. LAPIC sudah dikonfigurasi tetapi software-disabled;
+   PIC di-remap dan dimask.
 8. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0 (N8).
 9. **Tidak ada unwinder**; dump menyebutkan hal ini secara eksplisit.
 10. **Verifikasi hanya di QEMU + OVMF**, dengan dua model CPU (`default`, `max`).
@@ -413,14 +508,22 @@ Spurious **tidak** mengirim EOI, sesuai perilaku 8259/LAPIC.
     belum ada Insert/Delete, dan belum ada key repeat.
 13. **Tab hanya melengkapi nama perintah**, bukan argumen atau path.
 14. **Tidak ada input dari serial**: konsol serial tetap keluaran saja.
+15. **Hanya xAPIC.** x2APIC dilaporkan `x2apic-belum-didukung` dan membuat
+    kernel memakai fallback PIC. MSI/MSI-X belum ada; routing hanya lewat pin
+    I/O APIC.
+16. **Local APIC software-disabled pada N7.5b** (`SVR.EN = 0`). `lapic_enable()`
+    sudah ada dan diuji, tetapi belum dipanggil.
+17. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
+    tidak ada alias dengan cache type berbeda. Ini bergantung pada identity
+    0–8 GiB yang masih dipertahankan.
+18. **IRQ1 belum aktif**; input masih polling seperti N6.
 
 ## Lisensi font
 
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.5b)
+## Langkah berikutnya (N7.5c)
 
-Inisialisasi Local APIC (validasi + SVR), pemetaan MMIO LAPIC/I/O APIC lewat
-VMM dengan permission perangkat, lalu routing IRQ→vektor lewat I/O APIC
-mengikuti MADT — dengan fallback PIC bila APIC tidak tersedia.
+Timer: LAPIC timer bila tersedia, kalibrasi yang dapat diuji, tick counter
+64-bit, dan baru setelah itu `sti` — dengan jalur EOI LAPIC yang sudah siap.

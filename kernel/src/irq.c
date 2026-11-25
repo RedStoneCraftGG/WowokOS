@@ -111,6 +111,11 @@ static int interrupts_enabled(void)
     return (flags & (1ULL << 9)) != 0;
 }
 
+int irq_interrupts_enabled(void)
+{
+    return interrupts_enabled();
+}
+
 int irq_selftest(void)
 {
     if (!g_initialized)
