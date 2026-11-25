@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include "wos/acpi.h"
+#include "wos/madt.h"
 
 static int g_pass;
 static int g_fail;
@@ -38,6 +39,12 @@ static int g_fail;
                    __LINE__, #a, #b, _a, _b);                           \
         }                                                               \
     } while (0)
+
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
 
 static void put32(uint8_t *p, uint32_t v)
 {
@@ -83,7 +90,8 @@ static void fix_rsdp_checksum(uint8_t *r, uint32_t len)
 #define OFF_RSDT 128
 #define OFF_SPCR 192
 #define OFF_SPCR2 320
-#define BUF_SIZE 512
+#define OFF_MADT 512
+#define BUF_SIZE 1024
 
 /*
  * Tabel ACPI harus berada di alamat yang muat 32 bit, karena RSDT memakai
@@ -265,6 +273,165 @@ static void test_no_spcr(void)
     CHECK_EQ(s.base, 0);
 }
 
+/* --- MADT --- */
+
+static uint64_t build_madt(uint8_t *buf, uint32_t *len_out)
+{
+    uint8_t *t = buf + OFF_MADT;
+    memset(t, 0, 256);
+
+    memcpy(t, "APIC", 4);
+    t[8] = 4; /* revision */
+    put32(t + 36, 0xFEE00000u); /* local APIC address */
+    put32(t + 40, 1);           /* PCAT_COMPAT */
+
+    uint32_t len = 44;
+
+    /* dua Local APIC */
+    t[len + 0] = 0; t[len + 1] = 8; t[len + 2] = 0; t[len + 3] = 0;
+    put32(t + len + 4, 1);
+    len += 8;
+    t[len + 0] = 0; t[len + 1] = 8; t[len + 2] = 1; t[len + 3] = 2;
+    put32(t + len + 4, 1);
+    len += 8;
+
+    /* satu I/O APIC */
+    t[len + 0] = 1; t[len + 1] = 12; t[len + 2] = 0; t[len + 3] = 0;
+    put32(t + len + 4, 0xFEC00000u);
+    put32(t + len + 8, 0);
+    len += 12;
+
+    /* ISO: IRQ5 -> GSI5, active-high level (0x000D) */
+    t[len + 0] = 2; t[len + 1] = 10; t[len + 2] = 0; t[len + 3] = 5;
+    put32(t + len + 4, 5);
+    put16(t + len + 8, 0x000D);
+    len += 10;
+
+    /* ISO: IRQ0 -> GSI2, default polarity/trigger */
+    t[len + 0] = 2; t[len + 1] = 10; t[len + 2] = 0; t[len + 3] = 0;
+    put32(t + len + 4, 2);
+    put16(t + len + 8, 0);
+    len += 10;
+
+    /* entri tak dikenal (tipe 4) */
+    t[len + 0] = 4; t[len + 1] = 6;
+    len += 6;
+
+    put32(t + 4, len);
+    fix_checksum(t, len);
+    if (len_out)
+        *len_out = len;
+    return (uint64_t)(uintptr_t)t;
+}
+
+static void test_madt_ok(void)
+{
+    printf("[MADT valid]\n");
+    uint32_t len = 0;
+    uint64_t t = build_madt(g_buf, &len);
+
+    madt_info_t m;
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 1);
+    CHECK_EQ(m.local_apic_address, 0xFEE00000u);
+    CHECK_EQ(m.lapic_count, 2);
+    CHECK_EQ(m.ioapic_count, 1);
+    CHECK_EQ(m.iso_count, 2);
+    CHECK_EQ(m.unknown_entries, 1);
+    CHECK_EQ(m.address_overridden, 0);
+
+    CHECK_EQ(m.lapic[0].processor_id, 0);
+    CHECK_EQ(m.lapic[1].apic_id, 2);
+
+    CHECK_EQ(m.ioapic[0].id, 0);
+    CHECK_EQ(m.ioapic[0].address, 0xFEC00000u);
+    CHECK_EQ(m.ioapic[0].gsi_base, 0);
+
+    /* 0x000D: polarity = bit0..1 = 1 (active high), trigger = bit2..3 = 3 (level) */
+    CHECK_EQ(m.iso[0].source, 5);
+    CHECK_EQ(m.iso[0].gsi, 5);
+    CHECK_EQ(m.iso[0].polarity, WOS_MADT_POLARITY_HIGH);
+    CHECK_EQ(m.iso[0].trigger, WOS_MADT_TRIGGER_LEVEL);
+
+    CHECK_EQ(m.iso[1].source, 0);
+    CHECK_EQ(m.iso[1].gsi, 2);
+    CHECK_EQ(m.iso[1].polarity, WOS_MADT_POLARITY_DEFAULT);
+    CHECK_EQ(m.iso[1].trigger, WOS_MADT_TRIGGER_DEFAULT);
+}
+
+static void test_madt_failures(void)
+{
+    printf("[MADT jalur gagal]\n");
+    uint32_t len = 0;
+    uint64_t t = build_madt(g_buf, &len);
+    uint8_t *raw = (uint8_t *)(uintptr_t)t;
+    madt_info_t m;
+
+    /* signature salah */
+    raw[0] = 'X';
+    CHECK_EQ(madt_parse(&m, raw, len), 0);
+    raw[0] = 'A';
+
+    /* checksum rusak */
+    raw[20] ^= 0xFF;
+    CHECK_EQ(madt_parse(&m, raw, len), 0);
+    raw[20] ^= 0xFF;
+
+    /* panjang header tidak cocok dengan panjang yang diberikan */
+    CHECK_EQ(madt_parse(&m, raw, len - 4), 0);
+
+    /* terlalu pendek */
+    CHECK_EQ(madt_parse(&m, raw, 40), 0);
+
+    /* NULL */
+    CHECK_EQ(madt_parse(&m, 0, len), 0);
+
+    /* sub-entri dengan panjang 0: tidak bisa dilangkahi */
+    uint8_t *copy = raw + 256; /* area kosong di buffer yang sama */
+    memcpy(copy, raw, len);
+    copy[45] = 0; /* panjang entri pertama = 0 */
+    fix_checksum(copy, len);
+    CHECK_EQ(madt_parse(&m, copy, len), 0);
+
+    /* sub-entri melewati akhir tabel */
+    memcpy(copy, raw, len);
+    copy[45] = 200; /* entri pertama mengaku 200 byte */
+    fix_checksum(copy, len);
+    CHECK_EQ(madt_parse(&m, copy, len), 0);
+
+    /* tipe LAPIC tapi panjang 4 (kurang dari 8) */
+    memcpy(copy, raw, len);
+    copy[45] = 4;
+    fix_checksum(copy, len);
+    CHECK_EQ(madt_parse(&m, copy, len), 0);
+}
+
+static void test_madt_override(void)
+{
+    printf("[MADT Local APIC override]\n");
+    uint32_t len = 0;
+    uint64_t t = build_madt(g_buf, &len);
+    uint8_t *raw = (uint8_t *)(uintptr_t)t;
+
+    /* tambahkan entri tipe 5 (12 byte) sebelum checksum dihitung ulang */
+    uint32_t off = 44;
+    while (off + 2 <= len && raw[off + 1] >= 2)
+        off += raw[off + 1];
+
+    raw[off + 0] = 5;
+    raw[off + 1] = 12;
+    raw[off + 2] = 0;
+    raw[off + 3] = 0;
+    put64(raw + off + 4, 0xFEE01000ULL);
+    len = off + 12;
+    put32(raw + 4, len);
+    fix_checksum(raw, len);
+
+    madt_info_t m;
+    CHECK_EQ(madt_parse(&m, raw, len), 1);
+    CHECK_EQ(m.address_overridden, 1);
+    CHECK_EQ(m.local_apic_address, 0xFEE01000u);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -280,6 +447,9 @@ int main(void)
     test_rsdt_fallback();
     test_failures();
     test_no_spcr();
+    test_madt_ok();
+    test_madt_failures();
+    test_madt_override();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -167,6 +167,16 @@ grep -q "self-test alignment/split/coalesce/exhaustion lulus" "$NORM" \
     || fail "self-test heap tidak lulus"
 ok "heap: 2 MiB di 0xffffffff88000000, 512 halaman PMM, kembali ke 1 blok kosong"
 
+grep -q "MADT tervalidasi" "$NORM" || fail "MADT tidak tervalidasi"
+grep -qE "madt_lapic_count = [1-9]" "$NORM" || fail "Local APIC tidak terdeteksi"
+grep -qE "madt_ioapic_count = [1-9]" "$NORM" || fail "I/O APIC tidak terdeteksi"
+grep -q "irq_pic_masked = 1" "$NORM" || fail "PIC tidak ter-mask setelah remap"
+grep -q "irq_pic1_imr = 0x00000000000000ff" "$NORM" || fail "IMR PIC master bukan 0xff"
+grep -q "irq_global_enabled = 0" "$NORM" || fail "interrupt global aktif padahal belum boleh"
+grep -q "PIC di-remap ke 0x20; seluruh IRQ dimask; IF tetap 0" "$NORM" \
+    || fail "status remap PIC tidak dilaporkan"
+ok "MADT tervalidasi, PIC di-remap+dimask, RFLAGS.IF tetap 0"
+
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")

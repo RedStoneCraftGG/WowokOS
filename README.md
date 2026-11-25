@@ -46,6 +46,8 @@ paging.h       walker page table 4-level + collect tabel
 vmm.h          page table milik kernel, migrasi CR3, map rentang baru
 heap.h         allocator free-list (murni, dapat diuji host)
 kmem.h         API kernel: kmalloc/kfree/kcalloc
+madt.h         parser MADT/APIC (murni, dapat diuji host)
+irq.h          rentang vektor, remap PIC, jalur EOI/spurious
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -79,6 +81,8 @@ paging.c     walker page table (murni, dapat diuji host)
 vmm.c        bangun/validasi/migrasi page table kernel, vmm_map_range
 heap.c       allocator free-list: split/coalesce/validasi (murni)
 kmem.c       instance heap global + self-test boot
+madt.c       parser MADT defensif (murni)
+irq.c        remap + mask PIC, EOI, hitungan spurious
 string.c     runtime freestanding
 ```
 
@@ -164,6 +168,10 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Split/coalesce | `heap_alloc`/`heap_free` dengan boundary tag |
 | Ukuran nol eksplisit | `heap_alloc(h, 0)` mengembalikan NULL dan dihitung `fail_calls` |
 | Tanpa heap di jalur panic | `panic.c`, `idt.c`, `exception.c` tidak memanggil kmalloc |
+| MADT defensif | `madt_parse()` memvalidasi signature, panjang, checksum, tiap sub-entri |
+| Rentang vektor bebas tabrakan | 0x20–0x2F PIC, 0x30–0x7F perangkat, 0xFF spurious |
+| PIC di-remap dan dimask | `irq_init()`, IMR dibaca kembali = 0xFF |
+| EOI dan spurious | `irq_eoi()` dan `irq_spurious()` dengan penghitung terpisah |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -338,6 +346,52 @@ Perilaku penting:
 dan `exception.c` tidak memanggil `kmalloc`; `kheap_ready()` menjadi gerbang
 agar heap tidak dipakai sebelum `heap_init` selesai.
 
+## N7.5a: fondasi interrupt controller
+
+**Rentang vektor** — exception CPU tidak boleh tertimpa:
+
+| Rentang | Pemakaian |
+|---|---|
+| `0x00`–`0x1F` | exception CPU (32 stub sejak N5) |
+| `0x20`–`0x2F` | IRQ0–15 lewat PIC 8259 (fallback legacy) |
+| `0x30`–`0x7F` | vektor perangkat lewat I/O APIC (N7.5b) |
+| `0xFF` | vektor spurious LAPIC |
+
+**MADT** diparse secara defensif: signature `APIC`, panjang header harus sama
+dengan panjang yang diberikan, checksum dihitung ulang, dan setiap sub-entri
+divalidasi panjangnya sebelum dilangkahi. Entri dengan panjang `0` atau yang
+melewati akhir tabel membuat parsing **berhenti dengan status gagal**, bukan
+melangkah ke memori acak. Entri tak dikenal dilewati berdasarkan panjangnya
+dan dihitung.
+
+Dari QEMU q35/OVMF:
+
+```
+madt_lapic_address = 0xfee00000   madt_flags = 0x1
+lapic[0] processor=0 apic_id=0 flags=0x1
+ioapic[0] id=0 addr=0xfec00000 gsi_base=0
+iso[0] irq=0  gsi=2  polarity=default     trigger=default
+iso[1] irq=5  gsi=5  polarity=active-high trigger=level
+iso[2] irq=9  gsi=9  polarity=active-high trigger=level
+iso[3] irq=10 gsi=10 polarity=active-high trigger=level
+iso[4] irq=11 gsi=11 polarity=active-high trigger=level
+madt_unknown_entries = 1
+```
+
+**PIC** di-remap ke `0x20`/`0x28` lalu seluruh IRQ di-mask; IMR dibaca kembali
+dan harus `0xFF`. **Tidak ada `sti`** — dan itu diverifikasi dari RFLAGS, bukan
+diasumsikan:
+
+```
+irq_pic_masked = 1        irq_pic1_imr = 0xff   irq_pic2_imr = 0xff
+irq_eoi_count = 2         irq_spurious_count = 1
+irq_global_enabled = 0
+```
+
+`irq_eoi_count` dan `irq_spurious_count` berasal dari self-test yang memanggil
+jalur EOI secara langsung (IRQ0 dan IRQ14 → master+slave) dan satu spurious.
+Spurious **tidak** mengirim EOI, sesuai perilaku 8259/LAPIC.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -365,7 +419,8 @@ agar heap tidak dipakai sebelum `heap_init` selesai.
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.5)
+## Langkah berikutnya (N7.5b)
 
-Interrupt foundation: evaluasi PIC/APIC dari MADT, jalur EOI, timer, lalu
-mengaktifkan interrupt secara bertahap — IRQ1 keyboard paling akhir.
+Inisialisasi Local APIC (validasi + SVR), pemetaan MMIO LAPIC/I/O APIC lewat
+VMM dengan permission perangkat, lalu routing IRQ→vektor lewat I/O APIC
+mengikuti MADT — dengan fallback PIC bila APIC tidak tersedia.

@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wos/acpi.h"
 #include "wos/bootinfo.h"
 #include "wos/console.h"
 #include "wos/cpu.h"
@@ -16,7 +17,9 @@
 #include "wos/idt.h"
 #include "wos/kmem.h"
 #include "wos/input.h"
+#include "wos/irq.h"
 #include "wos/log.h"
+#include "wos/madt.h"
 #include "wos/mem.h"
 #include "wos/vmm.h"
 #include "wos/panic.h"
@@ -111,6 +114,62 @@ static void dump_memmap(const wos_bootinfo_t *bi)
     kputdec(bi->memmap_count);
     kputs(")\n");
     kprintf_kv("usable_bytes", usable);
+}
+
+static uint32_t rd32u(const void *p)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+           ((uint32_t)b[3] << 24);
+}
+
+static void dump_madt(const madt_info_t *m)
+{
+    kputs("\n-- madt --\n");
+    kprintf_kh("madt_lapic_address", m->local_apic_address);
+    kprintf_kh("madt_flags", m->flags);
+    kprintf_kv("madt_lapic_count", (uint64_t)m->lapic_count);
+    kprintf_kv("madt_ioapic_count", (uint64_t)m->ioapic_count);
+    kprintf_kv("madt_iso_count", (uint64_t)m->iso_count);
+    kprintf_kv("madt_unknown_entries", m->unknown_entries);
+    kprintf_kv("madt_address_overridden", m->address_overridden ? 1 : 0);
+
+    for (int i = 0; i < m->lapic_count; i++) {
+        kputs("  lapic[");
+        kputdec((uint64_t)i);
+        kputs("] processor=");
+        kputdec(m->lapic[i].processor_id);
+        kputs(" apic_id=");
+        kputdec(m->lapic[i].apic_id);
+        kputs(" flags=");
+        kputhex(m->lapic[i].flags);
+        kputs("\n");
+    }
+    for (int i = 0; i < m->ioapic_count; i++) {
+        kputs("  ioapic[");
+        kputdec((uint64_t)i);
+        kputs("] id=");
+        kputdec(m->ioapic[i].id);
+        kputs(" addr=");
+        kputhex(m->ioapic[i].address);
+        kputs(" gsi_base=");
+        kputdec(m->ioapic[i].gsi_base);
+        kputs("\n");
+    }
+    for (int i = 0; i < m->iso_count; i++) {
+        const madt_iso_t *s = &m->iso[i];
+        kputs("  iso[");
+        kputdec((uint64_t)i);
+        kputs("] irq=");
+        kputdec(s->source);
+        kputs(" gsi=");
+        kputdec(s->gsi);
+        kputs(" polarity=");
+        kputs(madt_polarity_name(s->polarity));
+        kputs(" trigger=");
+        kputs(madt_trigger_name(s->trigger));
+        kputs("\n");
+    }
 }
 
 static void dump_input(int ready)
@@ -237,6 +296,30 @@ void kernel_main(const wos_bootinfo_t *bi)
     kprintf_kv("heap_pmm_pages", heap_pages);
     kprintf_kv("heap_table_pages", heap_tables);
     kheap_dump();
+
+    /* --- N7.5a: fondasi interrupt controller --- */
+    wos_acpi_t acpi;
+    madt_info_t madt;
+    int have_madt = 0;
+    if ((bi->flags & WOS_BI_FLAG_ACPI) != 0 && acpi_init(&acpi, bi->rsdp_phys)) {
+        const void *apic_table = acpi_find(&acpi, "APIC");
+        if (apic_table != 0) {
+            uint32_t len = rd32u((const uint8_t *)apic_table + 4);
+            have_madt = madt_parse(&madt, apic_table, len);
+        }
+    }
+    if (have_madt) {
+        klog(WOS_LOG_INFO, "MADT tervalidasi (signature, panjang, checksum, sub-entri)");
+        dump_madt(&madt);
+    } else {
+        klog(WOS_LOG_WARN, "MADT tidak tersedia/tidak valid; APIC belum dapat dikonfigurasi");
+    }
+
+    irq_init();
+    if (!irq_selftest())
+        kpanic("self-test jalur IRQ gagal");
+    klog(WOS_LOG_INFO, "PIC di-remap ke 0x20; seluruh IRQ dimask; IF tetap 0");
+    irq_dump();
 
 #ifdef WOS_FAULT_NX_EXEC
     klog(WOS_LOG_WARN, "fault injection: eksekusi halaman NX (.rodata)");

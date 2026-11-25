@@ -541,7 +541,73 @@ kebocoran.
   pernah dijalankan `scripts/ci.sh`. Sekarang sudah ditambahkan bersama
   `test_heap`, sehingga CI menjalankan delapan suite.
 
-## Keterbatasan yang diketahui (status N1–N7.4)
+## N7.5a — fondasi interrupt controller
+
+### Unit test host
+
+```
+ok  58 lulus, 0 gagal (ACPI/SPCR)
+```
+
+`test_acpi` kini juga mencakup parser MADT (sebelumnya hanya RSDP/XSDT/SPCR):
+
+| Area | Cakupan |
+|---|---|
+| MADT valid | 2 Local APIC, 1 I/O APIC, 2 ISO, 1 entri tak dikenal |
+| ISO decode | `0x000D` → active-high + level; `0x0000` → default/default |
+| signature salah | ditolak |
+| checksum rusak | ditolak |
+| panjang tidak cocok | header mengaku beda dengan panjang yang diberikan → ditolak |
+| tabel terlalu pendek | ditolak |
+| sub-entri panjang 0 | parsing berhenti, bukan melangkah ke memori acak |
+| sub-entri melewati akhir | ditolak |
+| tipe LAPIC dengan panjang 4 | ditolak (butuh 8) |
+| Local APIC override (tipe 5) | alamat diperbarui, `address_overridden = 1` |
+
+### QEMU — MADT dan PIC
+
+```
+-- madt --
+  madt_lapic_address = 0x00000000fee00000
+  madt_flags = 0x0000000000000001
+  madt_lapic_count = 1
+  madt_ioapic_count = 1
+  madt_iso_count = 5
+  madt_unknown_entries = 1
+  madt_address_overridden = 0
+  lapic[0] processor=0 apic_id=0 flags=0x1
+  ioapic[0] id=0 addr=0xfec00000 gsi_base=0
+  iso[0] irq=0  gsi=2  polarity=default     trigger=default
+  iso[1] irq=5  gsi=5  polarity=active-high trigger=level
+  iso[2] irq=9  gsi=9  polarity=active-high trigger=level
+  iso[3] irq=10 gsi=10 polarity=active-high trigger=level
+  iso[4] irq=11 gsi=11 polarity=active-high trigger=level
+
+-- irq --
+  irq_pic_vector_base = 0x20    irq_pic_vector_end = 0x2f
+  irq_dev_vector_base = 0x30    irq_dev_vector_end = 0x7f
+  irq_spurious_vector = 0xff
+  irq_pic_masked = 1
+  irq_pic1_imr = 0xff           irq_pic2_imr = 0xff
+  irq_eoi_count = 2
+  irq_spurious_count = 1
+  irq_global_enabled = 0
+```
+
+`iso[0] irq=0 → gsi=2` adalah override yang khas: IRQ0 (timer ISA) dipetakan ke
+GSI 2 pada mesin ini. Itu sebabnya routing tidak boleh diasumsikan `irq == gsi`.
+
+### Catatan N7.5a
+
+- `irq_global_enabled` dibaca dari **RFLAGS.IF**, bukan konstanta. Self-test
+  gagal bila interrupt ternyata aktif.
+- Jalur EOI diuji dengan memanggil `irq_eoi()` langsung untuk IRQ0 (master) dan
+  IRQ14 (slave lalu master). Spurious dihitung tanpa EOI.
+- PIC di-remap lalu **seluruh** IRQ dimask; IMR dibaca kembali dan harus `0xFF`.
+  Tanpa mask, IRQ yang tertunda bisa langsung masuk begitu `sti` dijalankan.
+- Belum ada `sti` di mana pun. LAPIC belum disentuh sama sekali (N7.5b).
+
+## Keterbatasan yang diketahui (status N1–N7.5a)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -570,8 +636,9 @@ kebocoran.
     belum dipakai.
 13. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
     manager.
-14. **Interrupt global belum pernah diaktifkan.** Tidak ada `sti`, timer,
-    LAPIC, atau PIC. Vektor 32–255 menunjuk satu stub "tak terduga".
+14. **Interrupt global belum pernah diaktifkan.** PIC sudah di-remap dan
+    dimask, tetapi belum ada `sti`, LAPIC, timer, maupun routing I/O APIC.
+    Vektor 32–255 masih menunjuk satu stub "tak terduga".
 15. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
 16. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
 17. **Fitur CPU yang mengubah semantik memori** (NX per-halaman, `CR0.WP`,

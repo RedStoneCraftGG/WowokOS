@@ -46,7 +46,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -108,7 +108,8 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     echo "== unit test host (ACPI + SPCR) =="
     "${HOSTCC[@]}" -o "$BUILD/test_acpi.exe" \
           "$ROOT/tests/test_acpi.c" \
-          "$ROOT/kernel/src/acpi.c"
+          "$ROOT/kernel/src/acpi.c" \
+          "$ROOT/kernel/src/madt.c"
     echo "   ld  test_acpi.exe"
 
     echo "== unit test host (dump exception) =="
