@@ -23,6 +23,8 @@
 
 extern uint8_t __kernel_start[];
 extern uint8_t __kernel_end[];
+extern uint8_t __kernel_text_start[];
+extern uint8_t __kernel_rodata_start[];
 
 static wos_cpu_t g_cpu;
 static vmm_state_t g_vmm;
@@ -204,16 +206,32 @@ void kernel_main(const wos_bootinfo_t *bi)
     mem_dump();
 
     /* --- N7.2: kernel-owned paging --- */
-    if (!vmm_build(&g_vmm, (pmm_t *)mem_pmm(), bi))
+    if (!vmm_build(&g_vmm, (pmm_t *)mem_pmm(), bi, cpu_has(&g_cpu, WOS_FEAT_NX)))
         kpanic("VMM gagal membangun page table");
+    if (!vmm_enable_protection(&g_vmm))
+        kpanic("gagal mengaktifkan proteksi (NXE/CR0.WP)");
     if (!vmm_validate(&g_vmm, (pmm_t *)mem_pmm(), bi))
         kpanic("page table baru tidak valid sebelum CR3 switch");
     klog(WOS_LOG_INFO, "page table kernel tervalidasi; memindahkan CR3");
     vmm_switch(&g_vmm);
     if (!vmm_post_check(&g_vmm, bi))
         kpanic("akses gagal setelah CR3 switch");
-    klog(WOS_LOG_INFO, "CR3 berpindah ke page table kernel; akses terverifikasi");
+    if (!vmm_read_check())
+        kpanic("baca sah dari .text/.rodata gagal");
+    klog(WOS_LOG_INFO, "CR3 berpindah; proteksi NX/WP aktif dan akses terverifikasi");
     vmm_dump(&g_vmm);
+
+#ifdef WOS_FAULT_NX_EXEC
+    klog(WOS_LOG_WARN, "fault injection: eksekusi halaman NX (.rodata)");
+    {
+        void (*fn)(void) = (void (*)(void))(uintptr_t)__kernel_rodata_start;
+        fn();
+    }
+#endif
+#ifdef WOS_FAULT_RO_WRITE
+    klog(WOS_LOG_WARN, "fault injection: tulis ke halaman read-only (.text)");
+    *(volatile uint64_t *)(uintptr_t)__kernel_text_start = 0;
+#endif
 
 #ifdef WOS_FAULT_VMM_UNMAP
     /* Uji negatif: VA di jendela higher-half yang sengaja tidak dipetakan.

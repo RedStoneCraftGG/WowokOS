@@ -149,6 +149,12 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Statistik halaman | total/usable/reserved/allocated/free di `pmm_t` |
 | Page table milik kernel | `vmm_build()` dari halaman PMM, tercatat ALLOCATED |
 | Migrasi CR3 aman | validasi sebelum switch, verifikasi sesudahnya |
+| NX per halaman | `PTE_NX` pada halaman 4 KiB image kernel dan seluruh identity |
+| `CR0.WP` | diaktifkan lalu diverifikasi lewat `cpu_read_cr0()` |
+| `.text` read-only + executable | `paging_kernel_flags()` per section |
+| `.rodata` read-only + NX | idem |
+| `.data`/`.bss`/stack writable + NX | idem |
+| Audit alias W^X | alias identity jendela kernel diberi permission sama, selalu NX |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -243,6 +249,52 @@ membebaskannya akan melemahkan invarian "reserved tidak pernah dialokasikan"
 yang dibangun di N7.1. Identifikasi dilakukan dengan menelusuri CR3 lama
 sebelum migrasi.
 
+## N7.3: memory protection
+
+**Keadaan register setelah konfigurasi** (dibaca ulang, bukan diasumsikan):
+
+| Register | Nilai | Arti |
+|---|---|---|
+| `EFER` | `0x0000000000000d00` | LME=1, LMA=1, **NXE=1** |
+| `CR0` | `0x0000000080010033` | PG, PE, **WP=1**, NE, MP |
+
+CPU pada mesin uji sudah memiliki `EFER.NXE` dan `CR0.WP` dari firmware,
+sehingga kernel tidak perlu menulis ulang (`prot_nxe_set_now = 0`,
+`prot_wp_set_now = 0`). Yang penting: nilainya **diverifikasi setelah
+konfigurasi**, karena dukungan CPUID tidak berarti fitur sudah aktif.
+
+Permission per region (halaman 4 KiB, bukan 2 MiB, agar bisa dibedakan):
+
+| Region | Halaman | Permission |
+|---|---|---|
+| `.text` | 10 | `P`, read-only, executable |
+| `.rodata` | 3 | `P`, read-only, NX |
+| `.data` + `.bss` + stack kernel | 155 | `P\|RW`, NX |
+| Framebuffer | 2 (2 MiB) | `P\|RW\|PCD`, NX |
+| Page table (via identity) | 14 | `P\|RW`, NX |
+| Identity 0–8 GiB lainnya | — | `P\|RW\|PS`, NX |
+
+**Audit alias W^X.** Identity mapping 0–8 GiB tetap ada, dan itu sempat
+membuat proteksi tidak berarti: alamat fisik kernel (`0x200000`) masih
+dipetakan RWX lewat identity, jadi menulis `.text` lewat alamat fisik akan
+berhasil meski higher-half-nya read-only. Perbaikannya: jendela identity
+yang menutupi image kernel diganti halaman 4 KiB dengan permission yang sama
+seperti higher-half, ditambah NX tanpa kecuali (eksekusi hanya lewat
+higher-half). `vmm_validate()` menolak migrasi bila alias `.text` masih
+writable atau masih executable.
+
+**Fault injection** (tiga build terpisah):
+
+| Kasus | CR2 | Error code | Arti |
+|---|---|---|---|
+| eksekusi `.rodata` | `0xFFFFFFFF8000A000` | `P=1 W=0 I=1` | proteksi, bukan halaman hilang |
+| tulis `.text` | `0xFFFFFFFF80000000` | `P=1 W=1 I=0` | pelanggaran write |
+| akses VA tak dipetakan | `0xFFFFFFFF90000000` | `P=0 W=1 I=0` | halaman memang tidak ada |
+
+Ketiganya menghasilkan dump register lengkap di serial **dan** TerminalWork,
+exit 65, dan tidak pernah diikuti `BOOTOK`. Baca sah dari `.text` dan
+`.rodata` (`vmm_read_check()`) tetap berhasil di bawah proteksi.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -270,8 +322,8 @@ sebelum migrasi.
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.3)
+## Langkah berikutnya (N7.4)
 
-NX per halaman, `CR0.WP`, validasi mapping read-only dan non-executable, serta
-fault injection untuk pelanggaran permission. Setelah itu N7.4 (heap) dan
-N7.5 (interrupt foundation).
+Kernel heap freestanding: allocator dengan split/coalesce, diuji untuk
+alignment, exhaustion, fragmentasi, dan double-free — dan tidak dipakai di
+jalur exception/panic.

@@ -62,6 +62,8 @@ uint64_t cpu_read_cr3(void);
 uint64_t cpu_read_cr4(void);
 uint64_t cpu_read_efer(void);
 uint64_t cpu_read_msr(uint32_t msr);
+void cpu_write_msr(uint32_t msr, uint64_t value);
+void cpu_write_cr0(uint64_t value);
 
 /* Mencetak hasil deteksi: terdeteksi, aktif, dan belum diaktifkan. */
 void cpu_dump(const wos_cpu_t *c);

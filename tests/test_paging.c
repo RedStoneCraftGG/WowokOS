@@ -154,6 +154,69 @@ static void test_dedupe(void)
     CHECK_EQ(n, 6); /* tetap 6, bukan 7 */
 }
 
+static void test_flags_policy(void)
+{
+    printf("[kebijakan permission]\n");
+    const uint64_t text = 0xFFFFFFFF80000000ULL;
+    const uint64_t rodata = 0xFFFFFFFF80001000ULL;
+    const uint64_t data = 0xFFFFFFFF80002000ULL;
+    const uint64_t end = 0xFFFFFFFF80003000ULL;
+
+    /* .text: present, read-only, executable */
+    uint64_t f = paging_kernel_flags(text, text, rodata, data, end, 1);
+    CHECK_EQ(f & PTE_P, PTE_P);
+    CHECK_EQ(f & PTE_RW, 0);
+    CHECK_EQ(f & PTE_NX, 0);
+
+    /* .rodata: present, read-only, NX */
+    f = paging_kernel_flags(rodata, text, rodata, data, end, 1);
+    CHECK_EQ(f & PTE_P, PTE_P);
+    CHECK_EQ(f & PTE_RW, 0);
+    CHECK_EQ(f & PTE_NX, PTE_NX);
+
+    /* .data/.bss: present, writable, NX */
+    f = paging_kernel_flags(data, text, rodata, data, end, 1);
+    CHECK_EQ(f & PTE_RW, PTE_RW);
+    CHECK_EQ(f & PTE_NX, PTE_NX);
+
+    /* di luar image: writable, NX */
+    f = paging_kernel_flags(end + 0x1000, text, rodata, data, end, 1);
+    CHECK_EQ(f & PTE_RW, PTE_RW);
+    CHECK_EQ(f & PTE_NX, PTE_NX);
+
+    /* tanpa dukungan NX: tidak boleh ada bit NX sama sekali */
+    for (uint64_t va = text; va < end; va += 0x1000) {
+        f = paging_kernel_flags(va, text, rodata, data, end, 0);
+        CHECK_EQ(f & PTE_NX, 0);
+    }
+}
+
+static void test_walk_entry(void)
+{
+    printf("[walk entry permission]\n");
+    build_tables();
+
+    /* 2 MiB page identity: flag RW|PS terlihat */
+    uint64_t e = paging_walk_entry(g_pml4, 0x1000);
+    CHECK_EQ(e & PTE_P, PTE_P);
+    CHECK_EQ(e & PTE_PS, PTE_PS);
+
+    /* 4 KiB page: entri leaf dari page table */
+    e = paging_walk_entry(g_pml4, 0x200000);
+    CHECK_EQ(e & PTE_ADDR_MASK, 0x300000ULL);
+    CHECK_EQ(e & PTE_PS, 0);
+
+    /* tidak dipetakan */
+    CHECK_EQ(paging_walk_entry(g_pml4, 0x40000000ULL), 0);
+    CHECK_EQ(paging_walk_entry(0, 0x1000), 0);
+
+    /* NX pada halaman 2 MiB terbaca */
+    g_pd_low[2] = 0x400000ULL | PTE_P | PTE_RW | PTE_PS | PTE_NX;
+    e = paging_walk_entry(g_pml4, 0x400000ULL);
+    CHECK_EQ(e & PTE_NX, PTE_NX);
+    g_pd_low[2] = 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -166,6 +229,8 @@ int main(void)
     test_walk_missing();
     test_collect();
     test_dedupe();
+    test_flags_policy();
+    test_walk_entry();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

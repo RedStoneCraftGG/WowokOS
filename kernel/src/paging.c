@@ -83,3 +83,50 @@ uint64_t paging_collect_tables(const uint64_t *pml4, uint64_t *out, uint64_t cap
     }
     return count;
 }
+
+uint64_t paging_walk_entry(const uint64_t *pml4, uint64_t va)
+{
+    if (pml4 == 0)
+        return 0;
+
+    uint64_t e = pml4[PML4_INDEX(va)];
+    if ((e & PTE_P) == 0 || (e & PTE_PS))
+        return 0;
+
+    const uint64_t *pdpt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    e = pdpt[PDPT_INDEX(va)];
+    if ((e & PTE_P) == 0)
+        return 0;
+    if (e & PTE_PS)
+        return e;
+
+    const uint64_t *pd = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    e = pd[PD_INDEX(va)];
+    if ((e & PTE_P) == 0)
+        return 0;
+    if (e & PTE_PS)
+        return e;
+
+    const uint64_t *pt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    e = pt[PT_INDEX(va)];
+    if ((e & PTE_P) == 0)
+        return 0;
+    return e;
+}
+
+uint64_t paging_kernel_flags(uint64_t va, uint64_t text_start, uint64_t rodata_start,
+                             uint64_t data_start, uint64_t kernel_end, int nx)
+{
+    uint64_t nx_bit = nx ? PTE_NX : 0;
+
+    if (va < text_start || va >= kernel_end)
+        return PTE_P | PTE_RW | nx_bit; /* padding / di luar image */
+
+    if (va < rodata_start)
+        return PTE_P; /* .text: read-only, executable (tanpa NX) */
+
+    if (va < data_start)
+        return PTE_P | nx_bit; /* .rodata: read-only, NX */
+
+    return PTE_P | PTE_RW | nx_bit; /* .data/.bss: writable, NX */
+}

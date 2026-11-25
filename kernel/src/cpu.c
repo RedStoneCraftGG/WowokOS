@@ -64,6 +64,16 @@ uint64_t cpu_read_msr(uint32_t msr)
     return ((uint64_t)hi << 32) | lo;
 }
 
+void cpu_write_msr(uint32_t msr, uint64_t value)
+{
+    __asm__ volatile("wrmsr" ::"a"((uint32_t)value), "d"((uint32_t)(value >> 32)), "c"(msr));
+}
+
+void cpu_write_cr0(uint64_t value)
+{
+    __asm__ volatile("mov %0, %%cr0" ::"r"(value) : "memory");
+}
+
 uint64_t cpu_read_efer(void)
 {
     return cpu_read_msr(0xC0000080u);

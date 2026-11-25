@@ -7,14 +7,12 @@
 #include "wos/pmm.h"
 
 /*
- * Kernel-owned paging (N7.2).
+ * Kernel-owned paging + proteksi memori (N7.2, N7.3).
  *
- * Kernel membangun page table sendiri dari halaman PMM, lalu memigrasikan
- * CR3. Identity mapping 0..8 GiB SENGAJA dipertahankan pada migrasi pertama
- * agar BootInfo, memory map, dan ACPI (yang masih diakses lewat alamat
- * fisik) tetap dapat dibaca, dan agar halaman page table baru sendiri tetap
- * dapat ditulis. Penghapusan identity mapping adalah pekerjaan tahap
- * berikutnya.
+ * Identity mapping 0..8 GiB dipertahankan, tetapi NX dan permission-nya
+ * dibuat mencerminkan pemetaan higher-half untuk jendela image kernel,
+ * sehingga alias pada alamat fisik tidak dapat dipakai untuk melewati
+ * proteksi.
  */
 
 #define WOS_VMM_KERNEL_VMA 0xFFFFFFFF80000000ULL
@@ -24,30 +22,46 @@
 typedef struct vmm_state {
     uint64_t old_cr3;
     uint64_t new_cr3;
-    uint64_t table_pages;   /* halaman page table baru yang dialokasikan */
-    uint64_t kernel_pages;  /* halaman 2 MiB untuk image kernel */
-    uint64_t fb_pages;      /* halaman 2 MiB untuk framebuffer */
+    uint64_t table_pages;  /* halaman page table baru */
+    uint64_t kernel_pages; /* jendela 2 MiB image kernel */
+    uint64_t fb_pages;
     uint64_t identity_bytes;
     int identity_kept;
 
-    uint64_t loader_tables; /* jumlah halaman page table milik loader */
+    uint64_t loader_tables;
     uint64_t loader_table_addrs[16];
-    int loader_tables_freed; /* selalu 0 pada N7.2 */
+    int loader_tables_freed; /* selalu 0 pada N7.2/N7.3 */
+
+    /* N7.3: keadaan proteksi yang benar-benar aktif */
+    int nx_supported;
+    int nx_active;
+    int nx_enabled_now;
+    int wp_active;
+    int wp_enabled_now;
+    uint64_t efer;
+    uint64_t cr0;
+
+    uint64_t text_pages;
+    uint64_t rodata_pages;
+    uint64_t data_pages;
 
     int switched;
 } vmm_state_t;
 
-/* Membangun page table baru. 1 = berhasil. */
-int vmm_build(vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi);
+/* Membangun page table baru. `nx_supported` berasal dari CPUID. */
+int vmm_build(vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi, int nx_supported);
 
-/* Memeriksa page table baru SEBELUM CR3 dipindahkan. 1 = valid. */
+/* Mengaktifkan EFER.NXE (bila didukung) dan CR0.WP, lalu memverifikasi. */
+int vmm_enable_protection(vmm_state_t *st);
+
 int vmm_validate(const vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi);
 
-/* Memindahkan CR3 ke page table kernel. */
 void vmm_switch(vmm_state_t *st);
 
-/* Memeriksa akses setelah migrasi. 1 = seluruh akses berhasil. */
 int vmm_post_check(const vmm_state_t *st, const wos_bootinfo_t *bi);
+
+/* Baca sah dari .text dan .rodata; harus berhasil di bawah proteksi. */
+int vmm_read_check(void);
 
 void vmm_dump(const vmm_state_t *st);
 

@@ -128,7 +128,8 @@ ok "PMM: statistik dilaporkan, allocated kembali 0 setelah self-test"
 
 grep -q "vmm_switched = 1" "$NORM" || fail "CR3 tidak berpindah"
 grep -q "vmm_identity_kept = 1" "$NORM" || fail "identity mapping tidak dipertahankan"
-grep -q "vmm_table_pages = 12" "$NORM" || fail "jumlah halaman page table tidak sesuai"
+# 4 tabel level atas + 8 page directory identitas + PT kernel + PT alias identity
+grep -q "vmm_table_pages = 14" "$NORM" || fail "jumlah halaman page table tidak sesuai"
 grep -q "vmm_loader_tables_freed = 0" "$NORM" || fail "page table loader dibebaskan terlalu awal"
 old_cr3=$(grep -o 'vmm_old_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
 new_cr3=$(grep -o 'vmm_new_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
@@ -136,9 +137,17 @@ new_cr3=$(grep -o 'vmm_new_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
 [ "$old_cr3" != "$new_cr3" ] || fail "CR3 tidak berubah setelah migrasi"
 ok "CR3 berpindah dari loader ($old_cr3) ke kernel ($new_cr3)"
 
-grep -q "CR3 berpindah ke page table kernel; akses terverifikasi" "$NORM" \
+grep -q "CR3 berpindah; proteksi NX/WP aktif dan akses terverifikasi" "$NORM" \
     || fail "verifikasi pasca-migrasi tidak tercatat"
 ok "akses kernel, BootInfo, memmap, framebuffer, serial terverifikasi setelah migrasi"
+
+grep -q "prot_nx_supported = 1" "$NORM" || fail "NX tidak terdeteksi CPUID"
+grep -q "prot_nx_active = 1" "$NORM" || fail "EFER.NXE tidak aktif"
+grep -q "prot_cr0_wp = 1" "$NORM" || fail "CR0.WP tidak aktif"
+grep -qE "prot_text_pages = [1-9]" "$NORM" || fail "tidak ada halaman .text terproteksi"
+grep -qE "prot_rodata_pages = [1-9]" "$NORM" || fail "tidak ada halaman .rodata terproteksi"
+grep -qE "prot_data_pages = [1-9]" "$NORM" || fail "tidak ada halaman .data terproteksi"
+ok "NX aktif (EFER.NXE=1), CR0.WP=1, permission per region diterapkan"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
@@ -232,6 +241,9 @@ fault_case "gp" "WOS_FAULT_GP" "0x0d" "error    = 0x0000000000000030"
 fault_case "pf" "WOS_FAULT_PF" "0x0e" "cr2 = 0x0000010000000000"
 
 fault_case "vmm-unmap" "WOS_FAULT_VMM_UNMAP" "0x0e" "cr2 = 0xffffffff90000000"
+
+fault_case "nx-exec" "WOS_FAULT_NX_EXEC" "0x0e" "I=1"
+fault_case "ro-write" "WOS_FAULT_RO_WRITE" "0x0e" "W=1"
 grep -q "vmm_switched = 1" "$CI/serial-vmm-unmap.norm" \
     || fail "vmm-unmap: migrasi CR3 belum terjadi sebelum fault"
 ok "vmm-unmap: #PF terjadi setelah migrasi CR3 dan memuat CR2"

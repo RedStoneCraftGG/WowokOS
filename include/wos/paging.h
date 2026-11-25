@@ -18,6 +18,7 @@
 #define PTE_PWT 0x008ULL
 #define PTE_PCD 0x010ULL
 #define PTE_PS 0x080ULL
+#define PTE_NX (1ULL << 63) /* hanya berlaku bila EFER.NXE = 1 */
 
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL
 #define PTE_2M_MASK 0x000FFFFFFFE00000ULL
@@ -32,6 +33,19 @@
 
 /* Alamat fisik untuk `va`, 0 bila tidak dipetakan. */
 uint64_t paging_walk(const uint64_t *pml4, uint64_t va);
+
+/* Entri leaf untuk `va` (termasuk bit permission), 0 bila tidak dipetakan. */
+uint64_t paging_walk_entry(const uint64_t *pml4, uint64_t va);
+
+/*
+ * Kebijakan permission image kernel berdasarkan section.
+ *   [text_start, rodata_start)  -> read-only, executable
+ *   [rodata_start, data_start)  -> read-only, NX
+ *   [data_start, kernel_end)    -> writable, NX
+ * `nx` = 0 menghasilkan tabel tanpa bit NX (CPU tanpa dukungan NX).
+ */
+uint64_t paging_kernel_flags(uint64_t va, uint64_t text_start, uint64_t rodata_start,
+                             uint64_t data_start, uint64_t kernel_end, int nx);
 
 /*
  * Menghitung halaman page table yang dijangkau dari `pml4` (PML4 itu sendiri

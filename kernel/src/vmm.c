@@ -1,18 +1,20 @@
 /*
- * WowokOS Next - kernel-owned paging (N7.2)
+ * WowokOS Next - kernel-owned paging + proteksi memori (N7.2, N7.3)
  *
  * Urutan yang dipegang:
- *   1. bangun page table baru dari PMM
- *   2. validasi seluruh pemetaan penting SEBELUM CR3 dipindahkan
- *   3. pindahkan CR3
- *   4. verifikasi akses setelah migrasi
- *   5. baru setelah itu page table loader boleh dianggap tidak terpakai
+ *   1. bangun page table baru dari PMM (permission per section)
+ *   2. aktifkan EFER.NXE (bila didukung) dan CR0.WP
+ *   3. validasi seluruh pemetaan penting SEBELUM CR3 dipindahkan
+ *   4. pindahkan CR3
+ *   5. verifikasi akses setelah migrasi
  *
- * Langkah 5 tidak membebaskan apa pun di N7.2: PMM menandai halaman loader
- * sebagai WOS_MEM_LOADER (reserved), dan tidak ada jalur reclaim yang
- * terverifikasi. Halaman tersebut dilaporkan, bukan dibebaskan.
+ * Identity 0..8 GiB tetap dipetakan, tetapi NX dan permission-nya dibuat
+ * mencerminkan pemetaan higher-half untuk jendela image kernel. Tanpa itu,
+ * alias identity pada alamat fisik kernel akan tetap writable/executable
+ * dan membatalkan seluruh tujuan proteksi.
  */
 #include "wos/console.h"
+#include "wos/cpu.h"
 #include "wos/log.h"
 #include "wos/paging.h"
 #include "wos/string.h"
@@ -21,19 +23,21 @@
 #define LARGE_PAGE 0x200000ULL
 #define PAGE_MASK_2M 0x1FFFFFULL
 
+#define CR0_WP_BIT (1ULL << 16)
+#define EFER_NXE_BIT (1ULL << 11)
+#define MSR_EFER 0xC0000080u
+
+extern uint8_t __kernel_text_start[];
+extern uint8_t __kernel_rodata_start[];
+extern uint8_t __kernel_data_start[];
+extern uint8_t __kernel_end[];
+
 static volatile uint64_t g_probe;
 
 /*
- * Halaman page table diakses lewat pointer volatile. Tanpa volatile, clang
- * menganggap penulisan melalui pointer yang berasal dari alamat fisik
- * (mis. 0x100000) sebagai undefined behavior dan menghapus sisa fungsi
- * setelah blok alokasi — pernah terjadi dan membuat vmm_build selalu
- * melaporkan gagal walau alokasi berhasil.
- */
-/*
  * Penulisan entri page table dipisah ke fungsi noinline. Penulisan langsung
- * di dalam vmm_build pernah salah dikompilasi (alamat dan nilai memakai
- * register yang sama) sehingga tabel tidak pernah terisi.
+ * di dalam vmm_build pernah salah dikompilasi ketika makro indeks masih
+ * mengandung undefined behavior; memisahkannya membuat penulisan eksplisit.
  */
 __attribute__((noinline)) static void pt_set(uint64_t *table, uint64_t index, uint64_t value)
 {
@@ -53,18 +57,19 @@ static uint64_t *alloc_table(pmm_t *pmm, uint64_t *count)
     return (uint64_t *)(uintptr_t)phys;
 }
 
-int vmm_build(vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
+int vmm_build(vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi, int nx_supported)
 {
     memset(st, 0, sizeof(*st));
+    st->nx_supported = nx_supported ? 1 : 0;
 
     __asm__ volatile("mov %%cr3, %0" : "=r"(st->old_cr3));
     st->old_cr3 &= PTE_ADDR_MASK;
 
-    /* Identifikasi page table loader selagi masih menjadi CR3 aktif. */
     st->loader_tables = paging_collect_tables((const uint64_t *)(uintptr_t)st->old_cr3,
                                               st->loader_table_addrs, 16);
     st->loader_tables_freed = 0;
 
+    const uint64_t nx_bit = st->nx_supported ? PTE_NX : 0;
     uint64_t count = 0;
 
     uint64_t *pml4 = alloc_table(pmm, &count);
@@ -88,41 +93,113 @@ int vmm_build(vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
         return 0;
     }
 
-    /* Identity 0..8 GiB, 2 MiB per halaman. */
+    /* --- identity 0..8 GiB, 2 MiB per halaman, NX --- */
     pt_set(pml4, PML4_INDEX(0), (uint64_t)(uintptr_t)pdpt_low | PTE_P | PTE_RW);
+
+    uint64_t *pds[8];
     for (uint64_t gb = 0; gb < (WOS_VMM_IDENTITY_BYTES >> 30); gb++) {
-        uint64_t *pd = alloc_table(pmm, &count);
-        if (pd == 0) {
+        pds[gb] = alloc_table(pmm, &count);
+        if (pds[gb] == 0) {
             klog(WOS_LOG_ERROR, "vmm: gagal mengalokasikan page directory");
             return 0;
         }
-        pt_set(pdpt_low, gb, (uint64_t)(uintptr_t)pd | PTE_P | PTE_RW);
+        pt_set(pdpt_low, gb, (uint64_t)(uintptr_t)pds[gb] | PTE_P | PTE_RW);
         for (uint64_t j = 0; j < 512; j++)
-            pt_set(pd, j, (gb << 30) + (j << 21) | PTE_P | PTE_RW | PTE_PS);
+            pt_set(pds[gb], j,
+                   (gb << 30) + (j << 21) | PTE_P | PTE_RW | PTE_PS | nx_bit);
     }
     st->identity_kept = 1;
     st->identity_bytes = WOS_VMM_IDENTITY_BYTES;
 
-    /* Higher-half: PML4[511] -> PDPT[510]. */
+    /* --- image kernel di higher-half: halaman 4 KiB dengan permission --- */
+    uint64_t text_start = (uint64_t)(uintptr_t)__kernel_text_start;
+    uint64_t rodata_start = (uint64_t)(uintptr_t)__kernel_rodata_start;
+    uint64_t data_start = (uint64_t)(uintptr_t)__kernel_data_start;
+    uint64_t image_end = WOS_VMM_KERNEL_VMA + bi->kernel_size;
+
     pt_set(pml4, PML4_INDEX(WOS_VMM_KERNEL_VMA),
            (uint64_t)(uintptr_t)pdpt_high | PTE_P | PTE_RW);
     pt_set(pdpt_high, PDPT_INDEX(WOS_VMM_KERNEL_VMA),
            (uint64_t)(uintptr_t)pd_kernel | PTE_P | PTE_RW);
 
-    /* Image kernel: VA dan PA sama-sama 2 MiB aligned, offset identik. */
-    uint64_t kpages = (bi->kernel_size + LARGE_PAGE - 1) / LARGE_PAGE;
-    if (kpages == 0)
-        kpages = 1;
-    if (kpages > 256) {
-        klog(WOS_LOG_ERROR, "vmm: image kernel melebihi jendela 512 MiB");
+    uint64_t windows = (bi->kernel_size + LARGE_PAGE - 1) / LARGE_PAGE;
+    if (windows == 0)
+        windows = 1;
+    if (windows > 256) {
+        klog(WOS_LOG_ERROR, "vmm: image kernel melebihi 512 MiB");
         return 0;
     }
-    for (uint64_t i = 0; i < kpages; i++)
-        pt_set(pd_kernel, i,
-               (bi->kernel_phys_base + i * LARGE_PAGE) | PTE_P | PTE_RW | PTE_PS);
-    st->kernel_pages = kpages;
 
-    /* Framebuffer pada VA tetap, dengan offset fisik yang sama. */
+    for (uint64_t w = 0; w < windows; w++) {
+        uint64_t *pt = alloc_table(pmm, &count);
+        if (pt == 0) {
+            klog(WOS_LOG_ERROR, "vmm: gagal mengalokasikan PT kernel");
+            return 0;
+        }
+        pt_set(pd_kernel, w, (uint64_t)(uintptr_t)pt | PTE_P | PTE_RW);
+
+        for (uint64_t j = 0; j < 512; j++) {
+            uint64_t off = w * LARGE_PAGE + j * WOS_PAGE_SIZE;
+            uint64_t pa = bi->kernel_phys_base + off;
+            uint64_t va = WOS_VMM_KERNEL_VMA + off;
+
+            if (off >= bi->kernel_size) {
+                pt_set(pt, j, pa | PTE_P | PTE_RW | nx_bit);
+                continue;
+            }
+            uint64_t flags =
+                paging_kernel_flags(va, text_start, rodata_start, data_start, image_end,
+                                    st->nx_supported);
+            pt_set(pt, j, pa | flags);
+
+            if (va < rodata_start)
+                st->text_pages++;
+            else if (va < data_start)
+                st->rodata_pages++;
+            else
+                st->data_pages++;
+        }
+    }
+
+    /* --- alias identity untuk jendela image kernel ---
+     * Tanpa ini, alamat fisik kernel tetap RWX lewat identity mapping dan
+     * proteksi di higher-half bisa dilewati. Permission dibuat sama,
+     * tetapi selalu NX karena eksekusi hanya lewat higher-half. */
+    for (uint64_t w = 0; w < windows; w++) {
+        uint64_t pa_base = bi->kernel_phys_base + w * LARGE_PAGE;
+        uint64_t gb = pa_base >> 30;
+        uint64_t pd_index = PD_INDEX(pa_base);
+        if (gb >= (WOS_VMM_IDENTITY_BYTES >> 30))
+            return 0;
+
+        uint64_t *pt = alloc_table(pmm, &count);
+        if (pt == 0) {
+            klog(WOS_LOG_ERROR, "vmm: gagal mengalokasikan PT alias identity");
+            return 0;
+        }
+        pt_set(pds[gb], pd_index, (uint64_t)(uintptr_t)pt | PTE_P | PTE_RW);
+
+        for (uint64_t j = 0; j < 512; j++) {
+            uint64_t pa = pa_base + j * WOS_PAGE_SIZE;
+            uint64_t off = w * LARGE_PAGE + j * WOS_PAGE_SIZE;
+            uint64_t flags;
+            if (off >= bi->kernel_size) {
+                flags = PTE_P | PTE_RW | nx_bit;
+            } else {
+                flags = paging_kernel_flags(WOS_VMM_KERNEL_VMA + off, text_start, rodata_start,
+                                            data_start, image_end, 1);
+                /* Alias identity tidak pernah executable: eksekusi hanya
+                 * lewat higher-half. */
+                if (st->nx_supported)
+                    flags |= PTE_NX;
+                else
+                    flags &= ~PTE_NX;
+            }
+            pt_set(pt, j, pa | flags);
+        }
+    }
+
+    /* --- framebuffer: writable, NX --- */
     if (bi->fb.virt_base != 0 && bi->fb.phys_base != 0 && bi->fb.size != 0) {
         uint64_t off = bi->fb.phys_base & PAGE_MASK_2M;
         uint64_t base = bi->fb.phys_base - off;
@@ -130,18 +207,53 @@ int vmm_build(vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
         uint64_t npages = (span + LARGE_PAGE - 1) / LARGE_PAGE;
         uint64_t pd_index = (bi->fb.virt_base - WOS_VMM_KERNEL_VMA) >> 21;
 
-        if (pd_index < kpages || pd_index + npages > 512) {
+        if (pd_index < windows || pd_index + npages > 512) {
             klog(WOS_LOG_ERROR, "vmm: framebuffer bertabrakan dengan image kernel");
             return 0;
         }
         for (uint64_t i = 0; i < npages; i++)
             pt_set(pd_kernel, pd_index + i,
-                   (base + i * LARGE_PAGE) | PTE_P | PTE_RW | PTE_PS | PTE_PCD);
+                   (base + i * LARGE_PAGE) | PTE_P | PTE_RW | PTE_PS | PTE_PCD | nx_bit);
         st->fb_pages = npages;
     }
 
+    st->kernel_pages = windows;
     st->new_cr3 = (uint64_t)(uintptr_t)pml4;
     st->table_pages = count;
+    return 1;
+}
+
+int vmm_enable_protection(vmm_state_t *st)
+{
+    /* NX: CPUID hanya menyatakan dukungan; keadaan sebenarnya dibaca dari
+     * EFER setelah ditulis, bukan diasumsikan. */
+    if (st->nx_supported) {
+        uint64_t efer = cpu_read_msr(MSR_EFER);
+        if ((efer & EFER_NXE_BIT) == 0) {
+            cpu_write_msr(MSR_EFER, efer | EFER_NXE_BIT);
+            st->nx_enabled_now = 1;
+        }
+    }
+
+    uint64_t cr0 = cpu_read_cr0();
+    if ((cr0 & CR0_WP_BIT) == 0) {
+        cpu_write_cr0(cr0 | CR0_WP_BIT);
+        st->wp_enabled_now = 1;
+    }
+
+    st->efer = cpu_read_efer();
+    st->cr0 = cpu_read_cr0();
+    st->nx_active = (st->efer & EFER_NXE_BIT) != 0;
+    st->wp_active = (st->cr0 & CR0_WP_BIT) != 0;
+
+    if (st->nx_supported && !st->nx_active) {
+        klog(WOS_LOG_ERROR, "vmm: EFER.NXE gagal diaktifkan");
+        return 0;
+    }
+    if (!st->wp_active) {
+        klog(WOS_LOG_ERROR, "vmm: CR0.WP gagal diaktifkan");
+        return 0;
+    }
     return 1;
 }
 
@@ -151,14 +263,33 @@ int vmm_validate(const vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
     if (l4 == 0)
         return 0;
 
-    /* Entry kernel harus menunjuk alamat fisik yang sama seperti sebelumnya. */
     uint64_t entry_pa = bi->kernel_phys_base + (bi->kernel_entry - bi->kernel_virt_base);
     if (paging_walk(l4, bi->kernel_entry) != entry_pa) {
         klog(WOS_LOG_ERROR, "vmm: validasi gagal pada entry kernel");
         return 0;
     }
 
-    /* Stack saat ini harus tetap dapat diakses. */
+    /* .text harus executable dan read-only. */
+    uint64_t text_entry = paging_walk_entry(l4, bi->kernel_entry);
+    if ((text_entry & PTE_RW) || (text_entry & PTE_NX)) {
+        klog(WOS_LOG_ERROR, "vmm: halaman .text tidak read-only/executable");
+        return 0;
+    }
+
+    /* .rodata read-only dan NX. */
+    uint64_t ro_entry = paging_walk_entry(l4, (uint64_t)(uintptr_t)__kernel_rodata_start);
+    if ((ro_entry & PTE_RW) || (st->nx_supported && !(ro_entry & PTE_NX))) {
+        klog(WOS_LOG_ERROR, "vmm: halaman .rodata tidak read-only/NX");
+        return 0;
+    }
+
+    /* .data writable dan NX. */
+    uint64_t data_entry = paging_walk_entry(l4, (uint64_t)(uintptr_t)__kernel_data_start);
+    if (!(data_entry & PTE_RW) || (st->nx_supported && !(data_entry & PTE_NX))) {
+        klog(WOS_LOG_ERROR, "vmm: halaman .data tidak writable/NX");
+        return 0;
+    }
+
     uint64_t sp;
     __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
     if (paging_walk(l4, sp) == 0) {
@@ -166,7 +297,6 @@ int vmm_validate(const vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
         return 0;
     }
 
-    /* BootInfo, memory map, dan ACPI lewat identity mapping. */
     if (paging_walk(l4, (uint64_t)(uintptr_t)bi) != (uint64_t)(uintptr_t)bi) {
         klog(WOS_LOG_ERROR, "vmm: validasi gagal pada BootInfo");
         return 0;
@@ -179,22 +309,29 @@ int vmm_validate(const vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
         klog(WOS_LOG_ERROR, "vmm: validasi gagal pada ACPI");
         return 0;
     }
-
-    /* Framebuffer tetap di VA yang sama. */
     if (bi->fb.virt_base && paging_walk(l4, bi->fb.virt_base) != bi->fb.phys_base) {
         klog(WOS_LOG_ERROR, "vmm: validasi gagal pada framebuffer");
         return 0;
     }
-
-    /* Contoh identity pada RAM biasa. */
     if (paging_walk(l4, 0x100000) != 0x100000) {
         klog(WOS_LOG_ERROR, "vmm: validasi gagal pada identity");
         return 0;
     }
 
-    /* Seluruh halaman page table baru harus tercatat ALLOCATED di PMM. */
-    uint64_t tabs[32];
-    uint64_t n = paging_collect_tables(l4, tabs, 32);
+    /* Alias identity pada alamat fisik kernel tidak boleh writable untuk
+     * .text, dan tidak boleh executable sama sekali. */
+    uint64_t alias = paging_walk_entry(l4, bi->kernel_phys_base);
+    if (alias & PTE_RW) {
+        klog(WOS_LOG_ERROR, "vmm: alias identity .text masih writable");
+        return 0;
+    }
+    if (st->nx_supported && !(alias & PTE_NX)) {
+        klog(WOS_LOG_ERROR, "vmm: alias identity masih executable");
+        return 0;
+    }
+
+    uint64_t tabs[40];
+    uint64_t n = paging_collect_tables(l4, tabs, 40);
     if (n != st->table_pages) {
         klog(WOS_LOG_ERROR, "vmm: jumlah halaman tabel tidak cocok");
         return 0;
@@ -211,8 +348,6 @@ int vmm_validate(const vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
 void vmm_switch(vmm_state_t *st)
 {
     uint64_t cr3 = st->new_cr3;
-    /* Instruksi berikut dieksekusi dari image kernel (higher-half) yang
-     * dipetakan identik pada kedua page table, dan stack juga demikian. */
     __asm__ volatile("movq %0, %%cr3" ::"r"(cr3) : "memory");
     st->switched = 1;
 }
@@ -224,23 +359,30 @@ int vmm_post_check(const vmm_state_t *st, const wos_bootinfo_t *bi)
     if ((cr3 & PTE_ADDR_MASK) != st->new_cr3)
         return 0;
 
-    /* Tulis dan baca variabel kernel (stack dan .data masih bekerja). */
     g_probe = 0x5A5A5A5A5A5A5A5AULL;
     if (g_probe != 0x5A5A5A5A5A5A5A5AULL)
         return 0;
 
-    /* BootInfo dan memory map masih terbaca. */
     if (bi->magic != WOS_BOOTINFO_MAGIC || bi->memmap_count == 0)
         return 0;
     const wos_memdesc_t *d = (const wos_memdesc_t *)(uintptr_t)bi->memmap_ptr;
     if (d[0].length == 0 && d[1].length == 0)
         return 0;
 
-    /* Framebuffer masih dapat dibaca pada VA lamanya. */
     if (bi->fb.virt_base) {
         volatile uint32_t *px = (volatile uint32_t *)(uintptr_t)bi->fb.virt_base;
         (void)*px;
     }
+    return 1;
+}
+
+int vmm_read_check(void)
+{
+    /* Baca sah dari .text dan .rodata harus tetap berhasil di bawah proteksi. */
+    const volatile uint8_t *text = (const volatile uint8_t *)__kernel_text_start;
+    const volatile uint8_t *rodata = (const volatile uint8_t *)__kernel_rodata_start;
+
+    g_probe = (uint64_t)text[0] + text[16] + rodata[0] + rodata[64];
     return 1;
 }
 
@@ -260,4 +402,16 @@ void vmm_dump(const vmm_state_t *st)
 
     for (uint64_t i = 0; i < st->loader_tables && i < 4; i++)
         kprintf_kh("vmm_loader_table_addr", st->loader_table_addrs[i]);
+
+    kputs("\n-- proteksi --\n");
+    kprintf_kv("prot_nx_supported", st->nx_supported);
+    kprintf_kv("prot_nx_active", st->nx_active);
+    kprintf_kv("prot_nxe_set_now", st->nx_enabled_now);
+    kprintf_kh("prot_efer", st->efer);
+    kprintf_kv("prot_cr0_wp", st->wp_active);
+    kprintf_kv("prot_wp_set_now", st->wp_enabled_now);
+    kprintf_kh("prot_cr0", st->cr0);
+    kprintf_kv("prot_text_pages", st->text_pages);
+    kprintf_kv("prot_rodata_pages", st->rodata_pages);
+    kprintf_kv("prot_data_pages", st->data_pages);
 }

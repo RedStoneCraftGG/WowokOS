@@ -403,7 +403,76 @@ Pelajaran: makro yang menggeser bit harus selalu memaksa tipe 64-bit, dan
 kegagalan aneh pada kode yang "jelas benar" layak diperiksa di level
 disassembly sebelum menuduh perangkat keras.
 
-## Keterbatasan yang diketahui (status N1–N7.2)
+## N7.3 — memory protection
+
+### Unit test host
+
+```
+ok  43 lulus, 0 gagal (page table)
+```
+
+Tambahan untuk N7.3:
+
+| Area | Cakupan |
+|---|---|
+| kebijakan permission | `.text` = P tanpa RW/NX; `.rodata` = P+NX; `.data` = P+ RW+NX; padding = RW+NX |
+| tanpa dukungan NX | seluruh rentang image tidak boleh mengandung bit NX |
+| walk entry | entri leaf 2 MiB dan 4 KiB mengembalikan flag sebenarnya |
+| NX terbaca | halaman 2 MiB dengan bit NX terdeteksi oleh `paging_walk_entry` |
+
+### QEMU — keadaan register dan permission
+
+```
+-- proteksi --
+  prot_nx_supported = 1
+  prot_nx_active = 1
+  prot_nxe_set_now = 0
+  prot_efer = 0x0000000000000d00
+  prot_cr0_wp = 1
+  prot_wp_set_now = 0
+  prot_cr0 = 0x0000000080010033
+  prot_text_pages = 10
+  prot_rodata_pages = 3
+  prot_data_pages = 155
+```
+
+`prot_nxe_set_now = 0` dan `prot_wp_set_now = 0` berarti firmware sudah
+menyalakan keduanya; kernel memverifikasi lewat `cpu_read_efer()` dan
+`cpu_read_cr0()` alih-alih menganggap CPUID sebagai bukti.
+
+### Fault injection
+
+| Build | CR2 | Error code | Hasil |
+|---|---|---|---|
+| `WOS_FAULT_NX_EXEC` | `0xffffffff8000a000` | `P=1 W=0 U=0 RSVD=0 I=1` | #PF saat fetch `.rodata` |
+| `WOS_FAULT_RO_WRITE` | `0xffffffff80000000` | `P=1 W=1 U=0 RSVD=0 I=0` | #PF saat menulis `.text` |
+| `WOS_FAULT_VMM_UNMAP` | `0xffffffff90000000` | `P=0 W=1 U=0 RSVD=0 I=0` | #PF karena halaman tidak ada |
+
+Ketiganya exit 65, dump lengkap di serial dan framebuffer, dan tidak diikuti
+`BOOTOK`. Perbedaan `P=1` vs `P=0` membuktikan error code membedakan
+pelanggaran proteksi dari halaman yang memang tidak dipetakan.
+
+### Dua bug yang ditemukan di N7.3
+
+1. **`.text` diberi NX.** `paging_kernel_flags()` mengembalikan
+   `PTE_P | nx_bit` untuk `.text`, sehingga halaman kode menjadi
+   non-executable dan validasi menolaknya. Seharusnya `PTE_P` saja.
+2. **Alias identity masih executable.** Alias 4 KiB untuk jendela kernel
+   memakai flag section apa adanya, sehingga `.text` di alamat fisik tetap
+   executable — proteksi bisa dilewati. Diperbaiki dengan menambahkan NX
+   tanpa kecuali pada alias, dan `vmm_validate()` sekarang menolak migrasi
+   bila alias `.text` masih writable atau executable.
+
+### Catatan
+
+- Image kernel dipetakan dengan halaman 4 KiB (bukan 2 MiB seperti N7.2) agar
+  permission bisa dibedakan per section. Jumlah halaman page table naik dari
+  12 menjadi 14 (tambah PT kernel + PT alias identity).
+- Baca sah dari `.text` dan `.rodata` diverifikasi tetap berhasil setelah
+  proteksi aktif (`vmm_read_check`), jadi #PF di atas memang karena
+  pelanggaran permission, bukan karena pemetaan rusak.
+
+## Keterbatasan yang diketahui (status N1–N7.3)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -448,7 +517,8 @@ disassembly sebelum menuduh perangkat keras.
 22. **Belum ada heap.** Alokasi masih per halaman; slab/kmalloc baru di N7.4.
 23. **Identity mapping 0–8 GiB masih aktif.** Penghapusannya butuh pemetaan
     ulang BootInfo/memmap/ACPI ke higher-half lebih dulu.
-24. **NX per halaman, `CR0.WP`, SMEP, SMAP, PCID belum diaktifkan** — N7.3.
+24. **SMEP, SMAP, PCID, dan SYSCALL belum diaktifkan.** NX dan `CR0.WP` sudah
+    aktif sejak N7.3; SMEP/SMAP butuh pemisahan peta user/kernel (N8).
 
 ## Yang belum diuji (dan tidak diklaim)
 
