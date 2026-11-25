@@ -64,6 +64,14 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-acpi.log") (ACPI/SPCR)"
     || { cat "$CI/test-exception.log"; fail "unit test dump exception gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-exception.log") (dump exception)"
 
+"$ROOT/build/test_scancode.exe" > "$CI/test-scancode.log" 2>&1 \
+    || { cat "$CI/test-scancode.log"; fail "unit test decoder scancode gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-scancode.log") (decoder scancode)"
+
+"$ROOT/build/test_kbqueue.exe" > "$CI/test-kbqueue.log" 2>&1 \
+    || { cat "$CI/test-kbqueue.log"; fail "unit test queue keyboard gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kbqueue.log") (queue keyboard)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -198,6 +206,29 @@ fault_case() {
 fault_case "ud" "WOS_FAULT_UD" "0x06" "#UD Invalid Opcode"
 fault_case "gp" "WOS_FAULT_GP" "0x0d" "error    = 0x0000000000000030"
 fault_case "pf" "WOS_FAULT_PF" "0x0e" "cr2 = 0x0000010000000000"
+
+# ---------------------------------------------------------------- #
+step "keyboard tidak tersedia (platform tanpa i8042)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_NO_PS2" bash "$ROOT/build.sh" \
+    > "$CI/build-nops2.log" 2>&1 \
+    || { tail -20 "$CI/build-nops2.log"; fail "build tanpa-ps2 gagal"; }
+KLOG="$CI/serial-nops2.log"
+KNORM="$CI/serial-nops2.norm"
+boot "$KLOG"
+krc=$?
+sed 's/\r$//' "$KLOG" > "$KNORM"
+[ "$krc" -eq 33 ] || fail "tanpa-ps2: exit $krc, bukan 33"
+grep -q "controller_i8042 = tidak ada" "$KNORM" || fail "tanpa-ps2: status controller salah"
+grep -q "keyboard = tidak tersedia" "$KNORM" || fail "tanpa-ps2: status keyboard tidak dilaporkan"
+grep -q '^BOOTOK$' "$KNORM" || fail "tanpa-ps2: BOOTOK tidak muncul"
+ok "tanpa-ps2: kernel tetap boot dan melaporkan keyboard tidak tersedia"
+
+# ---------------------------------------------------------------- #
+step "input keyboard (QMP send-key)"
+bash "$ROOT/scripts/input-test.sh" > "$CI/input.log" 2>&1 \
+    || { tail -25 "$CI/input.log"; fail "uji input keyboard gagal"; }
+n_ok=$(grep -c '^  ok  ' "$CI/input.log")
+ok "input: $n_ok assert lulus (karakter, modifier, backspace, enter, tab, riwayat, buffer penuh)"
 
 # ---------------------------------------------------------------- #
 step "pulihkan build normal"

@@ -204,7 +204,69 @@ sudah diset, dan `pge` belum aktif karena `CR4.PGE` masih 0.
 - IST tidak dipakai; TSS hanya mengisi RSP0.
 - Belum ada unwinder, sehingga dump menyatakan stack trace tidak tersedia.
 
-## Keterbatasan yang diketahui (status N1–N5)
+## N6 — keyboard dan input
+
+### Unit test host
+
+```
+ok  95 lulus, 0 gagal (decoder scancode)
+ok  51 lulus, 0 gagal (queue keyboard)
+```
+
+| Area | Cakupan |
+|---|---|
+| make/break | `0x1E` → `a` tekan, `0x9E` → lepas tanpa karakter |
+| scancode asing | `0x59`, ACK `0xFA`, resend `0xFE`, overrun `0x00` diabaikan |
+| shift | kiri dan kanan, huruf besar, digit (`!`), tanda baca (`:`) |
+| caps lock | XOR terhadap shift; break code tidak mengubah status |
+| ctrl/alt | kiri dan kanan (prefix `0xE0`), break membersihkan bit |
+| extended | panah atas/bawah/kiri/kanan, fake shift `E0 2A` diabaikan |
+| Pause | urutan `E1` + 5 byte diabaikan tanpa mengganggu state |
+| queue FIFO | urutan keluar sama dengan masuk, penghitung `pushed` |
+| overflow | push saat penuh → `dropped` bertambah, isi lama utuh |
+| wraparound | head/tail berputar setelah pop lalu push lagi |
+| kapasitas nol | tidak crash, push ditolak |
+
+### Sesi keyboard di QEMU
+
+`scripts/input-test.sh` membangun kernel tanpa hook `isa-debug-exit`, lalu
+mengirim ketikan lewat QMP `send-key` (bukan `sendkey`; QEMU 11 memakai nama
+berhyphen dengan entri QKeyValue). Hasil diperiksa dari log serial.
+
+| Uji | Input | Bukti di log |
+|---|---|---|
+| karakter dasar | `echo halo dunia` + Enter | `halo dunia` |
+| shift | `echo ` + Shift-a + `b` + Shift-c | `AbC` |
+| caps lock | CapsLock + `caps` + CapsLock | `CAPS` |
+| backspace | `echo abcX` + Backspace + `yz` | `abcyz` |
+| tab completion | `he` + Tab + Enter | `perintah: help echo clear ...` |
+| riwayat | `echo satu`, `echo dua`, Up, Up, Enter | `satu` muncul **dua kali** |
+| buffer penuh | 140 karakter pada buffer 127 | `[input] buffer penuh (127 karakter)` |
+| hist | `hist` | 8 entri, termasuk `echo dua` |
+
+Semua 9 assert lulus. Log lengkap: `build/input/serial.log`.
+
+### Tanpa i8042
+
+Build `-DWOS_FAULT_NO_PS2` membuat `ps2_init()` gagal seolah platform tidak
+punya controller. Hasil: `controller_i8042 = tidak ada`,
+`keyboard = tidak tersedia`, kernel tetap mencapai `BOOTOK` dengan exit 33.
+
+### Catatan N6
+
+- **`sendkey` bukan nama perintah QMP yang benar.** QEMU 11 memakai
+  `send-key` dengan `keys: [{type: "qcode", data: "a"}]`. Percobaan pertama
+  gagal dengan `CommandNotFound`.
+- **`hold-time` default 40 ms membuat ketikan cepat rusak.** Dengan jarak
+  antar-tombol 35 ms, tombol berikutnya ditekan sebelum yang sebelumnya
+  dilepas; sesi berhenti di tengah dan kernel tidak pernah menerima sisa
+  ketikan. Turun ke 10 ms + jarak 50 ms membuat seluruh sesi andal.
+- **`-display none` tidak bisa dipakai untuk uji input**: tidak ada console,
+  sehingga `send-key` tidak punya tujuan. Uji memakai `-vnc` headless.
+- Loop idle memakai `pause` + polling, bukan `hlt`: dengan `IF=0`, `hlt`
+  tidak akan pernah dibangunkan.
+
+## Keterbatasan yang diketahui (status N1–N6)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -239,11 +301,17 @@ sudah diset, dan `pge` belum aktif karena `CR4.PGE` masih 0.
 17. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
 18. **Fitur CPU yang mengubah semantik memori** (NX per-halaman, `CR0.WP`,
     SMEP, SMAP, PCID) belum diaktifkan; lihat tabel penundaan di README.
+19. **Keyboard hanya PS/2 lewat i8042.** Perangkat USB-only butuh xHCI + HID.
+    Jalur "tanpa controller" hanya diverifikasi lewat build simulasi.
+20. **Kursor selalu di akhir baris.** Panah kiri/kanan, Insert/Delete, dan key
+    repeat belum ada. Tab hanya melengkapi nama perintah.
+21. **Tidak ada input dari serial**; konsol serial tetap keluaran saja.
 
 ## Yang belum diuji (dan tidak diklaim)
 
 - Boot pada perangkat keras dengan Secure Boot aktif.
-- Keyboard, timer, interrupt perangkat, dan syscall — belum ada implementasinya.
+- Timer, interrupt perangkat, dan syscall — belum ada implementasinya.
+- Keyboard pada perangkat keras fisik dan keyboard USB belum diuji.
 - Fitur CPU seperti SMEP/SMAP/PCID/LA57 baru sebatas terdeteksi; efeknya
   belum diuji karena belum diaktifkan.
 - `PixelBitMask` dan `PixelBltOnly` hanya diverifikasi lewat unit test host,

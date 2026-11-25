@@ -80,6 +80,14 @@ void console_set_color(uint8_t fg, uint8_t bg)
         term_set_color(&g_term, fg, bg);
 }
 
+void console_clear(void)
+{
+    if (g_has_fb)
+        term_clear(&g_term);
+    else
+        kputs("\n\n");
+}
+
 void kputc(char c)
 {
     if (g_has_serial) {

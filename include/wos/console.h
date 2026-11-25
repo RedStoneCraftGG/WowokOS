@@ -20,6 +20,9 @@ const wos_term_t *console_terminal(void);
 
 void console_set_color(uint8_t fg, uint8_t bg);
 
+/* Membersihkan layar terminal; serial hanya diberi pemisah. */
+void console_clear(void);
+
 void kputc(char c);
 void kputs(const char *s);
 void kputhex(uint64_t v);

@@ -13,8 +13,10 @@
 #include "wos/cpu.h"
 #include "wos/gdt.h"
 #include "wos/idt.h"
+#include "wos/input.h"
 #include "wos/log.h"
 #include "wos/panic.h"
+#include "wos/shell.h"
 #include "wos/terminal.h"
 
 extern uint8_t __kernel_start[];
@@ -104,6 +106,21 @@ static void dump_memmap(const wos_bootinfo_t *bi)
     kprintf_kv("usable_bytes", usable);
 }
 
+static void dump_input(int ready)
+{
+    kputs("\n-- input --\n");
+    kputs("  controller_i8042 = ");
+    kputs(input_controller_present() ? "ada" : "tidak ada");
+    kputs("\n  keyboard = ");
+    kputs(ready ? "siap" : "tidak tersedia");
+    kputs("\n  scancode_set = ");
+    if (ready)
+        kputdec(input_scancode_set());
+    else
+        kputs("-");
+    kputs("\n  mode = polling (IRQ1 nonaktif, tidak ada STI)\n");
+}
+
 static void dump_console(void)
 {
     const wos_term_t *t = console_terminal();
@@ -174,6 +191,15 @@ void kernel_main(const wos_bootinfo_t *bi)
     klog(WOS_LOG_INFO, "IDT 256 entri terpasang; interrupt global tetap nonaktif (IF=0)");
 
     cpu_dump(&g_cpu);
+
+    /* --- N6: keyboard dan input (polling, IRQ1 tetap nonaktif) --- */
+    int kb_ok = input_init();
+    if (kb_ok)
+        klog(WOS_LOG_INFO, "keyboard PS/2 siap; input lewat polling");
+    else
+        klog(WOS_LOG_WARN, "keyboard tidak tersedia; input dinonaktifkan");
+    dump_input(kb_ok);
+    shell_init(bi, &g_cpu);
 
     kputs("\n-- handoff --\n");
     kprintf_kh("bootinfo_ptr", (uint64_t)(uintptr_t)bi);
@@ -277,6 +303,11 @@ void kernel_main(const wos_bootinfo_t *bi)
     __asm__ volatile("outb %0, %1" ::"a"((uint8_t)0x10), "Nd"((uint16_t)0x501));
 #endif
 
-    for (;;)
-        __asm__ volatile("cli; hlt");
+    /* Mode interaktif. Tidak ada hlt di sini: dengan IF=0, hlt hanya bisa
+     * dibangunkan interrupt yang memang belum aktif. */
+    shell_start();
+    for (;;) {
+        shell_task();
+        __asm__ volatile("pause");
+    }
 }

@@ -1,4 +1,4 @@
-# WowokOS Next — implementasi N1–N5
+# WowokOS Next — implementasi N1–N6
 
 Implementasi bertahap dari **WOS-N0 rev 0.2**.
 
@@ -11,8 +11,8 @@ Status: **lulus di QEMU + OVMF** (`scripts/ci.sh`), belum diuji pada
 perangkat keras fisik.
 
 ```
-EFI firmware -> BOOTX64.EFI -> KERNEL.ELF (higher-half)
-             -> TerminalWork -> CPUID/GDT/TSS/IDT -> BOOTOK
+EFI firmware -> BOOTX64.EFI -> KERNEL.ELF (higher-half) -> TerminalWork
+             -> CPUID/GDT/TSS/IDT -> i8042 + keyboard -> shell -> BOOTOK
 ```
 
 ## Struktur
@@ -33,7 +33,13 @@ idt.h          IDT + dispatch exception
 exception.h    frame register + formatter dump
 log.h          level DEBUG/INFO/WARN/ERROR
 panic.h        panic framework + gerbang BOOTOK
-string.h       deklarasi runtime freestanding
+ps2.h          controller i8042 (polling)
+keyboard.h     decoder scancode set 1, keycode, modifier
+kbqueue.h      queue event + penghitung overflow
+input.h        perekat controller -> decoder -> queue
+linein.h       editor baris: backspace, tab, riwayat
+shell.h        dispatch perintah
+string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
 **Kernel** (`kernel/src/`)
@@ -54,13 +60,21 @@ idt.c        IDT 256 entri, dispatch, penjaga fault bersarang
 exception.c  formatter dump (murni, dapat diuji host)
 log.c        logging berlevel
 panic.c      panic + gerbang milestone boot
-string.c     memcpy/memset/memmove/memcmp freestanding
+ps2.c        controller i8042: self-test, config, scancode set
+scancode.c   decoder set 1: make/break, E0, modifier, caps (murni)
+kbqueue.c    ring buffer event + overflow (murni)
+input.c      polling: controller -> decoder -> queue
+linein.c     editor baris + riwayat + completion
+shell.c      perintah help/echo/clear/cpu/mem/hist/version
+string.c     runtime freestanding
 ```
 
 **Loader** (`loader/`): `efi.h`, `loader.c`, `trampoline.S`
-**Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`
-**Alat** (`tools/`): `genfont.py`, `screenshot.py`
-**Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`
+**Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`,
+`test_scancode.c`, `test_kbqueue.c`
+**Alat** (`tools/`): `genfont.py`, `screenshot.py`, `keytest.py`
+**Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`,
+`input-test.sh`
 
 ## Build dan uji
 
@@ -69,16 +83,18 @@ bash build.sh                  # kernel, loader, dan unit test host
 bash scripts/run-qemu.sh       # serial ke terminal
 bash scripts/ci.sh             # semua uji, log di build/ci/
 bash scripts/repro.sh          # uji reproducibility
+bash scripts/input-test.sh     # sesi keyboard lewat QMP send-key
 bash scripts/screenshot.sh     # build/shot/screen.png
+WOS_SHOT_INPUT=1 bash scripts/screenshot.sh   # screenshot setelah sesi keyboard
 ```
 
 Fault injection (dipakai CI):
 
 ```bash
-WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_UD bash build.sh   # #UD
-WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_GP bash build.sh   # #GP
-WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_PF bash build.sh   # #PF
-WOS_SHOT_CFLAGS=-DWOS_FAULT_PF WOS_SHOT_MARKER="==== EXCEPTION ====" bash scripts/screenshot.sh
+WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_UD bash build.sh      # #UD
+WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_GP bash build.sh      # #GP
+WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_PF bash build.sh      # #PF
+WOS_EXTRA_KERNEL_CFLAGS=-DWOS_FAULT_NO_PS2 bash build.sh  # tanpa i8042
 ```
 
 Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
@@ -112,35 +128,43 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Panic tanpa heap | `panic.c` hanya memakai console |
 | Panic tidak mencetak BOOTOK | `boot_can_announce()` + panic berhenti permanen |
 | Interrupt global belum aktif | tidak ada `sti` di seluruh kernel |
+| Deteksi i8042 | `ps2_init()`: status 0xFF, self-test 0xAA/0x55, test port 1 |
+| Konfigurasi scancode set | minta set 1; fallback translation controller |
+| Decoder make/break | `scancode.c`, termasuk prefix 0xE0 dan Pause 0xE1 |
+| Modifier Shift/Ctrl/Alt/Caps | bit fisik + turunan, caps XOR shift |
+| Event queue + overflow | `kbqueue.c`, penghitung `dropped` |
+| Polling karena IF=0 | `input_poll()` dari loop idle, tanpa IRQ1 |
+| Tanpa i8042 tetap boot | `-DWOS_FAULT_NO_PS2` diuji, status dilaporkan |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
-## N5: apa yang diaktifkan dan apa yang tidak
+## N6: keyboard dan input
 
-N5 **mendeteksi** fitur CPU, tetapi sengaja **tidak** mengaktifkan fitur yang
-mengubah semantik memori. Kernel mencetak tiga daftar dari keadaan nyata
-(CR0/CR4/EFER/MSR), bukan dari asumsi. Contoh pada `-cpu max`:
+Alur data dipisah menjadi empat lapis yang dapat diuji sendiri-sendiri:
 
 ```
-  terdeteksi  = fpu tsc msr pae apic pge clflush sse sse2 x2apic fsgsbase
-                smep smap umip la57 nx syscall 1gb-page
-  aktif       = fpu tsc msr pae apic clflush sse sse2 nx 1gb-page
-  belum aktif = pge x2apic fsgsbase smep smap umip la57 syscall
+i8042 (ps2.c)  ->  byte  ->  decoder (scancode.c)  ->  queue (kbqueue.c)
+                                                          |
+                                              editor baris (linein.c) -> shell.c
 ```
 
-Alasan penundaan:
+- **Controller**: IRQ1 dan IRQ12 dimatikan pada configuration byte, translation
+  dimatikan, keyboard diminta memakai scancode set 1. Bila permintaan itu
+  gagal, translation diaktifkan sehingga decoder tetap menerima kode set 1.
+  Semua penantian memakai timeout; port yang tidak ada (status `0xFF`) atau
+  gagal self-test dilaporkan sebagai "tidak tersedia", bukan hang.
+- **Decoder**: make/break, prefix `0xE0` (panah, Ctrl/Alt kanan, keypad),
+  urutan Pause `0xE1` diabaikan, `0xFA/0xFE/0xFF/0x00` diabaikan.
+  Caps lock hanya memengaruhi huruf dan bekerja sebagai XOR terhadap Shift.
+- **Queue**: ring buffer 64 event dengan penghitung `dropped`; bila penuh,
+  event dibuang dan dilaporkan ke layar, bukan menimpa data lama.
+- **Terminal input**: prompt `wos> `, backspace, Enter, Tab (completion unik),
+  panah atas/bawah (riwayat 8 entri), peringatan buffer penuh pada 127 karakter.
 
-| Fitur | Ditunda sampai | Alasan |
-|---|---|---|
-| NX per-halaman | N7 | butuh page table kernel sendiri dengan bit NX |
-| `CR0.WP` | N7 | baru berguna setelah peta kernel read-only |
-| SMEP / SMAP | N7 | butuh pemisahan peta user dan kernel |
-| PCID | N7 | butuh manajemen ASID |
-| SYSCALL/SYSRET | N8 | butuh STAR/LSTAR/FMASK dan stack ring 0 |
-| x2APIC | N7 | butuh MADT dan driver LAPIC |
-| LA57 | tidak dijadwalkan | 4-level paging cukup untuk rilis awal |
+Perintah: `help`, `echo`, `clear`, `cpu`, `mem`, `hist`, `version`.
 
-`CR0.WP` pada mesin uji sudah bernilai 1 karena diwarisi dari firmware; kernel
-melaporkannya apa adanya, bukan mengklaim telah mengaktifkannya.
+**Tidak ada `sti` di N6.** IRQ1 tidak diaktifkan karena interrupt subsystem
+dan jalur EOI baru ada di N7. Karena `hlt` dengan IF=0 tidak akan pernah
+bangun, loop idle memakai `pause` + polling, bukan `hlt`.
 
 ## Deviasi dan batasan yang perlu diketahui
 
@@ -152,20 +176,25 @@ melaporkannya apa adanya, bukan mengklaim telah mengaktifkannya.
 5. **Belum ada initrd**; field `initrd_*` selalu nol.
 6. **UART MMIO** mengasumsikan register 8-bit stride 1.
 7. **Interrupt global tidak pernah diaktifkan** — belum ada `sti`, timer,
-   maupun driver LAPIC/PIC. Vektor 32–255 menunjuk satu stub "tak terduga"
-   yang tetap melaporkan dump sebelum berhenti.
+   maupun driver LAPIC/PIC.
 8. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0 (N8).
 9. **Tidak ada unwinder**; dump menyebutkan hal ini secara eksplisit.
 10. **Verifikasi hanya di QEMU + OVMF**, dengan dua model CPU (`default`, `max`).
+11. **Keyboard hanya PS/2 lewat i8042.** Perangkat USB-only memerlukan xHCI +
+    HID dan tidak didukung. Di QEMU, i8042 selalu ada; jalur "tanpa controller"
+    diverifikasi lewat build `-DWOS_FAULT_NO_PS2`.
+12. **Kursor selalu di akhir baris.** Panah kiri/kanan belum menggeser kursor,
+    belum ada Insert/Delete, dan belum ada key repeat.
+13. **Tab hanya melengkapi nama perintah**, bukan argumen atau path.
+14. **Tidak ada input dari serial**: konsol serial tetap keluaran saja.
 
 ## Lisensi font
 
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
-Ganti font dengan menjalankan ulang `tools/genfont.py` memakai .hex lain.
 
-## Langkah berikutnya (N6)
+## Langkah berikutnya (N7)
 
-Keyboard dan input subsystem: i8042 PS/2 lebih dulu, dengan risiko perangkat
-keras USB-only dicatat sebagai batasan. Setelah itu timer (N7.5) yang
-memungkinkan interrupt global dinyalakan dengan aman.
+PMM, paging, dan heap: kernel membangun page table sendiri lalu mengganti CR3,
+menyalakan NX/WP, dan menyiapkan jalur EOI sehingga IRQ1 dan timer bisa
+diaktifkan dengan aman.

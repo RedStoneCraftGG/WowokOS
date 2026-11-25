@@ -1,0 +1,165 @@
+/*
+ * WowokOS Next - shell minimal (N6-B)
+ *
+ * Bukan scheduler: shell_task() dipanggil dari loop idle kernel dan
+ * mengambil input lewat polling. Tidak ada `sti` di sini.
+ */
+#include "wos/console.h"
+#include "wos/cpu.h"
+#include "wos/input.h"
+#include "wos/linein.h"
+#include "wos/shell.h"
+#include "wos/string.h"
+
+static const char *const g_cmds[] = { "help", "echo", "clear", "cpu",
+                                      "mem",  "hist", "version", 0 };
+
+static linein_t g_li;
+static const wos_bootinfo_t *g_bi;
+static const wos_cpu_t *g_cpu;
+static uint32_t g_seen_dropped;
+
+static int eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static const char *complete(const char *prefix)
+{
+    uint32_t n = (uint32_t)strlen(prefix);
+    const char *match = 0;
+    int hits = 0;
+
+    for (int i = 0; g_cmds[i]; i++) {
+        if (n == 0 || strncmp(g_cmds[i], prefix, n) == 0) {
+            match = g_cmds[i];
+            hits++;
+        }
+    }
+    return hits == 1 ? match : 0;
+}
+
+static void cmd_mem(void)
+{
+    if (g_bi == 0) {
+        kputs("  BootInfo tidak tersedia\n");
+        return;
+    }
+    const wos_memdesc_t *e = (const wos_memdesc_t *)(uintptr_t)g_bi->memmap_ptr;
+    uint64_t usable = 0;
+    uint64_t total = 0;
+
+    for (uint64_t i = 0; i < g_bi->memmap_count; i++) {
+        total += e[i].length;
+        if (e[i].type == WOS_MEM_USABLE)
+            usable += e[i].length;
+    }
+    kputs("  entri  = ");
+    kputdec(g_bi->memmap_count);
+    kputs("\n  usable = ");
+    kputdec(usable);
+    kputs(" byte\n  total  = ");
+    kputdec(total);
+    kputs(" byte\n");
+}
+
+static void cmd_hist(void)
+{
+    uint32_t n = linein_history_count(&g_li);
+    if (n == 0) {
+        kputs("  (riwayat kosong)\n");
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        kputs("  ");
+        kputdec(i + 1);
+        kputs("  ");
+        kputs(linein_history(&g_li, i));
+        kputs("\n");
+    }
+}
+
+static void exec_line(const char *line)
+{
+    char cmd[16];
+    uint32_t i = 0;
+
+    while (line[i] && line[i] != ' ' && i < sizeof(cmd) - 1) {
+        cmd[i] = line[i];
+        i++;
+    }
+    cmd[i] = 0;
+
+    const char *args = line[i] ? line + i + 1 : "";
+    while (*args == ' ')
+        args++;
+
+    if (cmd[0] == 0)
+        return;
+
+    if (eq(cmd, "help")) {
+        kputs("perintah: help echo clear cpu mem hist version\n");
+    } else if (eq(cmd, "echo")) {
+        kputs(args);
+        kputs("\n");
+    } else if (eq(cmd, "clear")) {
+        console_clear();
+    } else if (eq(cmd, "cpu")) {
+        if (g_cpu)
+            cpu_dump(g_cpu);
+    } else if (eq(cmd, "mem")) {
+        cmd_mem();
+    } else if (eq(cmd, "hist")) {
+        cmd_hist();
+    } else if (eq(cmd, "version")) {
+        kputs("WowokOS Next - N6 keyboard & input\n");
+    } else {
+        kputs("perintah tidak dikenal: ");
+        kputs(cmd);
+        kputs("\n");
+    }
+}
+
+void shell_init(const wos_bootinfo_t *bi, const wos_cpu_t *cpu)
+{
+    g_bi = bi;
+    g_cpu = cpu;
+    g_seen_dropped = 0;
+    linein_init(&g_li, complete);
+}
+
+void shell_start(void)
+{
+    kputs("\n[wos] shell N6 aktif. Ketik 'help'.\n");
+    linein_prompt(&g_li);
+}
+
+void shell_task(void)
+{
+    input_poll();
+
+    /* Diagnostik overflow queue: dilaporkan sekali per kejadian. */
+    uint32_t dropped = input_dropped();
+    if (dropped != g_seen_dropped) {
+        uint32_t lost = dropped - g_seen_dropped;
+        g_seen_dropped = dropped;
+        kputs("\n[input] queue penuh: ");
+        kputdec(lost);
+        kputs(" event dibuang\n");
+        linein_prompt(&g_li);
+        kputs(g_li.buf);
+    }
+
+    kb_event_t ev;
+    char line[WOS_LINE_MAX];
+    while (input_get(&ev)) {
+        if (linein_feed(&g_li, &ev, line, sizeof(line))) {
+            exec_line(line);
+            linein_prompt(&g_li);
+        }
+    }
+}

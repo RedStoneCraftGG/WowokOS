@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# WowokOS Next - uji input keyboard di QEMU (N6-B)
+#
+# Membangun kernel tanpa hook isa-debug-exit (agar shell sempat berjalan),
+# menjalankan sesi keyboard lewat QMP send-key, lalu memeriksa log serial.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TC="${WOS_TC:-$ROOT/../.toolchain}"
+QEMU="${WOS_QEMU:-$TC/qemu/qemu-system-x86_64.exe}"
+CODE="${WOS_OVMF_CODE:-$TC/fw/OVMF_CODE.fd}"
+VARS_SRC="${WOS_OVMF_VARS:-$TC/fw/OVMF_VARS.fd}"
+
+RUN="$ROOT/build/input"
+LOG="$RUN/serial.log"
+
+w() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+fail() { printf '\033[31mFAIL: %s\033[0m\n' "$1"; exit 1; }
+ok()   { printf '  ok  %s\n' "$1"; }
+
+rm -rf "$RUN"
+mkdir -p "$RUN"
+cp "$VARS_SRC" "$RUN/vars.fd"
+
+echo "== build (tanpa hook exit) =="
+WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1 \
+    || { tail -20 "$RUN/build.log"; fail "build gagal"; }
+
+echo "== sesi keyboard =="
+python "$ROOT/tools/keytest.py" \
+    --qemu "$(w "$QEMU")" \
+    --code "$(w "$CODE")" \
+    --vars "$(w "$RUN/vars.fd")" \
+    --esp "$(w "$ROOT/build/esp")" \
+    --serial "$(w "$LOG")" \
+    || fail "sesi keyboard tidak selesai"
+
+sed 's/\r$//' "$LOG" > "$RUN/serial.norm"
+NORM="$RUN/serial.norm"
+
+echo "== assert =="
+grep -q "keyboard = siap" "$NORM" || fail "keyboard tidak terdeteksi"
+grep -q "scancode_set = 1" "$NORM" || fail "scancode set bukan 1"
+ok "i8042 terdeteksi, scancode set 1"
+
+grep -q "^halo dunia$" "$NORM" || fail "karakter dasar tidak sampai"
+ok "karakter dasar (echo halo dunia)"
+
+grep -q "^AbC$" "$NORM" || fail "shift tidak menghasilkan huruf besar"
+ok "shift menghasilkan AbC"
+
+grep -q "^CAPS$" "$NORM" || fail "caps lock tidak bekerja"
+ok "caps lock menghasilkan CAPS"
+
+grep -q "^abcyz$" "$NORM" || fail "backspace tidak bekerja"
+ok "backspace (abcX -> abcyz)"
+
+grep -q "perintah: help echo clear cpu mem hist version" "$NORM" \
+    || fail "tab completion tidak menghasilkan help"
+ok "tab completion (he + Tab -> help)"
+
+n_satu=$(grep -c "^satu$" "$NORM")
+[ "$n_satu" -eq 2 ] || fail "riwayat tidak mengulang perintah (satu muncul $n_satu kali)"
+ok "riwayat: Up Up mengulang perintah pertama"
+
+grep -q "buffer penuh" "$NORM" || fail "peringatan buffer penuh tidak muncul"
+ok "buffer penuh dilaporkan"
+
+grep -q "echo dua" "$NORM" || fail "hist tidak memuat riwayat"
+grep -q "8  hist" "$NORM" || fail "hist tidak menampilkan entri terakhir"
+ok "perintah hist menampilkan riwayat"
+
+echo
+printf '\033[32msemua assert input lulus\033[0m\n'
+echo "artefak: $LOG"

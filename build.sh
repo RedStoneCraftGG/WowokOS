@@ -46,7 +46,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -116,6 +116,18 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_exception.c" \
           "$ROOT/kernel/src/exception.c"
     echo "   ld  test_exception.exe"
+
+    echo "== unit test host (decoder scancode) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_scancode.exe" \
+          "$ROOT/tests/test_scancode.c" \
+          "$ROOT/kernel/src/scancode.c"
+    echo "   ld  test_scancode.exe"
+
+    echo "== unit test host (queue keyboard) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_kbqueue.exe" \
+          "$ROOT/tests/test_kbqueue.c" \
+          "$ROOT/kernel/src/kbqueue.c"
+    echo "   ld  test_kbqueue.exe"
 fi
 
 echo

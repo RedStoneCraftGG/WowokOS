@@ -25,6 +25,15 @@ WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 WOS_EXTRA_KERNEL_CFLAGS="${WOS_SHOT_CFLAGS:-
     bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1
 
 echo "== boot + screendump =="
+if [ "${WOS_SHOT_INPUT:-0}" = "1" ]; then
+    python "$ROOT/tools/keytest.py" \
+        --qemu "$(w "$QEMU")" \
+        --code "$(w "$CODE")" \
+        --vars "$(w "$RUN/vars.fd")" \
+        --esp "$(w "$ROOT/build/esp")" \
+        --serial "$(w "$RUN/serial.log")" \
+        --screenshot "$(w "$RUN/screen.png")"
+else
 python "$ROOT/tools/screenshot.py" \
     --qemu "$(w "$QEMU")" \
     --code "$(w "$CODE")" \
@@ -34,6 +43,7 @@ python "$ROOT/tools/screenshot.py" \
     --marker "${WOS_SHOT_MARKER:-BOOTOK}" \
     --out "$(w "$RUN/screen.ppm")" \
     --png "$(w "$RUN/screen.png")"
+fi
 
 echo "== pulihkan build normal =="
 bash "$ROOT/build.sh" > "$RUN/build-restore.log" 2>&1
