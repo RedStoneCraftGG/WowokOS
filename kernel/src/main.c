@@ -306,7 +306,9 @@ void kernel_main(const wos_bootinfo_t *bi)
     if (!vmm_cache_audit(&cache, bi))
         klog(WOS_LOG_ERROR, "audit cache: ada pemetaan dengan tipe tidak diharapkan");
     else
-        klog(WOS_LOG_INFO, "audit cache: MMIO UC, kernel/heap/RAM WB, framebuffer tidak WB");
+        klog(WOS_LOG_INFO,
+             "audit cache (PAT): MMIO memilih UC, kernel/heap/RAM WB, framebuffer UC-; "
+             "MTRR belum diaudit");
     vmm_cache_dump(&cache);
 
     /* --- N7.5a: fondasi interrupt controller --- */

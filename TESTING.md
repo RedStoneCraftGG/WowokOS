@@ -738,7 +738,7 @@ ok  75 lulus, 0 gagal (PAT)
 | lookup | WB/WT/UC-/UC sesuai indeks; tabel NULL → -1 |
 | MMIO UC | indeks 3 = UC pada PAT default; entri 3 = WC atau WB → bukan UC |
 | indeks dari PTE | 4 KiB memakai bit 7 sebagai PAT, 2 MiB memakai bit 12 |
-| tipe efektif | kernel/heap/RAM = WB, framebuffer = UC-, MMIO = UC |
+| tipe pilihan PAT | kernel/heap/RAM = WB, framebuffer = UC-, MMIO = UC |
 | entri tidak present | -1, bukan ditebak |
 
 Log boot:
@@ -754,11 +754,12 @@ Log boot:
   cache_heap_index = 0         cache_heap_type = WB
   cache_ram_index = 0          cache_ram_type = WB
   cache_fb_index = 2           cache_fb_type = UC-
+  mtrr_audited = 0
   cache_audit_ok = 1
 ```
 
 `vmm_map_mmio()` memeriksa PAT **sebelum** menulis entri dan menghitung tipe
-efektif dari entri hasil **sesudahnya**. `-DWOS_FAULT_PAT_NONUC` mensintesis
+pilihan PAT dari entri hasil **sesudahnya**. `-DWOS_FAULT_PAT_NONUC` mensintesis
 PAT dengan entri 3 = WC tanpa menulis MSR:
 
 ```
@@ -766,6 +767,16 @@ pat_synthetic = 1   pat[3] = 1 WC   pat_mmio_uc = 0   cache_audit_ok = 0
 [error] vmm: PAT indeks 3 bukan UC; pemetaan MMIO ditolak
 apic_mmio_failed = 1   apic_ready = 0   apic_fallback_pic = 1   BOOTOK
 ```
+
+**Batas klaim.** Semua tipe di atas adalah **tipe yang dipilih PAT** (atribut
+level halaman). Tipe memori **efektif** juga mempertimbangkan MTRR, dan MTRR
+**belum dibaca maupun divalidasi** — karena itu log mencetak
+`mtrr_audited = 0`. Tidak ada audit MTRR yang diklaim.
+
+Untuk APIC, tipe pilihan PAT adalah UC. Menurut aturan kombinasi arsitektural
+UC mendominasi MTRR, sehingga tipe efektif rentang itu tidak dapat menjadi
+cacheable; itu sifat aturan kombinasi, bukan hasil pembacaan MTRR. Untuk
+framebuffer (UC-), tipe efektif bergantung MTRR dan tidak diklaim.
 
 **Temuan:** dokumentasi sebelumnya menyebut framebuffer "UC (PCD)". Dengan PAT
 default `PCD=1 PWT=0` adalah indeks 2 = **UC-**. Klaim dikoreksi; pemetaan
@@ -830,6 +841,8 @@ tidak diubah karena tidak diperlukan.
 27. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
     tidak ada alias dengan cache type berbeda.
 28. **IRQ1 belum aktif**; input masih polling seperti N6.
+29. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
+    tipe pilihan PAT; tipe efektif (PAT + MTRR) tidak diaudit.
 
 ## Yang belum diuji (dan tidak diklaim)
 

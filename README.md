@@ -88,7 +88,7 @@ madt.c       parser MADT defensif (murni)
 irq.c        remap + mask PIC, EOI, hitungan spurious
 apic.c       LAPIC/IOAPIC init lewat akses register abstrak (murni)
 irqroute.c   routing IRQ -> GSI -> vektor, deteksi konflik (murni)
-apic_hw.c    pemetaan MMIO UC, orkestrasi init, dump register
+apic_hw.c    pemetaan MMIO (PAT indeks 3), orkestrasi init, dump register
 string.c     runtime freestanding
 ```
 
@@ -181,7 +181,7 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | EOI dan spurious | `irq_eoi()` dan `irq_spurious()` dengan penghitung terpisah |
 | xAPIC, bukan x2APIC | `apic_platform_check()` menolak x2APIC secara eksplisit |
 | APIC ID divalidasi | register MMIO vs CPUID.1:EBX[31:24] vs MADT |
-| MMIO UC tanpa alias | halaman 2 MiB dipecah; hanya halaman APIC jadi PCD\|PWT |
+| MMIO PAT-selected UC tanpa alias | halaman 2 MiB dipecah; hanya halaman APIC jadi PCD\|PWT |
 | Redirection entry dimask | 24/24 diverifikasi dengan readback |
 | Konflik routing ditolak | GSI/vektor duplikat ditandai, tidak "diperbaiki" |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
@@ -421,7 +421,8 @@ Ada dua pilihan yang tampak wajar, dan keduanya salah:
 
 Yang dipakai: **halaman 2 MiB yang menaungi APIC dipecah di tempat** menjadi
 512 entri 4 KiB dengan atribut identik (`paging_split_large`), lalu **hanya
-halaman register APIC** diubah menjadi UC (`PCD|PWT`). Jadi:
+halaman register APIC** diubah menjadi UC pada level PAT (`PCD|PWT`, yang
+memilih indeks PAT 3). Jadi:
 
 - tetap satu pemetaan per alamat fisik — tidak ada alias;
 - halaman lain di region 2 MiB itu tidak berubah atributnya;
@@ -429,7 +430,8 @@ halaman register APIC** diubah menjadi UC (`PCD|PWT`). Jadi:
   `PCD|PWT` terpasang, dan alamat fisiknya sama. Kalau ada entri lama yang
   menunjuk alamat fisik lain, pemetaan **ditolak**, bukan ditimpa.
 
-Tanpa PAT, `PCD=1 PWT=1` berarti UC. Entri 2 MiB yang memakai bit PAT (bit 12)
+`PCD=1 PWT=1` memilih indeks PAT 3; pada tabel default indeks itu UC, dan
+nilainya diverifikasi saat boot, bukan diasumsikan. Entri 2 MiB yang memakai bit PAT (bit 12)
 ditolak oleh `paging_split_large()`, karena bit itu tidak dapat dipindahkan ke
 entri 4 KiB (di sana bit 12 adalah bagian alamat).
 
@@ -481,6 +483,12 @@ Konflik GSI atau vektor tidak diperbaiki diam-diam: route ditandai
 
 ### Verifikasi PAT (review N7.5b)
 
+**Batas klaim — penting.** Yang diperiksa di sini adalah **tipe memori yang
+dipilih PAT** (atribut level halaman). Tipe memori **efektif** adalah hasil
+kombinasi tipe itu dengan MTRR, dan **MTRR belum dibaca maupun divalidasi**.
+Log mencetak `mtrr_audited = 0` supaya angka-angka di bawah tidak disalahbaca
+sebagai audit tipe efektif.
+
 Klaim "MMIO UC" tidak boleh berhenti pada bit `PCD|PWT`. `IA32_PAT` (MSR
 `0x277`) bisa saja berisi tabel lain, dan kombinasi `PCD=1 PWT=1 PAT=0`
 memilih **indeks 3**. Kernel membaca MSR itu dan men-decode delapan entrinya
@@ -496,14 +504,21 @@ cache_kernel_index = 0  cache_kernel_type = WB
 cache_heap_index   = 0  cache_heap_type   = WB
 cache_ram_index    = 0  cache_ram_type    = WB
 cache_fb_index     = 2  cache_fb_type     = UC-
+mtrr_audited = 0
 cache_audit_ok = 1
 ```
 
 Indeks dipilih dengan `indeks = PWT | (PCD<<1) | (PAT<<2)`, di mana bit PAT
 adalah bit 7 untuk halaman 4 KiB dan bit 12 untuk halaman 2 MiB. Kernel
 memeriksa **dua kali**: sebelum memetakan (`vmm_map_mmio` menolak bila indeks 3
-bukan UC) dan sesudahnya (tipe efektif dihitung dari entri PTE hasil, bukan
-dari niat).
+bukan UC) dan sesudahnya (tipe yang dipilih PAT dihitung dari entri PTE hasil,
+bukan dari niat).
+
+Karena tipe pilihan PAT untuk APIC adalah UC, dan menurut aturan kombinasi
+arsitektural UC mendominasi MTRR, tipe efektif rentang itu tidak dapat menjadi
+cacheable. Itu **sifat aturan kombinasi**, bukan hasil pembacaan MTRR — MTRR
+tetap belum diaudit. Untuk framebuffer (UC-), tipe efektif memang bergantung
+MTRR dan tidak diklaim di sini.
 
 Kalau indeks 3 bukan UC, kernel **tidak** mengubah `IA32_PAT` — mengubahnya
 akan mengubah tipe cache pemetaan lain secara global. Yang dilakukan: pemetaan
@@ -533,9 +548,9 @@ tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
    itu ditolak dengan pesan fatal.
 2. **Framebuffer dipetakan `PCD` saja**, yang dengan PAT default berarti
-   **UC-** (bukan UC, bukan WC). Untuk buffer tampilan ini aman: tidak ada
-   data yang disimpan di cache dan tidak ada efek samping baca. Write-combining
-   tetap belum mungkin tanpa PAT kustom.
+   **UC- pada level PAT** (bukan UC, bukan WC). Untuk buffer tampilan ini aman:
+   tidak ada data yang disimpan di cache dan tidak ada efek samping baca.
+   Write-combining tetap belum mungkin tanpa PAT kustom.
 3. **Grid terminal dibatasi 320×100 sel** (statis, belum ada heap).
 4. **Page table loader** sudah tidak dipakai setelah migrasi CR3, tetapi belum
    dibebaskan: ditandai `WOS_MEM_LOADER` dan 12 halaman (~48 KiB) tertahan.
@@ -563,6 +578,9 @@ tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
     tidak ada alias dengan cache type berbeda. Ini bergantung pada identity
     0–8 GiB yang masih dipertahankan.
 18. **IRQ1 belum aktif**; input masih polling seperti N6.
+19. **MTRR belum dibaca maupun divalidasi.** Semua tipe cache yang dilaporkan
+    (`pat_mmio_type`, `cache_*_type`) adalah tipe yang **dipilih PAT**; tipe
+    efektif juga mempertimbangkan MTRR. Log mencetak `mtrr_audited = 0`.
 
 ## Lisensi font
 

@@ -591,7 +591,8 @@ int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
             klog(WOS_LOG_ERROR, "vmm: validasi atribut MMIO gagal");
             return 0;
         }
-        /* Tipe cache efektif, bukan hanya bit PCD/PWT. */
+        /* Tipe yang dipilih PAT untuk entri ini, bukan hanya bit PCD/PWT.
+         * Tipe efektif juga bergantung MTRR, yang tidak diaudit di sini. */
         if (pat_type_from_pte(&pat, leaf, 0) != WOS_PAT_TYPE_UC) {
             klog(WOS_LOG_ERROR, "vmm: tipe cache MMIO bukan UC setelah dipetakan");
             return 0;
@@ -660,6 +661,7 @@ int vmm_cache_audit(vmm_cache_audit_t *out, const wos_bootinfo_t *bi)
     out->fb_ok = (out->fb_index < 0) || (out->fb_type == WOS_PAT_TYPE_UC) ||
                  (out->fb_type == WOS_PAT_TYPE_UC_MINUS);
 
+    out->mtrr_audited = 0; /* belum ada pembacaan/validasi MTRR */
     out->ok = out->mmio_uc && out->kernel_type == WOS_PAT_TYPE_WB &&
               out->heap_type == WOS_PAT_TYPE_WB && out->ram_type == WOS_PAT_TYPE_WB &&
               out->fb_ok;
@@ -705,6 +707,7 @@ void vmm_cache_dump(const vmm_cache_audit_t *a)
     kputs("  cache_fb_type = ");
     kputs(pat_type_name(a->fb_type));
     kputs("\n");
+    kprintf_kv("mtrr_audited", a->mtrr_audited ? 1 : 0);
     kprintf_kv("cache_audit_ok", a->ok ? 1 : 0);
 }
 

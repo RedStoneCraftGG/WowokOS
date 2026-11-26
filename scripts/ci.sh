@@ -214,6 +214,7 @@ grep -q "cache_heap_type = WB" "$NORM" || fail "heap bukan WB"
 grep -q "cache_ram_type = WB" "$NORM" || fail "RAM identitas bukan WB"
 grep -q "cache_fb_type = UC-" "$NORM" || fail "framebuffer bukan UC-"
 grep -q "cache_audit_ok = 1" "$NORM" || fail "audit cache gagal"
+grep -q "mtrr_audited = 0" "$NORM" || fail "klaim MTRR berubah tanpa audit"
 ok "PAT: indeks 3 = UC, kernel/heap/RAM WB, framebuffer UC-, tidak ada yang berubah"
 
 

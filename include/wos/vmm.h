@@ -94,8 +94,9 @@ typedef struct {
 int vmm_map_mmio(pmm_t *pmm, uint64_t phys, uint64_t bytes, uint64_t *va_out,
                  vmm_mmio_stat_t *stat);
 
-/* IA32_PAT efektif. Dengan -DWOS_FAULT_PAT_NONUC nilainya disintesis (entri 3
- * dibuat bukan UC) TANPA menulis MSR, untuk menguji jalur penolakan. */
+/* Nilai IA32_PAT yang dipakai kernel. Dengan -DWOS_FAULT_PAT_NONUC nilainya
+ * disintesis (entri 3 dibuat bukan UC) TANPA menulis MSR, untuk menguji jalur
+ * penolakan. MSR-nya sendiri tidak pernah diubah. */
 uint64_t vmm_pat_read(void);
 
 typedef struct {
@@ -104,9 +105,12 @@ typedef struct {
     int pat_default;   /* sama dengan nilai reset 0x0007040600070406 */
     int pat_synthetic; /* nilai dari fault injection, MSR tidak diubah */
 
+    /* Semua tipe di bawah adalah tipe yang DIPILIH PAT (atribut level
+     * halaman). Tipe memori EFEKTIF juga mempertimbangkan MTRR, dan MTRR
+     * belum dibaca maupun divalidasi — lihat `mtrr_audited`. */
     int mmio_index; /* indeks untuk PAT=0 PCD=1 PWT=1 */
     int mmio_type;
-    int mmio_uc;
+    int mmio_uc; /* tipe pilihan PAT = UC, bukan tipe efektif */
 
     int kernel_index;
     int kernel_type;
@@ -118,12 +122,14 @@ typedef struct {
     int fb_type;
     int fb_ok;
 
+    int mtrr_audited; /* selalu 0: MTRR belum dibaca/diverifikasi */
     int ok;
 } vmm_cache_audit_t;
 
 /*
- * Memeriksa tipe cache efektif dari pemetaan yang sudah aktif: kernel, heap,
- * RAM identitas, dan framebuffer. Tidak mengubah apa pun.
+ * Memeriksa tipe cache yang dipilih PAT untuk pemetaan yang sudah aktif:
+ * kernel, heap, RAM identitas, dan framebuffer. Tidak mengubah apa pun dan
+ * tidak membaca MTRR.
  */
 int vmm_cache_audit(vmm_cache_audit_t *out, const wos_bootinfo_t *bi);
 void vmm_cache_dump(const vmm_cache_audit_t *a);
