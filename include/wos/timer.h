@@ -6,6 +6,7 @@
 #include "wos/apic_hw.h"
 #include "wos/bootinfo.h"
 #include "wos/exception.h"
+#include "wos/irq.h"
 
 /*
  * LAPIC timer xAPIC — N7.5c.
@@ -18,8 +19,6 @@
  * Timer dijalankan dalam mode periodic supaya ISR tidak perlu memprogram ulang
  * initial count setiap interrupt.
  */
-
-#define WOS_VEC_TIMER 0x40 /* vektor perangkat pertama yang bebas */
 
 #define WOS_TIMER_TARGET_HZ 100
 #define WOS_TIMER_DIVIDE 16
@@ -39,6 +38,7 @@
 #define WOS_TIMER_FAIL_INITIAL 5
 #define WOS_TIMER_FAIL_NO_TICK 6
 #define WOS_TIMER_FAIL_RATE 7
+#define WOS_TIMER_FAIL_RESOURCE 8
 
 typedef struct {
     int attempted;

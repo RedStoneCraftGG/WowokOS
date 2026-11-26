@@ -998,7 +998,89 @@ dimask, hasilnya di-cache, dan unmask tetap menjadi langkah terakhir.
 - IRQ12 tidak pernah di-unmask: bit IRQ12 di configuration byte dipaksa 0 dan
   diverifikasi readback; redirection entry 12 tetap masked.
 
-## Keterbatasan yang diketahui (status N1–N7.5d)
+## N7.5e — manajemen resource IRQ
+
+### Unit test host
+
+```
+ok  124 lulus, 0 gagal (registry IRQ)
+ok   35 lulus, 0 gagal (dispatcher IRQ)   ← +9 konflik handler
+```
+
+| Area | Cakupan |
+|---|---|
+| kebijakan vector | 0x00/0x0E/0x1F/0x20/0x2F/0x40/0xFF/0x100 reserved; 0x30/0x31/0x41/0x7F boleh |
+| registrasi valid | GSI, vector, ioapic, redir, polarity/trigger tercatat; find by vector/GSI |
+| konflik GSI | GSI sama dengan vector berbeda ditolak, resource lama utuh |
+| konflik vector | vector sama dengan GSI berbeda ditolak |
+| vector reserved | semua ditolak, tidak ada slot terpakai |
+| GSI di luar rentang | 24 dan 100 ditolak (rentang 0..23) |
+| ioapic/redir salah | GSI 5 dengan redir 6 atau ioapic 1 ditolak |
+| polarity/trigger | nilai 2 ditolak; 3 (low/level) diterima |
+| sumber lokal | `claim_local` hanya untuk 0x40; 0x31 dan 0x0E ditolak |
+| urutan aktivasi | `mark_routed` sebelum handler ditolak; sumber lokal tidak bisa routed |
+| release | slot bebas, GSI/vector dapat diklaim ulang |
+| tabel penuh | 8 klaim berhasil, klaim ke-9 ditolak |
+| akuntansi | 3 irq / 2 eoi tercatat; NULL aman |
+| saturasi counter | `window_irqs` 0xFFFFFFFF tetap, tidak wrap ke 0 |
+| kegagalan routing | penghitung bertambah dan reset ke 0 |
+| storm | 60 IRQ/jendela tidak ditandai; 2000 ditandai sekali, jendela berikutnya bersih |
+| konflik handler | attach fungsi lain ke vector terpakai ditolak; detach lalu attach baru boleh |
+
+### QEMU — registry
+
+```
+-- irq resources --
+  irqres[0] owner=lapic-timer gsi=- vector=0x0000000000000040 handler=1 routed=0
+  irqres[1] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1
+  irq_route_failures = 0
+```
+
+Timer `routed=0` memang benar: sumber lokal tidak punya redirection entry.
+
+### QEMU — stress keyboard
+
+Sesi QMP dengan 529 tombol (termasuk burst 300 karakter berturut-turut):
+
+```
+input_irq_count = 1064      input_irq_eoi = 1064
+input_queue_pushed = 1060   input_queue_dropped = 0
+input_overrun = 0           input_mouse_dropped = 0
+irq_unhandled = 0           irq_spurious = 0
+irqres[0] lapic-timer irq=1187 eoi=1187 storm=0
+irqres[1] i8042-kbd   irq=1064 eoi=1064 storm=0
+```
+
+Perbandingan dikirim vs diterima: 529 tombol → 1064 interrupt (≈2×, satu
+make + satu break per tombol), 1060 event masuk queue, 0 dibuang. Timer tetap
+berjalan selama burst dan tidak ada sumber yang ditandai storm.
+
+### Fault injection konflik
+
+`-DWOS_FAULT_IRQ_CONFLICT` mencoba mendaftarkan ulang GSI 1/vector 0x31 milik
+keyboard dan vector exception 0x0E:
+
+```
+  irq_conflict_rejected = 1
+  irq_reserved_rejected = 1
+  irqres[1] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1
+  mode = interrupt
+```
+
+Kedua percobaan ditolak, resource keyboard tetap utuh, dan keyboard tetap
+berjalan — bukan hanya "tidak crash".
+
+### Catatan N7.5e
+
+- `irq_attach()` sekarang menolak handler berbeda pada vector yang sudah
+  terpakai; pelepasan (`NULL`) dan re-attach fungsi yang sama tetap boleh.
+- `irqres_claim()` memvalidasi `ioapic`/`redir` yang disebut pemanggil
+  terhadap rentang GSI sebenarnya, bukan mempercayainya.
+- `irqres_mark_routed()` menolak sumber lokal, sehingga timer tidak pernah
+  tercatat memiliki redirection entry.
+- Deteksi storm hanya mencatat. Tidak ada masking otomatis atau auto-disable.
+
+## Keterbatasan yang diketahui (status N1–N7.5e)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -1064,12 +1146,16 @@ dimask, hasilnya di-cache, dan unmask tetap menjadi langkah terakhir.
     timer; 98–100 Hz adalah hasil ukur, bukan jaminan.
 31. **Kalibrasi bergantung PIT 8254.** Tanpa PIT yang menanggapi, timer tidak
     dinyalakan dan kernel boot dengan IF=0.
-32. **Hanya keyboard pada IRQ1.** IRQ12 (mouse) tidak pernah diaktifkan; data
+32. **Registry dibatasi 8 sumber** (statis) dan satu owner per GSI. Shared IRQ
+    belum didukung.
+33. **Deteksi storm hanya mencatat**; tidak ada pemulihan otomatis, masking,
+    atau auto-disable perangkat.
+34. **Hanya keyboard pada IRQ1.** IRQ12 (mouse) tidak pernah diaktifkan; data
     aux yang muncul dibaca lalu dibuang agar tidak menyumbat output buffer.
-33. **Perintah i8042 tidak dapat dilakukan setelah IRQ1 aktif** tanpa memask
+35. **Perintah i8042 tidak dapat dilakukan setelah IRQ1 aktif** tanpa memask
     redirection entry lebih dulu: respons perintah berbagi output buffer
     dengan scancode dan akan direbut ISR.
-34. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
+36. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
     tipe pilihan PAT; tipe efektif (PAT + MTRR) tidak diaudit.
 
 ## Yang belum diuji (dan tidak diklaim)

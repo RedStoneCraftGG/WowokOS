@@ -17,6 +17,7 @@
 #include "wos/io.h"
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
+#include "wos/irqres.h"
 #include "wos/kbqueue.h"
 #include "wos/ps2.h"
 #include "wos/string.h"
@@ -44,6 +45,7 @@ static uint8_t g_scancode_set;
 static int g_mode;
 static uint32_t g_irq_vector;
 static apic_state_t *g_apic;
+static irqres_t *g_res;
 
 static volatile uint32_t g_irq_count;
 static volatile uint32_t g_irq_eoi;
@@ -216,8 +218,10 @@ static void input_irq1_handler(const wos_regs_t *r)
         g_irq_overrun++;
 
     g_irq_count++;
+    irqres_count_irq(g_res);
     apic_lapic_eoi(g_apic);
     g_irq_eoi++;
+    irqres_count_eoi(g_res);
 }
 
 int input_irq1_activate(apic_state_t *apic, const irq_routing_t *rt)
@@ -238,14 +242,35 @@ int input_irq1_activate(apic_state_t *apic, const irq_routing_t *rt)
     if (!g_lock_ok)
         return 0;
 
+    /*
+     * Kepemilikan diklaim SEBELUM IDT/dispatcher disentuh. Penolakan di sini
+     * tidak mengubah apa pun, dan resource tetap "belum routed" sampai
+     * redirection entry benar-benar di-unmask dan readback-nya cocok.
+     */
+    irqres_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.owner = "i8042-kbd";
+    req.gsi = r1->gsi;
+    req.vector = r1->vector;
+    req.polarity = r1->polarity;
+    req.trigger = r1->trigger;
+    req.ioapic = r1->ioapic;
+    req.redir = r1->redir;
+    if (!irqres_claim(&req, &g_res))
+        return 0;
+
     g_apic = apic;
     idt_set_handler(r1->vector, isr_stub_irq1);
-    irq_attach(r1->vector, input_irq1_handler);
+    if (!irq_attach(r1->vector, input_irq1_handler))
+        goto fail;
+    irqres_mark_handler(g_res);
 
     /* 1. Entry diprogram dalam keadaan masked. */
     if (!apic_ioapic_route(apic, r1->ioapic, r1->redir, r1->vector, r1->polarity,
-                           r1->trigger, 0))
+                           r1->trigger, 0)) {
+        irqres_count_route_failure();
         goto fail;
+    }
 
     /* 2. Controller: IRQ1 aktif, IRQ12 tetap mati, readback diverifikasi. */
     if (!ps2_set_irq1(1))
@@ -271,9 +296,13 @@ int input_irq1_activate(apic_state_t *apic, const irq_routing_t *rt)
 
     /* 5. Unmask paling akhir. */
     if (!apic_ioapic_route(apic, r1->ioapic, r1->redir, r1->vector, r1->polarity,
-                           r1->trigger, 1))
+                           r1->trigger, 1)) {
+        irqres_count_route_failure();
         goto fail;
+    }
 
+    /* Baru sekarang resource dianggap benar-benar routed. */
+    irqres_mark_routed(g_res);
     return 1;
 
 fail:
@@ -282,6 +311,8 @@ fail:
         apic_ioapic_route(apic, r1->ioapic, r1->redir, r1->vector, r1->polarity,
                           r1->trigger, 0);
     irq_attach(r1->vector, 0);
+    irqres_release(g_res);
+    g_res = 0;
     g_mode = WOS_INPUT_MODE_POLL;
     g_irq_vector = 0;
     return 0;

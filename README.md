@@ -53,6 +53,7 @@ irqroute.h     tabel IRQ -> GSI -> vektor (murni)
 apic_hw.h      glue kernel: MMIO, init LAPIC/IOAPIC, dump
 timer.h        LAPIC timer: kalibrasi, tick, state
 irq_dispatch.h dispatcher vektor + registrasi handler (netral)
+irqres.h       registry kepemilikan GSI/vector + akuntansi
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -95,6 +96,7 @@ timer.c      aritmetika kalibrasi (murni, dapat diuji host)
 timer_hw.c   PIT, LAPIC timer, ISR, penghitung tick
 irq_stubs.S  stub interrupt 0x31 / 0x40 / 0xFF / sentinel stray
 irq_dispatch.c  routing vektor -> handler, kebijakan stray/spurious
+irqres.c        klaim resource, kebijakan vector, akuntansi, deteksi storm
 string.c     runtime freestanding
 ```
 
@@ -200,6 +202,10 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Satu pemilik EOI | handler memegang EOI; dispatcher tidak menambah EOI |
 | IRQ12 tidak pernah aktif | bit IRQ12 dipaksa 0 dan diverifikasi readback |
 | Fallback polling | IRQ1 gagal → controller dikembalikan, entry tetap dimask |
+| Kepemilikan GSI/vector | `irqres_claim()` menolak GSI/vector yang sudah dimiliki |
+| Kebijakan vector | exception, PIC, timer, spurious tidak dapat dialokasikan |
+| Akuntansi per sumber | `irq`/`eoi` per resource, saturating window counter |
+| Deteksi storm | sampling di konteks kernel, ambang 2000 per 100 tick |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -756,6 +762,91 @@ readback controller dilakukan **selagi redirection entry masih dimask**, dan
 hasilnya di-cache untuk ditampilkan. Ini juga alasan urutan aktivasi
 menempatkan unmask di langkah terakhir.
 
+## N7.5e: manajemen resource IRQ
+
+### Audit kondisi awal
+
+| Temuan | Dampak |
+|---|---|
+| `irq_attach()` menimpa handler lama tanpa pemeriksaan | driver kedua bisa membajak vector |
+| Tidak ada pencatatan siapa memiliki GSI/vector | konflik tidak terdeteksi |
+| Vector reserved bisa saja didaftarkan | exception/PIC/timer dapat tertimpa |
+| Tidak ada akuntansi per sumber | hanya timer yang punya counter |
+| Tidak ada deteksi storm | interrupt abnormal tidak terlihat |
+
+Yang **sudah** benar dan dipertahankan: pemetaan IRQ1 → GSI 1 → vector `0x31`,
+timer → `0x40`, spurious → `0xFF`, EOI satu pemilik, dan fallback N7.5d.
+
+### Registry
+
+`irqres.c` menyimpan maksimum 8 sumber. Setiap sumber mencatat owner, GSI,
+vector, polarity, trigger, I/O APIC, redirection index, status handler, status
+routing, serta penghitung `irq`/`eoi`/`window`/`storm`.
+
+Urutan yang dijaga:
+
+```
+irqres_claim()        -> validasi + reservasi (belum aktif)
+irq_attach()          -> handler terpasang      (mark_handler)
+apic_ioapic_route(0)  -> entry diprogram masked
+i8042 / driver init
+irqres_mark_routed()  -> hanya setelah unmask + readback cocok
+```
+
+Kegagalan pada tahap mana pun memanggil `irqres_release()`, sehingga GSI dan
+vector kembali bebas dan resource lama tidak tersentuh.
+
+### Kebijakan vector
+
+| Rentang | Perlakuan |
+|---|---|
+| `0x00`–`0x1F` | reserved (exception) |
+| `0x20`–`0x2F` | reserved (kompatibilitas PIC) |
+| `0x30`–`0x3F` | perangkat (routing ISA) |
+| `0x40` | reserved untuk LAPIC timer |
+| `0x41`–`0x7F` | perangkat bebas |
+| `0xFF` | reserved (spurious) |
+
+Timer memakai `irqres_claim_local()` karena sumbernya lokal (tanpa GSI dan
+tanpa redirection entry); vektor reserved lain tetap ditolak jalur itu.
+
+### Validasi routing
+
+- GSI harus berada dalam rentang salah satu I/O APIC, dan `ioapic`/`redir`
+  yang disebut pemanggil harus cocok dengan hasil pencarian — bukan dipercaya.
+- Polarity dan trigger hanya menerima nilai MADT yang dikenal.
+- `apic_ioapic_route()` memverifikasi readback: vector, bit mask, polarity,
+  trigger, delivery mode, destination mode, dan destination APIC ID.
+- Routing gagal tetap masked dan dihitung di `irq_route_failures`.
+
+### Akuntansi dan storm
+
+ISR hanya menambah `irqs` dan `eois` — tanpa heap, log, atau loop. Deteksi
+storm berjalan di konteks kernel (`shell_task`): setiap 100 tick timer,
+`window_irqs` dibandingkan dengan ambang 2000. Pengetikan cepat (~60 IRQ/s)
+tidak pernah mendekati ambang. Counter jendela **saturasi**, bukan wrap — wrap
+ke nol akan menyembunyikan storm.
+
+Tindakan hanya pencatatan; tidak ada masking otomatis maupun auto-disable.
+
+### Hasil
+
+```
+-- irq resources --
+  irqres[0] owner=lapic-timer gsi=- vector=0x40 handler=1 routed=0
+  irqres[1] owner=i8042-kbd gsi=1 vector=0x31 handler=1 routed=1
+  irq_route_failures = 0
+```
+
+Sesi keyboard (529 tombol termasuk burst 300 karakter):
+
+```
+input_irq_count = 1064   input_irq_eoi = 1064
+input_queue_pushed = 1060   input_queue_dropped = 0   input_overrun = 0
+irqres[0] lapic-timer irq=1187 eoi=1187 storm=0
+irqres[1] i8042-kbd   irq=1064 eoi=1064 storm=0
+```
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -816,4 +907,4 @@ menempatkan unmask di langkah terakhir.
 
 ## Langkah berikutnya
 
-Menunggu review N7.5d. Belum ada milestone berikutnya yang dimulai.
+Menunggu review N7.5e. Belum ada milestone berikutnya yang dimulai.

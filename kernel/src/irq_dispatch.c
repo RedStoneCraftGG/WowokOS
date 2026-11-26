@@ -22,6 +22,11 @@ int irq_attach(uint32_t vector, wos_irq_handler_t fn)
 {
     if (vector >= WOS_IRQ_MAX_VECTOR)
         return 0;
+    /* Vector yang sudah punya handler lain tidak boleh ditimpa diam-diam.
+     * Re-attach fungsi yang sama (idempoten) dan pelepasan (fn == NULL)
+     * tetap diizinkan. */
+    if (fn != 0 && g_handler[vector] != 0 && g_handler[vector] != fn)
+        return 0;
     g_handler[vector] = fn;
     return 1;
 }

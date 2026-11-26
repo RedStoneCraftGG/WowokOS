@@ -7,6 +7,8 @@
 #include "wos/console.h"
 #include "wos/cpu.h"
 #include "wos/input.h"
+#include "wos/irq_dispatch.h"
+#include "wos/irqres.h"
 #include "wos/linein.h"
 #include "wos/mem.h"
 #include "wos/shell.h"
@@ -113,10 +115,48 @@ static void cmd_irq(void)
                (input_irq_count() == input_irq_eoi_count()) ? 1 : 0);
     kprintf_kv("input_mouse_dropped", input_irq_mouse_dropped());
     kprintf_kv("input_overrun", input_irq_overrun());
+    kprintf_kv("input_queue_pushed", input_received());
     kprintf_kv("input_queue_dropped", input_dropped());
     kprintf_kv("i8042_irq1", have_bits ? (uint64_t)irq1 : 0);
     kprintf_kv("i8042_irq12", have_bits ? (uint64_t)irq12 : 0);
     kprintf_kv("timer_ticks", timer_ticks());
+
+    kprintf_kv("irq_route_failures", irqres_route_failures());
+    kprintf_kv("irq_unhandled", irq_dispatch_stray_count());
+    kprintf_kv("irq_spurious", irq_dispatch_spurious_count());
+
+    for (int i = 0; i < WOS_IRQRES_MAX; i++) {
+        const irqres_t *r = irqres_slot(i);
+        if (r == 0)
+            continue;
+        kputs("  irqres[");
+        kputdec((uint64_t)i);
+        kputs("] owner=");
+        kputs(r->owner);
+        kputs(" gsi=");
+        if (r->gsi == WOS_IRQRES_NO_GSI)
+            kputs("-");
+        else
+            kputdec(r->gsi);
+        kputs(" vector=");
+        kputhex(r->vector);
+        kputs(" redir=");
+        if (r->gsi == WOS_IRQRES_NO_GSI)
+            kputs("-");
+        else
+            kputdec(r->redir);
+        kputs(" handler=");
+        kputdec(r->handler_attached ? 1 : 0);
+        kputs(" routed=");
+        kputdec(r->routed ? 1 : 0);
+        kputs(" irq=");
+        kputdec(r->irqs);
+        kputs(" eoi=");
+        kputdec(r->eois);
+        kputs(" storm=");
+        kputdec(r->storm_windows);
+        kputs("\n");
+    }
 }
 
 static void exec_line(const char *line)
@@ -179,6 +219,16 @@ void shell_start(void)
 void shell_task(void)
 {
     input_poll();
+
+    /* Deteksi storm di konteks kernel, bukan di ISR. Hanya mencatat. */
+    int storms = irqres_poll(timer_ticks());
+    if (storms > 0) {
+        kputs("\n[irq] storm terdeteksi pada ");
+        kputdec((uint64_t)storms);
+        kputs(" sumber; lihat perintah 'irq'\n");
+        linein_prompt(&g_li);
+        kputs(g_li.buf);
+    }
 
     /* Diagnostik overflow queue: dilaporkan sekali per kejadian. */
     uint32_t dropped = input_dropped();

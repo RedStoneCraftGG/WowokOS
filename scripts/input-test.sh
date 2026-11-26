@@ -38,7 +38,8 @@ python "$ROOT/tools/keytest.py" \
     --vars "$(w "$RUN/vars.fd")" \
     --esp "$(w "$ROOT/build/esp")" \
     --serial "$(w "$LOG")" \
-    || fail "sesi keyboard tidak selesai"
+    > "$RUN/session.out" 2>&1 \
+    || { tail -20 "$RUN/session.out"; fail "sesi keyboard tidak selesai"; }
 
 sed 's/\r$//' "$LOG" > "$RUN/serial.norm"
 NORM="$RUN/serial.norm"
@@ -85,7 +86,26 @@ if [ "$EXPECT" = "irq" ]; then
     grep -q "input_irq_matches = 1" "$NORM" || fail "jumlah EOI tidak cocok"
     grep -q "i8042_irq12 = 0" "$NORM" || fail "IRQ12 aktif"
     grep -q "input_overrun = 0" "$NORM" || fail "budget ISR habis"
-    ok "IRQ1: $n_irq interrupt, $n_eoi EOI, IRQ12 nonaktif"
+    grep -q "irq_unhandled = 0" "$NORM" || fail "ada interrupt tanpa handler"
+    grep -q "irq_spurious = 0" "$NORM" || fail "ada spurious interrupt"
+    grep -q "irq_route_failures = 0" "$NORM" || fail "ada kegagalan routing"
+    grep -q "irqres\[0\] owner=lapic-timer" "$NORM" || fail "timer tidak terdaftar"
+    grep -q "irqres\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031" "$NORM" \
+        || fail "keyboard tidak terdaftar pada GSI/vector yang benar"
+    grep -q "owner=i8042-kbd .* routed=1" "$NORM" || fail "resource keyboard belum routed"
+    grep -q "owner=lapic-timer .* storm=0" "$NORM" || fail "timer ditandai storm"
+
+    # Bandingkan jumlah tombol yang dikirim dengan interrupt yang diterima:
+    # satu tombol = make + break = 2 byte, tombol E0 (panah) = 4 byte.
+    keys=$(sed -n 's/^keys_sent = \([0-9]*\)$/\1/p' "$RUN/session.out" | tail -1)
+    [ -n "$keys" ] || fail "jumlah tombol terkirim tidak terbaca"
+    [ "$n_irq" -ge $((keys * 2)) ] || fail "interrupt ($n_irq) < 2x tombol ($keys)"
+    [ "$n_irq" -le $((keys * 4)) ] || fail "interrupt ($n_irq) > 4x tombol ($keys)"
+    n_pushed=$(sed -n 's/^  input_queue_pushed = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    n_qdrop=$(sed -n 's/^  input_queue_dropped = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    [ -n "$n_pushed" ] && [ "$n_pushed" -gt 0 ] || fail "tidak ada event masuk queue"
+    [ "$n_qdrop" = "0" ] || fail "queue membuang $n_qdrop event"
+    ok "IRQ1: $n_irq interrupt, $n_eoi EOI untuk $keys tombol; queue $n_pushed, dibuang $n_qdrop"
 else
     # Fallback: IRQ1 gagal, input tetap polling dan tetap berfungsi.
     grep -q "mode = polling (IRQ1 nonaktif" "$NORM" || fail "fallback bukan polling"

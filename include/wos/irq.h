@@ -21,6 +21,7 @@
 #define WOS_VEC_PIC_END 0x2F
 #define WOS_VEC_DEV_BASE 0x30
 #define WOS_VEC_DEV_END 0x7F
+#define WOS_VEC_TIMER 0x40 /* LAPIC timer, di luar rentang routing ISA */
 #define WOS_VEC_SPURIOUS 0xFF
 
 void irq_init(void);

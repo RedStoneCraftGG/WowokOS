@@ -56,6 +56,14 @@ static void fake_handler(const wos_regs_t *r)
      * dispatcher juga tidak memanggilnya. */
 }
 
+static int g_other_calls;
+
+static void other_handler(const wos_regs_t *r)
+{
+    (void)r;
+    g_other_calls++;
+}
+
 static void fake_lapic_eoi(void)
 {
     g_lapic_eoi_calls++;
@@ -113,6 +121,30 @@ static void test_handler_owns_eoi(void)
     CHECK_EQ(g_handler_calls, 0);
     CHECK_EQ(g_lapic_eoi_calls, 1);
     CHECK_EQ(g_pic_eoi_calls, 1);
+}
+
+static void test_attach_conflict(void)
+{
+    printf("[konflik handler pada satu vector]\n");
+    reset_fakes();
+    g_other_calls = 0;
+
+    CHECK_EQ(irq_attach(0x60, fake_handler), 1);
+    CHECK_EQ(irq_attach(0x60, fake_handler), 1); /* idempoten */
+    CHECK_EQ(irq_attach(0x60, other_handler), 0); /* ditolak, tidak menimpa */
+
+    dispatch(0x60);
+    CHECK_EQ(g_handler_calls, 1);
+    CHECK_EQ(g_other_calls, 0);
+
+    /* lepas lalu pasang handler lain: sekarang diizinkan */
+    CHECK_EQ(irq_attach(0x60, 0), 1);
+    CHECK_EQ(irq_attach(0x60, other_handler), 1);
+    reset_fakes();
+    dispatch(0x60);
+    CHECK_EQ(g_other_calls, 1);
+    CHECK_EQ(g_handler_calls, 0);
+    irq_attach(0x60, 0);
 }
 
 static void test_spurious(void)
@@ -181,6 +213,7 @@ int main(void)
     irq_set_platform(fake_lapic_eoi, fake_pic_eoi, fake_probe);
 
     /* test_stray harus pertama: probe hanya dipanggil pada stray pertama. */
+    test_attach_conflict();
     test_spurious();
     test_stray();
     test_handler_owns_eoi();

@@ -19,6 +19,7 @@
 #include "wos/kmem.h"
 #include "wos/input.h"
 #include "wos/irq.h"
+#include "wos/irqres.h"
 #include "wos/log.h"
 #include "wos/madt.h"
 #include "wos/mem.h"
@@ -26,6 +27,7 @@
 #include "wos/panic.h"
 #include "wos/ps2.h"
 #include "wos/shell.h"
+#include "wos/string.h"
 #include "wos/terminal.h"
 #include "wos/timer.h"
 
@@ -210,6 +212,33 @@ static void dump_input(int ready, int timer_running)
     kprintf_kv("input_irq_lock_ok", input_lock_ok() ? 1 : 0);
 }
 
+static void dump_irqres(void)
+{
+    kputs("\n-- irq resources --\n");
+    for (int i = 0; i < WOS_IRQRES_MAX; i++) {
+        const irqres_t *r = irqres_slot(i);
+        if (r == 0)
+            continue;
+        kputs("  irqres[");
+        kputdec((uint64_t)i);
+        kputs("] owner=");
+        kputs(r->owner);
+        kputs(" gsi=");
+        if (r->gsi == WOS_IRQRES_NO_GSI)
+            kputs("-");
+        else
+            kputdec(r->gsi);
+        kputs(" vector=");
+        kputhex(r->vector);
+        kputs(" handler=");
+        kputdec(r->handler_attached ? 1 : 0);
+        kputs(" routed=");
+        kputdec(r->routed ? 1 : 0);
+        kputs("\n");
+    }
+    kprintf_kv("irq_route_failures", irqres_route_failures());
+}
+
 static void dump_console(void)
 {
     const wos_term_t *t = console_terminal();
@@ -350,6 +379,7 @@ void kernel_main(const wos_bootinfo_t *bi)
         klog(WOS_LOG_WARN, "MADT tidak tersedia/tidak valid; APIC belum dapat dikonfigurasi");
     }
 
+    irqres_reset();
     irq_init();
     if (!irq_selftest())
         kpanic("self-test jalur IRQ gagal");
@@ -415,6 +445,40 @@ void kernel_main(const wos_bootinfo_t *bi)
         klog(WOS_LOG_WARN, "keyboard tidak tersedia; input dinonaktifkan");
     }
     dump_input(kb_ok, timer_ok);
+    dump_irqres();
+
+#ifdef WOS_FAULT_IRQ_CONFLICT
+    /*
+     * Uji negatif: coba daftarkan ulang resource milik keyboard dan vector
+     * reserved. Keduanya harus ditolak tanpa mengubah resource yang ada.
+     */
+    {
+        irqres_t *dup = 0;
+        irqres_request_t q;
+        memset(&q, 0, sizeof(q));
+        q.owner = "fault-conflict";
+        q.gsi = 1;
+        q.vector = 0x31;
+        q.ioapic = 0;
+        q.redir = 1;
+        int accepted = irqres_claim(&q, &dup);
+        kprintf_kv("irq_conflict_rejected", accepted ? 0 : 1);
+        if (accepted)
+            irqres_release(dup);
+
+        irqres_t *dup2 = 0;
+        memset(&q, 0, sizeof(q));
+        q.owner = "fault-reserved";
+        q.gsi = 2;
+        q.vector = 0x0E; /* exception */
+        q.ioapic = 0;
+        q.redir = 2;
+        int accepted2 = irqres_claim(&q, &dup2);
+        kprintf_kv("irq_reserved_rejected", accepted2 ? 0 : 1);
+        if (accepted2)
+            irqres_release(dup2);
+    }
+#endif
     shell_init(bi, &g_cpu);
 
     kputs("\n-- handoff --\n");

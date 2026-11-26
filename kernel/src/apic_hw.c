@@ -17,6 +17,7 @@
 #include "wos/apic_hw.h"
 #include "wos/console.h"
 #include "wos/irq.h"
+#include "wos/irqres.h"
 #include "wos/log.h"
 #include "wos/string.h"
 
@@ -185,6 +186,15 @@ int apic_platform_init(apic_state_t *st, const wos_cpu_t *cpu, const madt_info_t
 
     irq_routing_build(&st->routing, madt, st->ioapic, st->ioapic_count,
                       WOS_VEC_DEV_BASE);
+
+    /* Rentang GSI yang valid dipublikasikan ke registry resource. */
+    irqres_ioapic_t ranges[WOS_APIC_MAX_IOAPIC];
+    for (int i = 0; i < st->ioapic_count; i++) {
+        ranges[i].ioapic = i;
+        ranges[i].gsi_base = st->ioapic[i].gsi_base;
+        ranges[i].redir_count = st->ioapic[i].redir_count;
+    }
+    irqres_set_ioapics(ranges, st->ioapic_count);
 
     /* Interrupt global wajib masih mati; kalau tidak, konfigurasi ini tidak
      * lagi bisa dianggap aman. */

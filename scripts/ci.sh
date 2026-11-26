@@ -100,6 +100,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-timer.log") (timer)"
     || { cat "$CI/test-irq.log"; fail "unit test dispatcher IRQ gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-irq.log") (dispatcher IRQ)"
 
+"$ROOT/build/test_irqres.exe" > "$CI/test-irqres.log" 2>&1 \
+    || { cat "$CI/test-irqres.log"; fail "unit test registry IRQ gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-irqres.log") (registry IRQ)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -246,6 +250,13 @@ grep -q "mode = interrupt (IRQ1 -> vektor 0x0000000000000031, GSI 1, redirection
 grep -q "i8042_irq1 = 1" "$NORM" || fail "bit IRQ1 i8042 tidak aktif"
 grep -q "i8042_irq12 = 0" "$NORM" || fail "bit IRQ12 i8042 aktif"
 grep -q "input_irq_lock_ok = 1" "$NORM" || fail "critical section tidak memulihkan IF"
+
+grep -q "irqres\[0\] owner=lapic-timer gsi=- vector=0x0000000000000040 handler=1 routed=0" "$NORM" \
+    || fail "resource timer tidak terdaftar"
+grep -q "irqres\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1" "$NORM" \
+    || fail "resource keyboard tidak terdaftar"
+grep -q "irq_route_failures = 0" "$NORM" || fail "ada kegagalan routing"
+ok "resource: timer 0x40 (lokal) + keyboard GSI 1 / vektor 0x31 routed"
 ok "timer: IF=1, EOI per interrupt, tanpa stray/spurious, PIC dan I/O APIC tetap dimask"
 
 
@@ -474,6 +485,25 @@ WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_IRQ1" WOS_INPUT_EXPECT=polling \
     bash "$ROOT/scripts/input-test.sh" > "$CI/input-fallback.log" 2>&1 \
     || { tail -25 "$CI/input-fallback.log"; fail "fallback polling gagal"; }
 ok "$(grep -c '^  ok  ' "$CI/input-fallback.log") assert lulus (fallback polling, keyboard tetap berfungsi)"
+
+# ---------------------------------------------------------------- #
+step "konflik resource ditolak (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_IRQ_CONFLICT" bash "$ROOT/build.sh" \
+    > "$CI/build-conflict.log" 2>&1 \
+    || { tail -20 "$CI/build-conflict.log"; fail "build konflik gagal"; }
+KLOG2="$CI/serial-conflict.log"
+KNORM2="$CI/serial-conflict.norm"
+boot "$KLOG2"
+krc2=$?
+sed 's/\r$//' "$KLOG2" > "$KNORM2"
+[ "$krc2" -eq 33 ] || fail "konflik: exit $krc2, bukan 33"
+grep -q "irq_conflict_rejected = 1" "$KNORM2" || fail "konflik GSI/vector tidak ditolak"
+grep -q "irq_reserved_rejected = 1" "$KNORM2" || fail "vector reserved tidak ditolak"
+grep -q "irqres\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1" "$KNORM2" \
+    || fail "resource keyboard berubah setelah percobaan konflik"
+grep -q "mode = interrupt" "$KNORM2" || fail "keyboard ikut mati setelah percobaan konflik"
+grep -q '^BOOTOK$' "$KNORM2" || fail "konflik: BOOTOK tidak muncul"
+ok "konflik: GSI/vector ganda dan vector reserved ditolak, resource lama utuh"
 
 # ---------------------------------------------------------------- #
 step "pulihkan build normal"

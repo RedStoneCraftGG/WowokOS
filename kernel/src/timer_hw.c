@@ -18,6 +18,7 @@
 #include "wos/io.h"
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
+#include "wos/irqres.h"
 #include "wos/log.h"
 #include "wos/string.h"
 #include "wos/timer.h"
@@ -46,6 +47,7 @@ extern void isr_stub_stray(void);
 
 static timer_state_t g_t;
 static apic_state_t *g_apic;
+static irqres_t *g_res;
 static uint64_t g_text_lo;
 static uint64_t g_text_hi;
 
@@ -184,11 +186,13 @@ static void timer_irq_handler(const wos_regs_t *r)
 {
     g_ticks++;
     g_irqs++;
+    irqres_count_irq(g_res);
     /* Frame yang tidak masuk akal dihitung, bukan diabaikan diam-diam. */
     if ((r->cs & 3u) != 0 || g_text_lo == 0 || r->rip < g_text_lo || r->rip >= g_text_hi)
         g_bad_frames++;
     apic_lapic_eoi(g_apic);
     g_eois++;
+    irqres_count_eoi(g_res);
 }
 
 static void fail(timer_state_t *st, int reason)
@@ -257,7 +261,18 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
             idt_set_handler(v, isr_stub_stray);
     }
 
-    irq_attach(WOS_VEC_TIMER, timer_irq_handler);
+    if (!irqres_claim_local("lapic-timer", WOS_VEC_TIMER, &g_res)) {
+        fail(&g_t, WOS_TIMER_FAIL_RESOURCE);
+        return 0;
+    }
+    if (!irq_attach(WOS_VEC_TIMER, timer_irq_handler)) {
+        irqres_release(g_res);
+        g_res = 0;
+        fail(&g_t, WOS_TIMER_FAIL_RESOURCE);
+        return 0;
+    }
+    irqres_mark_handler(g_res);
+
     irq_set_platform(timer_platform_lapic_eoi, timer_platform_pic_eoi,
                      timer_platform_probe);
 

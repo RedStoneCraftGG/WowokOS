@@ -105,7 +105,9 @@ SCENARIO = [
     ("type", "x" * 140), ("key", "ret"),
     # riwayat lengkap
     ("type", "hist"), ("key", "ret"),
-    # statistik interrupt keyboard (N7.5d)
+    # stress: 300 karakter berturut-turut (N7.5e)
+    ("type", "y" * 300), ("key", "ret"),
+    # statistik interrupt keyboard (N7.5d/N7.5e)
     ("type", "irq"), ("key", "ret"),
 ]
 
@@ -157,6 +159,16 @@ def main():
                 elif kind == "key":
                     q.sendkey([val])
                 time.sleep(args.step_delay)
+            keys_sent = 0
+            for step in SCENARIO:
+                if step[0] == "type":
+                    keys_sent += len(step[1])
+                elif step[0] == "send":
+                    keys_sent += len(step[1])
+                elif step[0] == "key":
+                    keys_sent += 1
+            print(f"keys_sent = {keys_sent}")
+
             time.sleep(1.5)
 
             if args.screenshot:
