@@ -92,6 +92,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-apic.log") (APIC/routing)"
     || { cat "$CI/test-pat.log"; fail "unit test PAT gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-pat.log") (PAT)"
 
+"$ROOT/build/test_timer.exe" > "$CI/test-timer.log" 2>&1 \
+    || { cat "$CI/test-timer.log"; fail "unit test timer gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-timer.log") (timer)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -217,6 +221,24 @@ grep -q "cache_audit_ok = 1" "$NORM" || fail "audit cache gagal"
 grep -q "mtrr_audited = 0" "$NORM" || fail "klaim MTRR berubah tanpa audit"
 ok "PAT: indeks 3 = UC, kernel/heap/RAM WB, framebuffer UC-, tidak ada yang berubah"
 
+grep -q "timer_attempted = 1" "$NORM" || fail "timer tidak dicoba"
+grep -q "timer_calibrated = 1" "$NORM" || fail "kalibrasi timer gagal"
+grep -q "timer_ready = 1" "$NORM" || fail "timer tidak berjalan"
+grep -q "timer_verified = 1" "$NORM" || fail "laju timer tidak terverifikasi"
+grep -q "timer_failed = 0" "$NORM" || fail "timer melaporkan kegagalan"
+grep -q "timer_target_hz = 100" "$NORM" || fail "frekuensi target tidak sesuai"
+grep -q "timer_divide = 16" "$NORM" || fail "pembagi timer tidak sesuai"
+grep -q "timer_vector = 0x0000000000000040" "$NORM" || fail "vektor timer bukan 0x40"
+grep -q "timer_if = 1" "$NORM" || fail "interrupt global tidak aktif"
+grep -q "timer_eoi_matches = 1" "$NORM" || fail "jumlah EOI tidak sama dengan interrupt"
+grep -q "timer_spurious = 0" "$NORM" || fail "ada spurious interrupt"
+grep -q "timer_stray = 0" "$NORM" || fail "ada interrupt tak dikenal"
+grep -q "timer_bad_frames = 0" "$NORM" || fail "frame interrupt tidak wajar"
+grep -q "timer_pic_masked = 1" "$NORM" || fail "PIC tidak lagi dimask"
+grep -q "timer_ioapic_masked = 24" "$NORM" || fail "redirection entry tidak seluruhnya dimask"
+grep -q "timer_ioapic_total = 24" "$NORM" || fail "jumlah redirection entry berubah"
+ok "timer: IF=1, EOI per interrupt, tanpa stray/spurious, PIC dan I/O APIC tetap dimask"
+
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")
@@ -333,6 +355,70 @@ grep -q '^BOOTOK$' "$KNORM" || fail "tanpa-ps2: BOOTOK tidak muncul"
 ok "tanpa-ps2: kernel tetap boot dan melaporkan keyboard tidak tersedia"
 
 # ---------------------------------------------------------------- #
+step "timer: bukti tick dan EOI (build trace)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_TIMER_TRACE" bash "$ROOT/build.sh" \
+    > "$CI/build-trace.log" 2>&1 \
+    || { tail -20 "$CI/build-trace.log"; fail "build trace gagal"; }
+
+TLOG="$CI/serial-trace.log"
+TNORM="$CI/serial-trace.norm"
+boot "$TLOG"
+trc=$?
+sed 's/\r$//' "$TLOG" > "$TNORM"
+[ "$trc" -eq 33 ] || fail "trace: exit $trc, bukan 33"
+grep -q "timer_if = 1" "$TNORM" || fail "trace: IF tidak aktif"
+grep -q '^BOOTOK$' "$TNORM" || fail "trace: BOOTOK tidak muncul"
+
+tr_ticks=$(sed -n 's/^  timer_ticks = \([0-9]*\)$/\1/p' "$TNORM" | head -1)
+tr_irq=$(sed -n 's/^  timer_irq_count = \([0-9]*\)$/\1/p' "$TNORM" | head -1)
+tr_eoi=$(sed -n 's/^  timer_eoi_count = \([0-9]*\)$/\1/p' "$TNORM" | head -1)
+tr_hz=$(sed -n 's/^  timer_measured_hz = \([0-9]*\)$/\1/p' "$TNORM" | head -1)
+[ -n "$tr_ticks" ] && [ -n "$tr_irq" ] && [ -n "$tr_eoi" ] && [ -n "$tr_hz" ] \
+    || fail "trace: nilai timer tidak lengkap"
+[ "$tr_ticks" -ge 10 ] || fail "trace: hanya $tr_ticks tick"
+[ "$tr_irq" = "$tr_eoi" ] || fail "trace: irq=$tr_irq tetapi eoi=$tr_eoi"
+[ "$tr_hz" -ge 85 ] && [ "$tr_hz" -le 115 ] || fail "trace: laju ${tr_hz} Hz menyimpang"
+ok "timer: $tr_ticks tick, $tr_irq interrupt, $tr_eoi EOI, laju ${tr_hz} Hz"
+
+# ---------------------------------------------------------------- #
+step "timer: kalibrasi gagal (fallback, tanpa STI)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_TIMER_CALIB" bash "$ROOT/build.sh" \
+    > "$CI/build-tcal.log" 2>&1 \
+    || { tail -20 "$CI/build-tcal.log"; fail "build tcal gagal"; }
+CLOG="$CI/serial-tcal.log"
+CNORM="$CI/serial-tcal.norm"
+boot "$CLOG"
+crc=$?
+sed 's/\r$//' "$CLOG" > "$CNORM"
+[ "$crc" -eq 33 ] || fail "tcal: exit $crc, bukan 33"
+grep -q "timer_ready = 0" "$CNORM" || fail "tcal: timer tetap berjalan"
+grep -q "timer_failed = 1" "$CNORM" || fail "tcal: kegagalan tidak dilaporkan"
+grep -q "timer_failure = 2" "$CNORM" || fail "tcal: alasan bukan kegagalan PIT"
+grep -q "timer_if = 0" "$CNORM" || fail "tcal: IF tetap dibuka"
+grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"
+grep -q '^BOOTOK$' "$CNORM" || fail "tcal: BOOTOK tidak muncul"
+ok "tcal: timer mati, IF=0, PIC dimask, kernel tetap BOOTOK"
+
+# ---------------------------------------------------------------- #
+step "exception setelah IF=1 (timer berjalan)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_AFTER_TIMER" bash "$ROOT/build.sh" \
+    > "$CI/build-after.log" 2>&1 \
+    || { tail -20 "$CI/build-after.log"; fail "build after-timer gagal"; }
+ALOG="$CI/serial-after.log"
+ANORM="$CI/serial-after.norm"
+boot "$ALOG"
+arc=$?
+sed 's/\r$//' "$ALOG" > "$ANORM"
+[ "$arc" -eq 65 ] || fail "after-timer: exit $arc, bukan 65"
+grep -q "timer_if = 1" "$ANORM" || fail "after-timer: fault terjadi tanpa IF aktif"
+grep -q "==== EXCEPTION ====" "$ANORM" || fail "after-timer: dump exception tidak ada"
+grep -q "vector   = 0x06" "$ANORM" || fail "after-timer: vektor bukan #UD"
+grep -q "rip = 0x" "$ANORM" || fail "after-timer: RIP tidak dicetak"
+grep -q "\[PANIC\]" "$ANORM" || fail "after-timer: panic tidak tercetak"
+if grep -q '^BOOTOK$' "$ANORM"; then fail "after-timer: BOOTOK tetap tercetak"; fi
+ok "after-timer: #UD saat IF=1 menghasilkan dump dan panic, tanpa BOOTOK"
+
+# ---------------------------------------------------------------- #
 apic_fallback_case() {
     local name="$1" macro="$2" expect="$3"
     step "APIC fallback: $name"
@@ -354,6 +440,8 @@ apic_fallback_case() {
     grep -q "apic_fallback_pic = 1" "$norm" || fail "$name: fallback PIC tidak dilaporkan"
     grep -q "irq_pic_masked = 1" "$norm" || fail "$name: PIC tidak dimask"
     grep -q "apic_irq_global_enabled = 0" "$norm" || fail "$name: IF aktif"
+    grep -q "timer_ready = 0" "$norm" || fail "$name: timer tetap dinyalakan"
+    grep -q "timer_if = 0" "$norm" || fail "$name: IF aktif tanpa APIC"
     ok "$name: fallback PIC, PIC tetap dimask, BOOTOK, IF=0"
 }
 

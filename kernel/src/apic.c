@@ -241,3 +241,17 @@ int ioapic_init(ioapic_state_t *st, const ioapic_io_t *io, uint32_t gsi_base)
     st->ready = 1;
     return 1;
 }
+
+uint32_t ioapic_count_masked(const ioapic_state_t *st, const ioapic_io_t *io)
+{
+    if (st == 0 || io == 0 || io->read_reg == 0)
+        return 0;
+
+    uint32_t masked = 0;
+    for (uint32_t i = 0; i < st->redir_count; i++) {
+        uint8_t lo = (uint8_t)(WOS_IOAPIC_REG_REDTBL + i * 2);
+        if (io->read_reg(io->ctx, lo) & WOS_IOAPIC_REDIR_MASK)
+            masked++;
+    }
+    return masked;
+}

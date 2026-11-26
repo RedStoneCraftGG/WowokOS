@@ -25,6 +25,11 @@
 #define WOS_LAPIC_EOI 0x0B0
 #define WOS_LAPIC_SVR 0x0F0
 #define WOS_LAPIC_ESR 0x280
+#define WOS_LAPIC_TIMER_INITIAL 0x380
+#define WOS_LAPIC_TIMER_CURRENT 0x390
+#define WOS_LAPIC_TIMER_DIVIDE 0x3E0
+#define WOS_LAPIC_ISR_BASE 0x100
+#define WOS_LAPIC_ISR_STRIDE 0x010
 #define WOS_LAPIC_LVT_TIMER 0x320
 #define WOS_LAPIC_LVT_BASE 0x320
 #define WOS_LAPIC_LVT_STRIDE 0x010
@@ -32,6 +37,7 @@
 
 #define WOS_LAPIC_SVR_ENABLE 0x00000100u
 #define WOS_LAPIC_LVT_MASK 0x00010000u
+#define WOS_LAPIC_LVT_PERIODIC 0x00020000u /* bit 17 mode timer */
 #define WOS_LAPIC_VERSION_MIN 0x10u
 #define WOS_LAPIC_VERSION_MAX 0x4Fu
 #define WOS_LAPIC_MAX_LVT_MIN 5u /* timer..error */
@@ -150,5 +156,10 @@ int lapic_enable(lapic_state_t *st, const lapic_io_t *io);
  * lalu mask seluruh entry dan verifikasi readback.
  */
 int ioapic_init(ioapic_state_t *st, const ioapic_io_t *io, uint32_t gsi_base);
+
+/* Membaca ulang seluruh redirection entry dan menghitung yang masih dimask.
+ * Dipakai untuk membuktikan tidak ada entry yang ter-unmask setelah interrupt
+ * diaktifkan. */
+uint32_t ioapic_count_masked(const ioapic_state_t *st, const ioapic_io_t *io);
 
 #endif /* WOS_APIC_H */

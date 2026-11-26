@@ -26,6 +26,7 @@
 #include "wos/panic.h"
 #include "wos/shell.h"
 #include "wos/terminal.h"
+#include "wos/timer.h"
 
 extern uint8_t __kernel_start[];
 extern uint8_t __kernel_end[];
@@ -364,6 +365,23 @@ void kernel_main(const wos_bootinfo_t *bi)
      * Membuktikan #PF setelah migrasi tetap menghasilkan dump diagnostik. */
     klog(WOS_LOG_WARN, "fault injection: akses VA yang sengaja tidak dipetakan");
     *(volatile uint64_t *)(uintptr_t)0xFFFFFFFF90000000ULL = 1;
+#endif
+
+    /* --- N7.5c: LAPIC timer ---
+     * Ditempatkan setelah seluruh fault injection lama supaya uji N5-N7.3
+     * tetap berjalan dengan IF=0 seperti sebelumnya. */
+    int timer_ok = timer_init(bi, &g_apic);
+    if (timer_ok)
+        klog(WOS_LOG_INFO, "timer LAPIC berjalan; interrupt global aktif (hanya vektor timer)");
+    else
+        klog(WOS_LOG_WARN, "timer LAPIC tidak siap; interrupt global tetap nonaktif");
+    timer_dump();
+
+#ifdef WOS_FAULT_AFTER_TIMER
+    /* Exception setelah IF=1: membuktikan jalur exception/panic tetap benar
+     * saat timer berjalan. */
+    klog(WOS_LOG_WARN, "fault injection: #UD setelah timer aktif (IF=1)");
+    __asm__ volatile("ud2" ::: "memory");
 #endif
 
     /* --- N6: keyboard dan input (polling, IRQ1 tetap nonaktif) --- */

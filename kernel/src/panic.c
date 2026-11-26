@@ -29,6 +29,10 @@ int boot_can_announce(void)
 
 void kpanic(const char *msg)
 {
+    /* Sejak N7.5c interrupt global bisa aktif. Panic harus berjalan tanpa
+     * diganggu timer supaya dump dan pesan tetap utuh. */
+    __asm__ volatile("cli" ::: "memory");
+
     g_panicking = 1;
 
     console_set_color(WOS_COLOR_WHITE, WOS_COLOR_RED);

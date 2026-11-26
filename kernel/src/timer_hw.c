@@ -1,0 +1,355 @@
+/*
+ * WowokOS Next - LAPIC timer xAPIC (N7.5c)
+ *
+ * Referensi waktu: PIT 8254 channel 2, mode 0 (one-shot), gate aktif.
+ * Frekuensi PIT 1.193182 MHz adalah properti perangkat 8254 (osilator
+ * 14.31818 MHz / 12), bukan asumsi tentang QEMU.
+ *
+ * Frekuensi bus APIC tidak diasumsikan: diukur pada dua jendela (20 ms dan
+ * 40 ms) dan kedua hasil harus sepakat dalam 10%. Setelah timer berjalan,
+ * laju tick diukur lagi pada jendela 50 ms.
+ *
+ * ISR hanya menambah penghitung dan menulis EOI: tanpa heap, tanpa console,
+ * tanpa alokasi, tanpa loop panjang.
+ */
+#include "wos/apic_hw.h"
+#include "wos/console.h"
+#include "wos/idt.h"
+#include "wos/io.h"
+#include "wos/irq.h"
+#include "wos/log.h"
+#include "wos/string.h"
+#include "wos/timer.h"
+
+#define PIT_CH2 0x42
+#define PIT_CMD 0x43
+/* channel 2, lobyte/hibyte, mode 0, biner */
+#define PIT_MODE_CH2 0xB0
+
+#define PIT_GATE_PORT 0x61
+#define PIT_GATE_BIT 0x01
+#define PIT_SPEAKER_BIT 0x02
+#define PIT_OUT_BIT 0x20
+
+/* Batas spin sebagai jaring pengaman bila perangkat tidak menanggapi. */
+#define PIT_SPIN_LIMIT 100000000ULL
+#define TICK_SPIN_LIMIT 400000000ULL
+
+extern void isr_stub_timer(void);
+extern void isr_stub_spurious(void);
+extern void isr_stub_stray(void);
+
+static timer_state_t g_t;
+static apic_state_t *g_apic;
+static uint64_t g_text_lo;
+static uint64_t g_text_hi;
+
+/* Ditulis hanya oleh ISR, dibaca oleh kernel. 64-bit aligned load/store
+ * atomik pada x86_64, dan ISR hanya menambah. */
+static volatile uint64_t g_ticks;
+static volatile uint64_t g_irqs;
+static volatile uint64_t g_eois;
+static volatile uint64_t g_spurious;
+static volatile uint64_t g_stray;
+static volatile uint64_t g_bad_frames;
+static volatile uint32_t g_stray_vector;
+
+static int pit_wait_us(uint32_t us)
+{
+    uint32_t count = pit_count_for_us(us);
+
+    uint8_t p = inb(PIT_GATE_PORT);
+    outb(PIT_GATE_PORT, (uint8_t)((p & (uint8_t)~PIT_SPEAKER_BIT) | PIT_GATE_BIT));
+
+    outb(PIT_CMD, PIT_MODE_CH2);
+    outb(PIT_CH2, (uint8_t)(count & 0xFF));
+    outb(PIT_CH2, (uint8_t)(count >> 8));
+    io_wait();
+
+    /* Mode 0 menurunkan OUT saat counter dimuat. Kalau OUT masih tinggi dari
+     * pengukuran sebelumnya, penantian akan selesai seketika dan jendela
+     * menjadi jauh lebih pendek dari yang diminta — ini pernah terjadi dan
+     * membuat laju tick terbaca 65-75 Hz padahal 100 Hz. */
+    uint64_t spin = 0;
+    while (inb(PIT_GATE_PORT) & PIT_OUT_BIT) {
+        if (++spin > PIT_SPIN_LIMIT)
+            return 0;
+        __asm__ volatile("pause");
+    }
+
+    for (spin = 0; spin < PIT_SPIN_LIMIT; spin++) {
+        if (inb(PIT_GATE_PORT) & PIT_OUT_BIT)
+            return 1;
+        __asm__ volatile("pause");
+    }
+    return 0;
+}
+
+/* PIT hanya sanggup satu kali tunggu <= 65535 count (~54.9 ms). Jendela yang
+ * lebih panjang dipecah menjadi beberapa bagian; tanpa ini, count dijepit dan
+ * durasi sebenarnya jauh lebih pendek dari yang diasumsikan. */
+#define PIT_MAX_WAIT_US 50000u
+
+static int pit_wait_total(uint32_t us)
+{
+    while (us > 0) {
+        uint32_t chunk = us > PIT_MAX_WAIT_US ? PIT_MAX_WAIT_US : us;
+        if (!pit_wait_us(chunk))
+            return 0;
+        us -= chunk;
+    }
+    return 1;
+}
+
+/* Menjalankan counter LAPIC selama `us` dan mengembalikan jumlah tick yang
+ * terlewat. Counter yang mencapai 0 berarti jendela terlalu panjang. */
+static int measure_window(apic_state_t *apic, uint32_t us, uint64_t *counts)
+{
+    apic_lapic_write(apic, WOS_LAPIC_TIMER_INITIAL, 0xFFFFFFFFu);
+    if (!pit_wait_total(us))
+        return 0;
+
+    uint32_t now = apic_lapic_read(apic, WOS_LAPIC_TIMER_CURRENT);
+    if (now == 0 || now == 0xFFFFFFFFu)
+        return 0;
+    *counts = 0xFFFFFFFFu - (uint64_t)now;
+    return 1;
+}
+
+static int calibrate(apic_state_t *apic, uint64_t *clock_out, timer_state_t *st)
+{
+    uint32_t enc = timer_divide_encoding(WOS_TIMER_DIVIDE);
+    if (enc == 0xFF)
+        return WOS_TIMER_FAIL_INITIAL;
+    apic_lapic_write(apic, WOS_LAPIC_TIMER_DIVIDE, enc);
+
+    uint64_t c1 = 0, c2 = 0;
+    if (!measure_window(apic, 20000, &c1))
+        return WOS_TIMER_FAIL_PIT;
+    if (!measure_window(apic, 40000, &c2))
+        return WOS_TIMER_FAIL_PIT;
+
+    st->cal_counts[0] = c1;
+    st->cal_counts[1] = c2;
+    uint64_t hz1 = timer_hz_from_counts(c1, 20000);
+    uint64_t hz2 = timer_hz_from_counts(c2, 40000);
+
+    if (hz2 < WOS_TIMER_CLOCK_MIN || hz2 > WOS_TIMER_CLOCK_MAX)
+        return WOS_TIMER_FAIL_RANGE;
+    /* Dua jendela independen harus sepakat; kalau tidak, referensinya cacat. */
+    if (!timer_freq_within(hz1, hz2, 10))
+        return WOS_TIMER_FAIL_INCONSISTENT;
+
+    *clock_out = hz2;
+    return WOS_TIMER_FAIL_NONE;
+}
+
+static void fail(timer_state_t *st, int reason)
+{
+    st->failure = reason;
+    st->failed = 1;
+}
+
+void timer_shutdown(void)
+{
+    __asm__ volatile("cli" ::: "memory");
+    if (g_apic != 0 && g_apic->lapic.mmio_mapped) {
+        apic_lapic_write(g_apic, WOS_LAPIC_LVT_TIMER,
+                         WOS_LAPIC_LVT_MASK | WOS_VEC_SPURIOUS);
+        apic_lapic_write(g_apic, WOS_LAPIC_TIMER_INITIAL, 0);
+    }
+    g_t.ready = 0;
+}
+
+int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
+{
+    memset(&g_t, 0, sizeof(g_t));
+    g_t.attempted = 1;
+    g_t.target_hz = WOS_TIMER_TARGET_HZ;
+    g_t.divide = WOS_TIMER_DIVIDE;
+    g_apic = apic;
+
+    if (bi != 0) {
+        g_text_lo = bi->kernel_virt_base;
+        g_text_hi = bi->kernel_virt_base + bi->kernel_size;
+    }
+
+    if (apic == 0 || !apic->apic_ready || !apic->lapic.ready) {
+        fail(&g_t, WOS_TIMER_FAIL_NO_APIC);
+        return 0;
+    }
+
+#ifdef WOS_FAULT_TIMER_CALIB
+    fail(&g_t, WOS_TIMER_FAIL_PIT);
+    return 0;
+#endif
+
+    uint64_t clock_hz = 0;
+    int rc = calibrate(apic, &clock_hz, &g_t);
+    if (rc != WOS_TIMER_FAIL_NONE) {
+        fail(&g_t, rc);
+        return 0;
+    }
+    g_t.calibrated = 1;
+    g_t.clock_hz = clock_hz;
+
+    uint64_t initial = timer_ticks_for_hz(clock_hz, WOS_TIMER_TARGET_HZ);
+    if (initial == 0) {
+        fail(&g_t, WOS_TIMER_FAIL_INITIAL);
+        return 0;
+    }
+    g_t.initial = initial;
+
+    /* Handler dipasang SEBELUM timer di-unmask dan sebelum IF dibuka. */
+    idt_set_handler(WOS_VEC_TIMER, isr_stub_timer);
+    idt_set_handler(WOS_VEC_SPURIOUS, isr_stub_spurious);
+    for (uint32_t v = WOS_VEC_PIC_BASE; v <= WOS_VEC_DEV_END; v++) {
+        if (v != WOS_VEC_TIMER && v != WOS_VEC_SPURIOUS)
+            idt_set_handler(v, isr_stub_stray);
+    }
+
+    apic_lapic_write(apic, WOS_LAPIC_LVT_TIMER,
+                     (uint32_t)WOS_VEC_TIMER | WOS_LAPIC_LVT_PERIODIC);
+    apic_lapic_write(apic, WOS_LAPIC_TIMER_INITIAL, (uint32_t)initial);
+
+    /* APIC baru diaktifkan software setelah seluruh sumber lain dimask:
+     * PIC IMR = 0xFF (N7.5a), redirection I/O APIC dimask (N7.5b), LVT lain
+     * dimask (N7.5b). TPR dibuka paling akhir. */
+    if (!apic_lapic_enable(apic)) {
+        fail(&g_t, WOS_TIMER_FAIL_NO_APIC);
+        return 0;
+    }
+    if (!apic_set_tpr(apic, 0)) {
+        fail(&g_t, WOS_TIMER_FAIL_NO_APIC);
+        return 0;
+    }
+
+    /* Titik aktivasi interrupt global — satu-satunya `sti` di kernel. */
+    __asm__ volatile("sti" ::: "memory");
+    g_t.ready = 1;
+
+    /* Bukti pertama: minimal satu tick benar-benar datang. */
+    uint64_t start = g_ticks;
+    for (uint64_t spin = 0; spin < TICK_SPIN_LIMIT; spin++) {
+        if (g_ticks != start)
+            break;
+        __asm__ volatile("pause");
+    }
+    if (g_ticks == start) {
+        timer_shutdown();
+        fail(&g_t, WOS_TIMER_FAIL_NO_TICK);
+        return 0;
+    }
+
+    /* Bukti kedua: laju tick sesuai target, diukur dengan referensi PIT. */
+    uint64_t t0 = g_ticks;
+    if (!pit_wait_total(500000)) {
+        timer_shutdown();
+        fail(&g_t, WOS_TIMER_FAIL_PIT);
+        return 0;
+    }
+    uint64_t t1 = g_ticks;
+    g_t.verify_delta = t1 - t0;
+    uint64_t measured = (t1 - t0) * 2; /* jendela 500 ms -> resolusi 2 Hz */
+    g_t.measured_hz = measured;
+
+    /* Jendela 500 ms memberi resolusi 2 Hz. Toleransi +-15% dipakai karena
+     * di bawah TCG QEMU dapat menggabungkan pengiriman timer; nilai terukur
+     * yang stabil 98-100 Hz menunjukkan kalibrasi tidak meleset. */
+    if (measured < 85 || measured > 115) {
+        timer_shutdown();
+        fail(&g_t, WOS_TIMER_FAIL_RATE);
+        return 0;
+    }
+
+    g_t.verified = 1;
+    return 1;
+}
+
+uint64_t timer_ticks(void)
+{
+    return g_ticks;
+}
+
+uint64_t timer_uptime_us(void)
+{
+    return timer_ticks_to_us(g_ticks, WOS_TIMER_TARGET_HZ);
+}
+
+void interrupt_dispatch(wos_regs_t *r)
+{
+    uint64_t v = r->vector;
+
+    if (v == WOS_VEC_TIMER) {
+        g_ticks++;
+        g_irqs++;
+        /* Frame yang tidak masuk akal dihitung, bukan diabaikan diam-diam. */
+        if ((r->cs & 3u) != 0 || g_text_lo == 0 || r->rip < g_text_lo ||
+            r->rip >= g_text_hi)
+            g_bad_frames++;
+        apic_lapic_eoi(g_apic);
+        g_eois++;
+        return;
+    }
+
+    if (v == WOS_VEC_SPURIOUS) {
+        /* Spurious tidak punya bit in-service, jadi TIDAK di-EOI. */
+        g_spurious++;
+        return;
+    }
+
+    /* Vektor lain: sentinel 0x100 dari stub generik. Kernel tidak boleh
+     * berhenti karena interrupt yang tidak dikenal. */
+    g_stray++;
+    if (g_stray == 1)
+        g_stray_vector = apic_lapic_in_service(g_apic);
+    apic_lapic_eoi(g_apic);
+    outb(0x20, 0x20); /* PIC master, aman bila tidak ada in-service */
+    outb(0xA0, 0x20); /* PIC slave */
+}
+
+void timer_dump(void)
+{
+    g_t.ticks = g_ticks;
+    g_t.irqs = g_irqs;
+    g_t.eois = g_eois;
+    g_t.spurious = g_spurious;
+    g_t.stray = g_stray;
+    g_t.bad_frames = g_bad_frames;
+    g_t.stray_vector = g_stray_vector;
+
+    uint32_t ioapic_masked = 0, ioapic_total = 0;
+    apic_ioapic_recheck(g_apic, &ioapic_masked, &ioapic_total);
+
+    kputs("\n-- timer --\n");
+    kprintf_kv("timer_attempted", g_t.attempted ? 1 : 0);
+    kprintf_kv("timer_calibrated", g_t.calibrated ? 1 : 0);
+    kprintf_kv("timer_ready", g_t.ready ? 1 : 0);
+    kprintf_kv("timer_verified", g_t.verified ? 1 : 0);
+    kprintf_kv("timer_failed", g_t.failed ? 1 : 0);
+    kprintf_kv("timer_failure", (uint64_t)g_t.failure);
+    kprintf_kv("timer_target_hz", g_t.target_hz);
+    kprintf_kv("timer_divide", g_t.divide);
+    kprintf_kh("timer_vector", WOS_VEC_TIMER);
+    kprintf_kv("timer_if", irq_interrupts_enabled() ? 1 : 0);
+    kprintf_kv("timer_eoi_matches", (g_irqs == g_eois) ? 1 : 0);
+    kprintf_kv("timer_spurious", g_t.spurious);
+    kprintf_kv("timer_stray", g_t.stray);
+    kprintf_kv("timer_bad_frames", g_t.bad_frames);
+    kprintf_kv("timer_pic_masked", (inb(0x21) == 0xFF && inb(0xA1) == 0xFF) ? 1 : 0);
+    kprintf_kv("timer_ioapic_masked", ioapic_masked);
+    kprintf_kv("timer_ioapic_total", ioapic_total);
+
+#ifdef WOS_TIMER_TRACE
+    kprintf_kv("timer_clock_hz", g_t.clock_hz);
+    kprintf_kv("timer_initial", g_t.initial);
+    kprintf_kv("timer_measured_hz", g_t.measured_hz);
+    kprintf_kv("timer_cal_counts_20ms", g_t.cal_counts[0]);
+    kprintf_kv("timer_cal_counts_40ms", g_t.cal_counts[1]);
+    kprintf_kv("timer_verify_delta", g_t.verify_delta);
+    kprintf_kv("timer_ticks", g_t.ticks);
+    kprintf_kv("timer_irq_count", g_t.irqs);
+    kprintf_kv("timer_eoi_count", g_t.eois);
+    kprintf_kh("timer_stray_vector", g_t.stray_vector);
+#endif
+}

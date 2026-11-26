@@ -51,6 +51,7 @@ irq.h          rentang vektor, remap PIC, jalur EOI/spurious
 apic.h         LAPIC xAPIC + I/O APIC lewat akses register abstrak
 irqroute.h     tabel IRQ -> GSI -> vektor (murni)
 apic_hw.h      glue kernel: MMIO, init LAPIC/IOAPIC, dump
+timer.h        LAPIC timer: kalibrasi, tick, state
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -89,13 +90,16 @@ irq.c        remap + mask PIC, EOI, hitungan spurious
 apic.c       LAPIC/IOAPIC init lewat akses register abstrak (murni)
 irqroute.c   routing IRQ -> GSI -> vektor, deteksi konflik (murni)
 apic_hw.c    pemetaan MMIO (PAT indeks 3), orkestrasi init, dump register
+timer.c      aritmetika kalibrasi (murni, dapat diuji host)
+timer_hw.c   PIT, LAPIC timer, ISR, penghitung tick
+irq_stubs.S  stub interrupt 0x40 / 0xFF / sentinel stray
 string.c     runtime freestanding
 ```
 
 **Loader** (`loader/`): `efi.h`, `loader.c`, `trampoline.S`
 **Uji** (`tests/`): `test_render.c`, `test_acpi.c`, `test_exception.c`,
 `test_scancode.c`, `test_kbqueue.c`, `test_pmm.c`, `test_paging.c`,
-`test_heap.c`, `test_apic.c`
+`test_heap.c`, `test_apic.c`, `test_pat.c`, `test_timer.c`
 **Alat** (`tools/`): `genfont.py`, `screenshot.py`, `keytest.py`
 **Skrip** (`scripts/`): `run-qemu.sh`, `ci.sh`, `repro.sh`, `screenshot.sh`,
 `input-test.sh`
@@ -184,6 +188,10 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | MMIO PAT-selected UC tanpa alias | halaman 2 MiB dipecah; hanya halaman APIC jadi PCD\|PWT |
 | Redirection entry dimask | 24/24 diverifikasi dengan readback |
 | Konflik routing ditolak | GSI/vektor duplikat ditandai, tidak "diperbaiki" |
+| Kalibrasi timer tanpa asumsi | PIT 8254 sebagai referensi, dua jendela harus sepakat |
+| Hanya timer yang di-unmask | LVT lain, PIC, dan 24 redirection entry tetap dimask |
+| EOI per interrupt | `timer_eoi_matches` + hitungan EOI di build trace |
+| Stray tidak mematikan kernel | stub generik menghitung, EOI, lalu kembali |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -543,6 +551,91 @@ Kalau APIC tidak tersedia, gagal divalidasi, atau pemetaan MMIO gagal, kernel
 tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
 (`WOS_FAULT_APIC_NONE`, `WOS_FAULT_APIC_MMIO`).
 
+## N7.5c: LAPIC timer
+
+### Rancangan
+
+| Keputusan | Pilihan | Alasan |
+|---|---|---|
+| Referensi waktu | PIT 8254 channel 2, mode 0 | 1.193182 MHz adalah sifat perangkat 8254, bukan asumsi QEMU |
+| Mode timer | periodic | ISR tidak perlu memprogram ulang initial count |
+| Pembagi | 16 | initial count tetap muat 32-bit hingga bus 2 GHz |
+| Frekuensi tick | 100 Hz | 10 ms; cukup halus untuk tick counter, murah untuk ISR |
+| Vektor | `0x40` | di luar 0x30–0x3F milik routing ISA, di bawah 0x7F |
+| Verifikasi | tick datang + EOI per interrupt + laju 500 ms | tiga lapis, bukan satu |
+
+**Kalibrasi.** Counter LAPIC dijalankan pada dua jendela independen (20 ms dan
+40 ms). Kedua hasil harus sepakat dalam 10%; kalau tidak, referensinya dianggap
+cacat dan timer tidak dinyalakan. Frekuensi hasil ukur juga harus berada di
+1 MHz–2 GHz — batas kewajaran, bukan nilai yang diharapkan.
+
+**Aktivasi** berurutan dan eksplisit:
+
+1. handler timer, spurious, dan stray dipasang di IDT;
+2. LVT timer diprogram (vektor 0x40, periodic, tidak dimask);
+3. initial count ditulis;
+4. LAPIC diaktifkan software (`SVR.EN`);
+5. TPR diturunkan ke 0;
+6. **`sti`** — satu-satunya di kernel;
+7. tunggu tick pertama, lalu ukur laju 500 ms.
+
+Sebelum langkah 6, PIC masih `IMR=0xFF`, 24 redirection entry I/O APIC masih
+dimask, dan seluruh LVT lain masih dimask.
+
+**EOI dan spurious.** ISR timer menulis EOI LAPIC setelah menambah penghitung.
+Spurious (`0xFF`) dihitung dan **tidak** di-EOI, sesuai perilaku LAPIC.
+Interrupt tak dikenal memakai stub dengan sentinel `0x100`: dihitung, EOI
+kedua controller, lalu kembali — kernel tidak berhenti. Karena stub generik
+tidak membawa nomor vektor asli, ISR membaca LAPIC ISR untuk menebaknya dan
+menyimpannya di `timer_stray_vector` (hanya pada stray pertama).
+
+### Hasil
+
+```
+timer_target_hz = 100     timer_divide = 16     timer_vector = 0x40
+timer_ready = 1           timer_verified = 1    timer_if = 1
+timer_eoi_matches = 1     timer_spurious = 0    timer_stray = 0
+timer_bad_frames = 0      timer_pic_masked = 1
+timer_ioapic_masked = 24  timer_ioapic_total = 24
+```
+
+Build `-DWOS_TIMER_TRACE` menambahkan angka yang memang berubah antar-run:
+
+```
+timer_clock_hz = 62520000      (62.5 MHz setelah divide 16)
+timer_initial = 625200
+timer_measured_hz = 98..100    timer_verify_delta = 49..51
+timer_ticks = 51  timer_irq_count = 51  timer_eoi_count = 51
+```
+
+Angka-angka itu **tidak** dicetak pada build normal, karena kalau dicetak log
+serial tidak lagi identik antar-boot dan reproducibility kehilangan maknanya.
+
+### Fallback
+
+| Kondisi | Perilaku |
+|---|---|
+| APIC tidak siap | `timer_failure = 1`, tidak ada `sti`, IF=0 |
+| PIT tidak menanggapi | `timer_failure = 2`, IF=0 |
+| Kalibrasi tidak konsisten | `timer_failure = 3`, IF=0 |
+| Initial count nol | `timer_failure = 5`, IF=0 |
+| Tidak ada tick setelah STI | `timer_failure = 6`, timer dimask lagi, IF=0 |
+| Laju di luar 85–115 Hz | `timer_failure = 7`, timer dimask lagi, IF=0 |
+
+Semua jalur tetap menghasilkan `BOOTOK` dengan PIC dimask dan tanpa interrupt.
+
+### Tiga bug yang ditemukan saat pengujian
+
+1. **Jendela 200 ms dijepit PIT.** `pit_count_for_us(200000)` menghasilkan
+   65535 (maksimum 16-bit) = 54.9 ms, tetapi pengali tetap 5. Laju terbaca
+   25 Hz. Diperbaiki dengan menunggu bertahap 50 ms.
+2. **OUT basi setelah hitungan selesai.** Tunggu berikutnya melihat OUT masih
+   tinggi dari pengukuran sebelumnya dan selesai seketika, sehingga jendela
+   menjadi jauh lebih pendek. Diperbaiki dengan menunggu OUT turun lebih dulu.
+3. **Jendela 50 ms terlalu pendek.** Pada 100 Hz hanya 4–5 tick yang jatuh di
+   dalamnya, sehingga laju terbaca 80–100 Hz karena kuantisasi fase. Jendela
+   diperpanjang ke 500 ms; hasilnya stabil 98–100 Hz.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -572,13 +665,23 @@ tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
 15. **Hanya xAPIC.** x2APIC dilaporkan `x2apic-belum-didukung` dan membuat
     kernel memakai fallback PIC. MSI/MSI-X belum ada; routing hanya lewat pin
     I/O APIC.
-16. **Local APIC software-disabled pada N7.5b** (`SVR.EN = 0`). `lapic_enable()`
-    sudah ada dan diuji, tetapi belum dipanggil.
+16. **Local APIC hanya diaktifkan software bila timer siap** (`SVR.EN=1` di
+    `timer_init`). Kalau kalibrasi gagal, APIC tetap software-disabled.
 17. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
     tidak ada alias dengan cache type berbeda. Ini bergantung pada identity
     0–8 GiB yang masih dipertahankan.
 18. **IRQ1 belum aktif**; input masih polling seperti N6.
-19. **MTRR belum dibaca maupun divalidasi.** Semua tipe cache yang dilaporkan
+19. **Interrupt global kini aktif** sejak N7.5c. Hanya vektor timer (0x40) yang
+    di-unmask; PIC dan seluruh redirection I/O APIC tetap dimask.
+20. **Tick bukan waktu dinding.** Tick counter 100 Hz tidak dikoreksi NTP/RTC,
+    tidak menghitung waktu saat interrupt mati, dan belum dipakai untuk
+    preemption. Tidak ada scheduler.
+21. **Laju tick terukur bergantung host.** Di bawah TCG, QEMU dapat menunda
+    pengiriman timer; nilai 98–100 Hz adalah hasil ukur, bukan jaminan.
+22. **Kalibrasi bergantung pada PIT 8254.** Perangkat tanpa PIT (atau PIT yang
+    tidak menanggapi) membuat timer tidak dinyalakan — kernel tetap boot dengan
+    IF=0.
+23. **MTRR belum dibaca maupun divalidasi.** Semua tipe cache yang dilaporkan
     (`pat_mmio_type`, `cache_*_type`) adalah tipe yang **dipilih PAT**; tipe
     efektif juga mempertimbangkan MTRR. Log mencetak `mtrr_audited = 0`.
 
@@ -587,7 +690,7 @@ tidak ada interrupt yang diaktifkan. Dua build fault injection membuktikannya
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.5c)
+## Langkah berikutnya (N7.5d)
 
-Timer: LAPIC timer bila tersedia, kalibrasi yang dapat diuji, tick counter
-64-bit, dan baru setelah itu `sti` — dengan jalur EOI LAPIC yang sudah siap.
+IRQ1 keyboard: memindahkan input dari polling ke interrupt, mempertahankan
+decoder dan queue N6, dengan EOI yang benar dan tanpa pekerjaan berat di ISR.

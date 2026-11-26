@@ -62,4 +62,19 @@ int apic_platform_init(apic_state_t *st, const wos_cpu_t *cpu, const madt_info_t
 
 void apic_dump(const apic_state_t *st);
 
+/* --- akses register untuk subsistem lain (timer N7.5c) ---
+ * Memakai jalur MMIO yang sama dengan inisialisasi, bukan pointer mentah,
+ * supaya validasi halaman UC tetap satu tempat. */
+uint32_t apic_lapic_read(const apic_state_t *st, uint32_t off);
+void apic_lapic_write(const apic_state_t *st, uint32_t off, uint32_t value);
+void apic_lapic_eoi(const apic_state_t *st);
+int apic_lapic_enable(apic_state_t *st);
+int apic_set_tpr(apic_state_t *st, uint32_t tpr);
+
+/* Vektor tertinggi yang sedang in-service di LAPIC, 0 bila tidak ada. */
+uint32_t apic_lapic_in_service(const apic_state_t *st);
+
+/* Membaca ulang redirection entry dan menghitung yang masih dimask. */
+int apic_ioapic_recheck(const apic_state_t *st, uint32_t *masked_out, uint32_t *total_out);
+
 #endif /* WOS_APIC_HW_H */

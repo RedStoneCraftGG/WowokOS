@@ -782,7 +782,114 @@ framebuffer (UC-), tipe efektif bergantung MTRR dan tidak diklaim.
 default `PCD=1 PWT=0` adalah indeks 2 = **UC-**. Klaim dikoreksi; pemetaan
 tidak diubah karena tidak diperlukan.
 
-## Keterbatasan yang diketahui (status N1–N7.5b)
+## N7.5c — LAPIC timer
+
+### Unit test host
+
+```
+ok  83 lulus, 0 gagal (timer)
+```
+
+| Area | Cakupan |
+|---|---|
+| encoding divide | 1→7, 2→0 … 128→6; 0/3/256 ditolak; delapan nilai unik |
+| count PIT | 0→1, 1→2, 1 ms→1194, 20 ms→23864, 50 ms→59660, >54.9 ms dijepit |
+| count → frekuensi | 125000/20 ms = 6.25 MHz; dua jendela berbeda memberi hasil sama |
+| initial count | 6.25 MHz/100 Hz = 62500; clock 0, target 0, dan hasil >32-bit ditolak |
+| konversi tick | 100 tick @100 Hz = 1 s; hz 0 aman |
+| toleransi | batas inklusif, arah positif dan negatif |
+| kalibrasi bolak-balik | count→Hz→initial→interval konsisten pada dua jendela |
+
+### QEMU — timer berjalan
+
+```
+-- timer --
+  timer_attempted = 1     timer_calibrated = 1   timer_ready = 1
+  timer_verified = 1      timer_failed = 0       timer_failure = 0
+  timer_target_hz = 100   timer_divide = 16      timer_vector = 0x40
+  timer_if = 1            timer_eoi_matches = 1
+  timer_spurious = 0      timer_stray = 0        timer_bad_frames = 0
+  timer_pic_masked = 1
+  timer_ioapic_masked = 24  timer_ioapic_total = 24
+```
+
+Build `-DWOS_TIMER_TRACE`:
+
+```
+  timer_clock_hz = 62520000      timer_initial = 625200
+  timer_cal_counts_20ms = 1250000
+  timer_cal_counts_40ms = 2500000
+  timer_verify_delta = 49..51    timer_measured_hz = 98..100
+  timer_ticks = 51   timer_irq_count = 51   timer_eoi_count = 51
+```
+
+`timer_clock_hz` 62.5 MHz adalah hasil ukur (bus 1 GHz dengan divide 16),
+bukan nilai yang ditanam di kode. `timer_verify_delta` 49–51 pada jendela
+500 ms berarti 98–102 Hz; nilai terukur yang tersisa di bawah 100 Hz adalah
+efek pembulatan jendela, bukan kehilangan tick.
+
+Angka-angka ini **tidak** dicetak pada build normal. Kalau dicetak, log serial
+berubah antar-boot dan `scripts/repro.sh` tidak lagi bisa menuntut log identik.
+Reproducibility tetap diuji pada build normal; bukti numerik diuji terpisah
+lewat build trace.
+
+### Fallback dan kegagalan
+
+| Build | `timer_ready` | `timer_failure` | `timer_if` | Exit | BOOTOK |
+|---|---|---|---|---|---|
+| normal | 1 | 0 | 1 | 33 | ya |
+| `WOS_FAULT_TIMER_CALIB` | 0 | 2 (PIT) | 0 | 33 | ya |
+| `WOS_FAULT_APIC_NONE` | 0 | 1 (tanpa APIC) | 0 | 33 | ya |
+| `WOS_FAULT_APIC_MMIO` | 0 | 1 | 0 | 33 | ya |
+| `WOS_FAULT_PAT_NONUC` | 0 | 1 | 0 | 33 | ya |
+
+### Exception setelah IF=1
+
+`-DWOS_FAULT_AFTER_TIMER` memicu `ud2` setelah timer berjalan:
+
+```
+  timer_if = 1
+[warn]  fault injection: #UD setelah timer aktif (IF=1)
+==== EXCEPTION ====
+  vector   = 0x06  #UD Invalid Opcode
+  rip = 0xffffffff80000819
+[PANIC] exception tidak tertangani
+```
+
+Exit 65, `BOOTOK` tidak tercetak. `kpanic()` sekarang menjalankan `cli` lebih
+dulu supaya dump tidak disela timer.
+
+### Keyboard dengan timer berjalan
+
+`scripts/input-test.sh` dijalankan dengan timer aktif (IF=1). Kesembilan assert
+input N6 tetap lulus, termasuk karakter, shift, caps lock, backspace, tab,
+riwayat, dan buffer penuh — membuktikan ISR timer tidak mengganggu polling PS/2.
+
+### Tiga bug yang ditemukan
+
+1. **Jendela 200 ms dijepit kapasitas 16-bit PIT.** `pit_count_for_us(200000)`
+   mengembalikan 65535 (54.9 ms), sementara pengali tetap 5 → laju terbaca
+   25 Hz dan verifikasi gagal. Diperbaiki dengan menunggu bertahap 50 ms.
+2. **OUT PIT basi.** Setelah satu hitungan selesai, OUT tetap tinggi; tunggu
+   berikutnya melihatnya seketika dan jendela menjadi jauh lebih pendek.
+   Diperbaiki dengan menunggu OUT turun lebih dulu (dengan batas spin).
+3. **Jendela 50 ms terlalu pendek.** Pada 100 Hz hanya 4–5 tick jatuh di
+   dalamnya, sehingga laju terbaca 80–100 Hz karena kuantisasi fase. Jendela
+   diperpanjang ke 500 ms dan hasilnya stabil 98–100 Hz.
+
+### Catatan N7.5c
+
+- `sti` hanya ada satu, di `timer_init`, setelah handler, LVT, TPR, dan mask
+  seluruh sumber lain selesai.
+- Stub stray memakai sentinel `0x100` supaya vektor spurious `0xFF` tidak
+  ambigu. Nomor vektor asli tidak terbawa; ISR membacanya dari LAPIC ISR pada
+  stray pertama.
+- ISR hanya menambah penghitung dan menulis EOI: tanpa heap, tanpa console,
+  tanpa loop panjang.
+- Pembacaan tick aman karena 64-bit aligned load/store atomik pada x86_64 dan
+  ISR hanya menambah.
+
+## Keterbatasan yang diketahui (status N1–N7.5c)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -812,10 +919,9 @@ tidak diubah karena tidak diperlukan.
     belum dipakai.
 13. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
     manager.
-14. **Interrupt global belum pernah diaktifkan.** PIC sudah di-remap dan
-    dimask, LAPIC dan I/O APIC sudah dikonfigurasi, tetapi belum ada `sti`,
-    timer, maupun redirection entry yang di-unmask. Vektor 32–255 masih
-    menunjuk satu stub "tak terduga".
+14. **Interrupt global aktif sejak N7.5c.** Hanya vektor timer `0x40` yang
+    di-unmask; PIC `IMR=0xFF` dan seluruh 24 redirection entry tetap dimask.
+    Vektor lain memakai stub stray yang menghitung dan kembali, bukan panic.
 15. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
 16. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
 17. **Belum ada dukungan PAT**, sehingga tipe cache hanya dapat dipilih lewat
@@ -841,14 +947,20 @@ tidak diubah karena tidak diperlukan.
 27. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
     tidak ada alias dengan cache type berbeda.
 28. **IRQ1 belum aktif**; input masih polling seperti N6.
-29. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
+29. **Tick 100 Hz bukan waktu dinding**: tidak dikoreksi NTP/RTC dan tidak
+    menghitung waktu saat interrupt mati. Tidak ada scheduler/preemption.
+30. **Laju tick bergantung host.** Di bawah TCG QEMU dapat menunda pengiriman
+    timer; 98–100 Hz adalah hasil ukur, bukan jaminan.
+31. **Kalibrasi bergantung PIT 8254.** Tanpa PIT yang menanggapi, timer tidak
+    dinyalakan dan kernel boot dengan IF=0.
+32. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
     tipe pilihan PAT; tipe efektif (PAT + MTRR) tidak diaudit.
 
 ## Yang belum diuji (dan tidak diklaim)
 
 - Boot pada perangkat keras dengan Secure Boot aktif.
-- Timer dan syscall — belum ada implementasinya. Interrupt perangkat belum
-  pernah dikirim; APIC baru dikonfigurasi, belum dipakai menerima interrupt.
+- Syscall dan scheduler — belum ada implementasinya. Interrupt perangkat selain
+  timer LAPIC belum pernah diaktifkan.
 - Keyboard pada perangkat keras fisik dan keyboard USB belum diuji.
 - Fitur CPU seperti SMEP/SMAP/PCID/LA57 baru sebatas terdeteksi; efeknya
   belum diuji karena belum diaktifkan.

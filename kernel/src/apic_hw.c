@@ -199,6 +199,81 @@ int apic_platform_init(apic_state_t *st, const wos_cpu_t *cpu, const madt_info_t
     return 1;
 }
 
+uint32_t apic_lapic_read(const apic_state_t *st, uint32_t off)
+{
+    if (st == 0 || !st->lapic.mmio_mapped)
+        return 0xFFFFFFFFu;
+    return lapic_mmio_read((void *)(uintptr_t)st->lapic.mmio_va, off);
+}
+
+void apic_lapic_write(const apic_state_t *st, uint32_t off, uint32_t value)
+{
+    if (st == 0 || !st->lapic.mmio_mapped)
+        return;
+    lapic_mmio_write((void *)(uintptr_t)st->lapic.mmio_va, off, value);
+}
+
+void apic_lapic_eoi(const apic_state_t *st)
+{
+    /* EOI adalah tulis 0 ke register EOI; nilainya diabaikan. */
+    apic_lapic_write(st, WOS_LAPIC_EOI, 0);
+}
+
+int apic_lapic_enable(apic_state_t *st)
+{
+    if (st == 0 || !st->lapic.ready)
+        return 0;
+    lapic_io_t io = { (void *)(uintptr_t)st->lapic.mmio_va, lapic_mmio_read,
+                      lapic_mmio_write };
+    return lapic_enable(&st->lapic, &io);
+}
+
+int apic_set_tpr(apic_state_t *st, uint32_t tpr)
+{
+    if (st == 0 || !st->lapic.mmio_mapped)
+        return 0;
+    apic_lapic_write(st, WOS_LAPIC_TPR, tpr);
+    uint32_t rb = apic_lapic_read(st, WOS_LAPIC_TPR);
+    st->lapic.tpr = rb;
+    return (rb & 0xFFu) == (tpr & 0xFFu);
+}
+
+uint32_t apic_lapic_in_service(const apic_state_t *st)
+{
+    if (st == 0 || !st->lapic.mmio_mapped)
+        return 0;
+    for (int i = 7; i >= 0; i--) {
+        uint32_t v = apic_lapic_read(st, WOS_LAPIC_ISR_BASE + (uint32_t)i * WOS_LAPIC_ISR_STRIDE);
+        if (v != 0) {
+            for (int bit = 31; bit >= 0; bit--) {
+                if (v & (1u << bit))
+                    return (uint32_t)(i * 32 + bit);
+            }
+        }
+    }
+    return 0;
+}
+
+int apic_ioapic_recheck(const apic_state_t *st, uint32_t *masked_out, uint32_t *total_out)
+{
+    if (st == 0)
+        return 0;
+    uint32_t masked = 0, total = 0;
+    for (int i = 0; i < st->ioapic_count; i++) {
+        if (!st->ioapic[i].mmio_mapped)
+            continue;
+        ioapic_io_t io = { (void *)(uintptr_t)st->ioapic[i].mmio_va, ioapic_mmio_read,
+                           ioapic_mmio_write };
+        masked += ioapic_count_masked(&st->ioapic[i], &io);
+        total += st->ioapic[i].redir_count;
+    }
+    if (masked_out)
+        *masked_out = masked;
+    if (total_out)
+        *total_out = total;
+    return 1;
+}
+
 void apic_dump(const apic_state_t *st)
 {
     kputs("\n-- apic --\n");

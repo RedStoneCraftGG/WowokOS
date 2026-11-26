@@ -67,6 +67,12 @@ void idt_init(void)
     __asm__ volatile("lidt %0" ::"m"(g_idtr) : "memory");
 }
 
+void idt_set_handler(uint32_t vector, void (*handler)(void))
+{
+    if (vector < IDT_ENTRIES && handler != 0)
+        set_gate(vector, handler);
+}
+
 static volatile int g_in_exception;
 
 /* Jalur darurat: dipakai bila handler itu sendiri fault. Tidak boleh
