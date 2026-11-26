@@ -11,6 +11,18 @@
 #include "wos/madt.h"
 #include "wos/string.h"
 
+#ifndef WOS_HOST_TEST
+#include "wos/io.h"
+#define IRQRES_IRQ_SAVE() irq_save()
+#define IRQRES_IRQ_RESTORE(f) irq_restore(f)
+#else
+/* Host test: cli/popfq bersifat privileged, jadi critical section menjadi
+ * no-op. Perilaku IF yang sebenarnya diuji di kernel lewat
+ * irqres_lock_selftest(). */
+#define IRQRES_IRQ_SAVE() ((uint64_t)0)
+#define IRQRES_IRQ_RESTORE(f) ((void)(f))
+#endif
+
 static irqres_t g_slots[WOS_IRQRES_MAX];
 static irqres_ioapic_t g_ioapics[4];
 static int g_ioapic_count;
@@ -126,26 +138,21 @@ int irqres_claim(const irqres_request_t *req, irqres_t **out)
         return 0;
     if (!polarity_valid(req->polarity) || !trigger_valid(req->trigger))
         return 0;
+    /* Sumber tanpa GSI hanya boleh lewat irqres_claim_local(). */
+    if (req->gsi == WOS_IRQRES_NO_GSI)
+        return 0;
     if (irqres_find_vector(req->vector, 0))
         return 0;
+    if (irqres_find_gsi(req->gsi, 0))
+        return 0;
 
-    int ioapic = -1;
     uint32_t redir = 0;
-
-    if (req->gsi == WOS_IRQRES_NO_GSI) {
-        /* Sumber lokal (LAPIC timer): tidak ada GSI maupun redirection. */
-        if (req->ioapic != -1)
-            return 0;
-    } else {
-        if (irqres_find_gsi(req->gsi, 0))
-            return 0;
-        ioapic = ioapic_for_gsi(req->gsi, &redir);
-        if (ioapic < 0)
-            return 0;
-        /* Pemanggil harus menyebut I/O APIC dan redirection yang benar. */
-        if (req->ioapic != ioapic || req->redir != redir)
-            return 0;
-    }
+    int ioapic = ioapic_for_gsi(req->gsi, &redir);
+    if (ioapic < 0)
+        return 0;
+    /* Pemanggil harus menyebut I/O APIC dan redirection yang benar. */
+    if (req->ioapic != ioapic || req->redir != redir)
+        return 0;
 
     for (int i = 0; i < WOS_IRQRES_MAX; i++) {
         if (g_slots[i].used)
@@ -260,6 +267,13 @@ int irqres_poll(uint64_t now_ticks)
 
     g_last_poll = now_ticks;
     int storms = 0;
+
+    /*
+     * Baca-lalu-nolkan harus utuh terhadap ISR: increment yang masuk di antara
+     * keduanya akan hilang. Critical section hanya beberapa instruksi per
+     * sumber; ISR tetap hanya melakukan increment.
+     */
+    uint64_t flags = IRQRES_IRQ_SAVE();
     for (int i = 0; i < WOS_IRQRES_MAX; i++) {
         irqres_t *r = &g_slots[i];
         if (!r->used)
@@ -271,5 +285,28 @@ int irqres_poll(uint64_t now_ticks)
             storms++;
         }
     }
+    IRQRES_IRQ_RESTORE(flags);
+
     return storms;
 }
+
+#ifndef WOS_HOST_TEST
+int irqres_lock_selftest(uint64_t now_ticks)
+{
+    int ok = 1;
+    int was_enabled = irq_interrupts_enabled();
+
+    uint64_t flags = IRQRES_IRQ_SAVE();
+    if (irq_interrupts_enabled())
+        ok = 0; /* irq_save wajib mematikan interrupt */
+    (void)irqres_poll(now_ticks);
+    if (irq_interrupts_enabled())
+        ok = 0; /* poll tidak boleh membuka interrupt */
+    IRQRES_IRQ_RESTORE(flags);
+
+    /* Keadaan semula 0 tetap 0, keadaan semula 1 kembali 1. */
+    if (irq_interrupts_enabled() != was_enabled)
+        ok = 0;
+    return ok;
+}
+#endif

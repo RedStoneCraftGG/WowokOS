@@ -18,8 +18,16 @@ for f in "$CC" "$LD"; do
     [ -x "$f" ] || { echo "toolchain tidak ditemukan: $f" >&2; exit 1; }
 done
 
-rm -rf "$OBJK" "$OBJL" "$ESP"
-mkdir -p "$OBJK" "$OBJL" "$ESP/EFI/BOOT" "$ESP/EFI/WOWOK"
+# WOS_KEEP_BUILD=1: jangan hapus direktori objek/ESP. Semua sumber tetap
+# dikompilasi ulang dan ditautkan ulang (daftar objek eksplisit), jadi artefak
+# tetap sama; ini hanya menghindari penghapusan massal berulang saat CI
+# menjalankan banyak build berturut-turut. Build bersih tetap default.
+if [ "${WOS_KEEP_BUILD:-0}" = "1" ]; then
+    mkdir -p "$OBJK" "$OBJL" "$ESP/EFI/BOOT" "$ESP/EFI/WOWOK"
+else
+    rm -rf "$OBJK" "$OBJL" "$ESP"
+    mkdir -p "$OBJK" "$OBJL" "$ESP/EFI/BOOT" "$ESP/EFI/WOWOK"
+fi
 
 CFLAGS_COMMON=(
     -std=c11 -O2 -g
@@ -143,7 +151,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     echo "   ld  test_paging.exe"
 
     echo "== unit test host (registry IRQ) =="
-    "${HOSTCC[@]}" -o "$BUILD/test_irqres.exe" \
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_irqres.exe" \
           "$ROOT/tests/test_irqres.c" \
           "$ROOT/kernel/src/irqres.c"
     echo "   ld  test_irqres.exe"

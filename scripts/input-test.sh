@@ -26,8 +26,14 @@ mkdir -p "$RUN"
 cp "$VARS_SRC" "$RUN/vars.fd"
 
 echo "== build (tanpa hook exit) =="
+# WOS_INPUT_FAULT_CONFLICT=1: build dengan injeksi konflik registry, untuk
+# membuktikan keyboard tetap melayani IRQ SETELAH penolakan klaim.
+CONFLICT_CFLAGS=""
+if [ "${WOS_INPUT_FAULT_CONFLICT:-0}" = "1" ]; then
+    CONFLICT_CFLAGS="-DWOS_FAULT_IRQ_CONFLICT"
+fi
 WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 \
-    WOS_EXTRA_KERNEL_CFLAGS="${WOS_EXTRA_KERNEL_CFLAGS:-}" \
+    WOS_EXTRA_KERNEL_CFLAGS="${WOS_EXTRA_KERNEL_CFLAGS:-} $CONFLICT_CFLAGS" \
     bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1 \
     || { tail -20 "$RUN/build.log"; fail "build gagal"; }
 
@@ -106,6 +112,32 @@ if [ "$EXPECT" = "irq" ]; then
     [ -n "$n_pushed" ] && [ "$n_pushed" -gt 0 ] || fail "tidak ada event masuk queue"
     [ "$n_qdrop" = "0" ] || fail "queue membuang $n_qdrop event"
     ok "IRQ1: $n_irq interrupt, $n_eoi EOI untuk $keys tombol; queue $n_pushed, dibuang $n_qdrop"
+
+    # --- N7.5e.1: skenario injeksi konflik registry -----------------------
+    # Yang dibuktikan di sini: penolakan terjadi saat boot, lalu SETELAH itu
+    # keyboard masih menghasilkan interrupt nyata (dump `irq` di akhir sesi).
+    if [ "${WOS_INPUT_FAULT_CONFLICT:-0}" = "1" ]; then
+        grep -q "irq_conflict_gsi_rejected = 1" "$NORM" || fail "konflik GSI tidak ditolak"
+        grep -q "irq_conflict_vector_rejected = 1" "$NORM" || fail "konflik vector tidak ditolak"
+        grep -q "irq_reserved_rejected = 1" "$NORM" || fail "vector reserved tidak ditolak"
+        grep -q "irq_conflict_out_null = 1" "$NORM" || fail "out-pointer ditulis saat penolakan"
+        grep -q "irq_conflict_done = 1" "$NORM" || fail "penanda selesai injeksi tidak ada"
+        grep -q "irqres_post\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1" "$NORM" \
+            || fail "resource keyboard berubah setelah penolakan"
+
+        l_done=$(grep -n -m1 "irq_conflict_done = 1" "$NORM" | cut -d: -f1)
+        l_run=$(grep -n "irqres\[1\] owner=i8042-kbd .* irq=" "$NORM" | tail -1 | cut -d: -f1)
+        [ -n "$l_done" ] && [ -n "$l_run" ] || fail "dump runtime tidak ditemukan"
+        [ "$l_run" -gt "$l_done" ] || fail "dump runtime bukan dari setelah injeksi"
+
+        kb_irq=$(sed -n 's/.*irqres\[1\] owner=i8042-kbd .* irq=\([0-9][0-9]*\) eoi=\([0-9][0-9]*\).*/\1/p' \
+                 "$NORM" | tail -1)
+        kb_eoi=$(sed -n 's/.*irqres\[1\] owner=i8042-kbd .* irq=\([0-9][0-9]*\) eoi=\([0-9][0-9]*\).*/\2/p' \
+                 "$NORM" | tail -1)
+        [ -n "$kb_irq" ] && [ "$kb_irq" -gt 0 ] || fail "keyboard tidak menghasilkan IRQ setelah penolakan"
+        [ "$kb_irq" = "$kb_eoi" ] || fail "IRQ=$kb_irq tetapi EOI=$kb_eoi setelah penolakan"
+        ok "konflik: keyboard tetap melayani $kb_irq IRQ / $kb_eoi EOI setelah penolakan"
+    fi
 else
     # Fallback: IRQ1 gagal, input tetap polling dan tetap berfungsi.
     grep -q "mode = polling (IRQ1 nonaktif" "$NORM" || fail "fallback bukan polling"

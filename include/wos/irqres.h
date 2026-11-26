@@ -69,8 +69,12 @@ int irq_vector_is_device(uint32_t vector);
 
 /*
  * Mengklaim GSI + vector untuk satu owner. Gagal (0) bila vector reserved,
- * vector/GSI sudah dimiliki, GSI di luar rentang, atau polarity/trigger tidak
- * valid. Pada kegagalan tidak ada state yang berubah.
+ * vector/GSI sudah dimiliki, GSI di luar rentang, polarity/trigger tidak
+ * valid, atau GSI = WOS_IRQRES_NO_GSI. Pada kegagalan tidak ada state yang
+ * berubah dan `*out` tidak ditulis.
+ *
+ * Sumber tanpa GSI (mis. LAPIC timer) WAJIB lewat irqres_claim_local();
+ * jalur ini menolaknya supaya hanya ada satu kebijakan untuk sumber lokal.
  */
 int irqres_claim(const irqres_request_t *req, irqres_t **out);
 
@@ -100,8 +104,20 @@ uint64_t irqres_route_failures(void);
 /*
  * Sampling storm, dipanggil dari konteks kernel (bukan ISR). Mengembalikan
  * jumlah sumber yang melewati ambang pada jendela terakhir.
+ *
+ * Baca-lalu-nolkan `window_irqs` dijalankan dalam critical section singkat
+ * (simpan/pulihkan RFLAGS), sehingga increment dari ISR tidak hilang.
  */
 int irqres_poll(uint64_t now_ticks);
+
+#ifndef WOS_HOST_TEST
+/*
+ * Memverifikasi bahwa critical section di irqres_poll() tidak mengubah IF:
+ * keadaan semula 0 tetap 0, keadaan semula 1 kembali 1.
+ * Hanya tersedia di build kernel (irq_save/irq_restore bersifat privileged).
+ */
+int irqres_lock_selftest(uint64_t now_ticks);
+#endif
 
 int irqres_find_vector(uint32_t vector, irqres_t **out);
 int irqres_find_gsi(uint32_t gsi, irqres_t **out);

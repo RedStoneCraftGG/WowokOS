@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "wos/irq.h"
 #include "wos/irqres.h"
 
 static int g_pass;
@@ -177,13 +178,13 @@ static void test_gsi_validation(void)
     d.ioapic = 1;
     CHECK_EQ(irqres_claim(&d, &r), 0);
 
-    /* sumber lokal tanpa GSI: ioapic harus -1 */
+    /* sumber lokal tanpa GSI tidak lagi diterima jalur ini (N7.5e.1) */
     irqres_request_t e = req("x", WOS_IRQRES_NO_GSI, 0x41);
     e.ioapic = 0;
     CHECK_EQ(irqres_claim(&e, &r), 0);
     e.ioapic = -1;
-    CHECK_EQ(irqres_claim(&e, &r), 1);
-    CHECK_EQ(r->gsi, WOS_IRQRES_NO_GSI);
+    CHECK_EQ(irqres_claim(&e, &r), 0);
+    CHECK(r == 0);
     CHECK_EQ(irqres_find_gsi(WOS_IRQRES_NO_GSI, 0), 0);
 }
 
@@ -250,10 +251,34 @@ static void test_activation_order(void)
 
     /* sumber lokal tidak punya redirection entry */
     irqres_t *loc = 0;
-    irqres_request_t l = req("lapic-timer", WOS_IRQRES_NO_GSI, 0x41);
-    CHECK_EQ(irqres_claim(&l, &loc), 1);
+    CHECK_EQ(irqres_claim_local("lapic-timer", WOS_VEC_TIMER, &loc), 1);
     CHECK_EQ(irqres_mark_handler(loc), 1);
     CHECK_EQ(irqres_mark_routed(loc), 0);
+}
+
+static void test_no_gsi_rejected(void)
+{
+    printf("[NO_GSI hanya lewat claim_local]\n");
+    setup();
+
+    /* Vector perangkat yang sah, tetapi tanpa GSI: irqres_claim harus menolak
+     * supaya hanya ada satu kebijakan untuk sumber lokal. */
+    irqres_t *r = 0;
+    irqres_request_t q = req("x", WOS_IRQRES_NO_GSI, 0x41);
+    q.ioapic = -1;
+    q.redir = 0;
+    CHECK_EQ(irqres_claim(&q, &r), 0);
+    CHECK(r == 0);
+
+    /* tidak ada mutasi: tabel tetap kosong dan vektor masih bebas */
+    CHECK(irqres_slot(0) == 0);
+    CHECK_EQ(irqres_find_vector(0x41, 0), 0);
+
+    /* slot masih dapat dipakai klaim yang sah */
+    irqres_t *ok = 0;
+    irqres_request_t v = req("x", 4, 0x41);
+    CHECK_EQ(irqres_claim(&v, &ok), 1);
+    CHECK(ok != 0);
 }
 
 static void test_release_and_reuse(void)
@@ -394,6 +419,7 @@ int main(void)
     test_gsi_validation();
     test_polarity_trigger();
     test_local_claim();
+    test_no_gsi_rejected();
     test_activation_order();
     test_release_and_reuse();
     test_table_full();

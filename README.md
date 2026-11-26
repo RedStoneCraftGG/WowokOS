@@ -847,6 +847,31 @@ irqres[0] lapic-timer irq=1187 eoi=1187 storm=0
 irqres[1] i8042-kbd   irq=1064 eoi=1064 storm=0
 ```
 
+### Pengerasan N7.5e.1
+
+Review N7.5e menemukan tujuh hal; enam diperbaiki di sini tanpa mengubah
+vector, ambang storm, maupun mekanisme EOI.
+
+| Temuan | Perbaikan |
+|---|---|
+| assert CI konflik memakai snapshot **sebelum** injeksi | injeksi memisahkan konflik GSI dan konflik vector, mencetak `irq_conflict_done` lalu `irqres_post[...]`; CI memeriksa snapshot pasca-injeksi dan urutan barisnya |
+| `irqres_claim()` menerima `NO_GSI` untuk vector perangkat apa pun | jalur itu ditolak; sumber lokal wajib `irqres_claim_local()` (tetap hanya `0x40`) |
+| rollback IRQ1 meninggalkan entri IDT di `isr_stub_irq1` | rollback memulihkan `isr_stub_stray` setelah handler dilepas |
+| kegagalan lanjut timer membocorkan slot dan bisa meninggalkan timer aktif | `timer_rollback()` bersama: `cli` + mask LVT + `initial=0`, lepas handler, IDT ke stray, lepas resource |
+| `window_irqs` dibaca lalu dinolkan tanpa proteksi | critical section `irq_save`/`irq_restore` di `irqres_poll()`; IF diverifikasi oleh `irqres_lock_selftest()` |
+| nilai balik `set_ioapics`/`mark_handler`/`mark_routed` diabaikan | diperiksa; kegagalan diperlakukan sebagai kegagalan aktivasi dan menjalankan rollback |
+
+Urutan rollback IRQ1 (tidak ada interrupt yang bisa masuk ke handler yang
+sudah dilepas):
+
+```
+mask redirection entry -> matikan IRQ1 di i8042 -> irq_attach(NULL)
+-> IDT ke isr_stub_stray -> irqres_release() -> mode = polling
+```
+
+`irqres_lock_selftest()` dijalankan setelah timer: keadaan IF semula 0 tetap 0,
+keadaan semula 1 kembali 1, dan `irqres_poll()` tidak pernah membuka interrupt.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -899,6 +924,13 @@ irqres[1] i8042-kbd   irq=1064 eoi=1064 storm=0
 23. **MTRR belum dibaca maupun divalidasi.** Semua tipe cache yang dilaporkan
     (`pat_mmio_type`, `cache_*_type`) adalah tipe yang **dipilih PAT**; tipe
     efektif juga mempertimbangkan MTRR. Log mencetak `mtrr_audited = 0`.
+24. **Satu handler per vector.** Tidak ada dukungan shared IRQ: klaim kedua
+    untuk GSI atau vector yang sama ditolak, dan penolakan tidak mengubah
+    resource pertama.
+25. **Jendela storm bersifat absolut**, bukan rate-normalized. `irqres_poll()`
+    dipanggil dari loop idle, jadi jendela bisa memanjang bila kernel sibuk dan
+    ambang efektif ikut turun. Pada laju ketik terukur (46–200 IRQ/s) margin
+    masih ≥10× terhadap ambang 2000.
 
 ## Lisensi font
 
@@ -907,4 +939,4 @@ irqres[1] i8042-kbd   irq=1064 eoi=1064 storm=0
 
 ## Langkah berikutnya
 
-Menunggu review N7.5e. Belum ada milestone berikutnya yang dimulai.
+Menunggu review N7.5e.1. Belum ada milestone berikutnya yang dimulai.

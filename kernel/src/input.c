@@ -33,6 +33,7 @@
 #define ST_AUX 0x20
 
 extern void isr_stub_irq1(void);
+extern void isr_stub_stray(void);
 
 static kb_state_t g_state;
 static kb_event_t g_storage[INPUT_QUEUE_CAPACITY];
@@ -263,7 +264,8 @@ int input_irq1_activate(apic_state_t *apic, const irq_routing_t *rt)
     idt_set_handler(r1->vector, isr_stub_irq1);
     if (!irq_attach(r1->vector, input_irq1_handler))
         goto fail;
-    irqres_mark_handler(g_res);
+    if (!irqres_mark_handler(g_res))
+        goto fail;
 
     /* 1. Entry diprogram dalam keadaan masked. */
     if (!apic_ioapic_route(apic, r1->ioapic, r1->redir, r1->vector, r1->polarity,
@@ -301,16 +303,26 @@ int input_irq1_activate(apic_state_t *apic, const irq_routing_t *rt)
         goto fail;
     }
 
-    /* Baru sekarang resource dianggap benar-benar routed. */
-    irqres_mark_routed(g_res);
+    /* Baru sekarang resource dianggap benar-benar routed. Kalau transisi
+     * registry gagal, hardware tidak boleh tetap terbuka. */
+    if (!irqres_mark_routed(g_res))
+        goto fail;
     return 1;
 
 fail:
-    ps2_set_irq1(0);
+    /*
+     * Urutan rollback: tutup sumber lebih dulu (mask redirection + matikan
+     * IRQ1), baru lepas handler. Dengan begitu tidak ada interrupt yang bisa
+     * masuk ke handler yang sudah dilepas.
+     */
     if (apic->apic_ready)
         apic_ioapic_route(apic, r1->ioapic, r1->redir, r1->vector, r1->polarity,
                           r1->trigger, 0);
+    ps2_set_irq1(0);
     irq_attach(r1->vector, 0);
+    /* Kembalikan entri IDT ke stub stray: vektor tanpa pemilik bukan lagi
+     * jalur IRQ1. */
+    idt_set_handler(r1->vector, isr_stub_stray);
     irqres_release(g_res);
     g_res = 0;
     g_mode = WOS_INPUT_MODE_POLL;

@@ -1070,6 +1070,10 @@ keyboard dan vector exception 0x0E:
 Kedua percobaan ditolak, resource keyboard tetap utuh, dan keyboard tetap
 berjalan — bukan hanya "tidak crash".
 
+> Catatan N7.5e.1: penanda di atas diganti dan snapshot pasca-injeksi
+> ditambahkan karena assert lama cocok dengan baris sebelum injeksi. Lihat
+> bagian N7.5e.1.
+
 ### Catatan N7.5e
 
 - `irq_attach()` sekarang menolak handler berbeda pada vector yang sudah
@@ -1080,7 +1084,77 @@ berjalan — bukan hanya "tidak crash".
   tercatat memiliki redirection entry.
 - Deteksi storm hanya mencatat. Tidak ada masking otomatis atau auto-disable.
 
-## Keterbatasan yang diketahui (status N1–N7.5e)
+## N7.5e.1 — pengerasan registry IRQ
+
+Perbaikan F1–F5 dan F7 dari review N7.5e. Vector (`0x31`, `0x40`), ambang storm
+(2000 per 100 tick), kapasitas registry (8), dan mekanisme EOI tidak berubah.
+
+### Unit test host
+
+```
+ok  131 lulus, 0 gagal (registry IRQ)   ← +7 assert
+ok   35 lulus, 0 gagal (dispatcher IRQ)
+```
+
+Tambahan cakupan:
+
+| Uji | Isi |
+|---|---|
+| `NO_GSI` lewat `irqres_claim` | ditolak untuk vector perangkat `0x41`, `out` tetap NULL, tabel tidak berubah, slot masih dapat dipakai klaim sah |
+| `NO_GSI` dengan `ioapic=0` dan `ioapic=-1` | keduanya ditolak |
+| sumber lokal | `claim_local(0x40)` tetap satu-satunya jalur; `mark_routed` tetap menolak |
+
+### QEMU — fault injection konflik
+
+`-DWOS_FAULT_IRQ_CONFLICT` kini memisahkan tiga kasus pada registry hidup:
+
+```
+  irq_conflict_gsi_rejected = 1      (GSI 1 milik keyboard, vector 0x32 bebas)
+  irq_conflict_vector_rejected = 1   (vector 0x31 milik keyboard, GSI 3 bebas)
+  irq_reserved_rejected = 1          (vector 0x0E, GSI 2 bebas)
+  irq_conflict_out_null = 1          (out-pointer tidak ditulis saat ditolak)
+  irq_conflict_done = 1
+  irqres_post[0] owner=lapic-timer gsi=- vector=0x0000000000000040 handler=1 routed=0
+  irqres_post[1] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1
+```
+
+Snapshot `irqres_post[...]` diambil **setelah** injeksi; CI memeriksa nomor
+baris `irq_conflict_done` lebih kecil dari `irqres_post[1]`, sehingga tidak
+mungkin lagi lulus karena snapshot lama.
+
+### QEMU — keyboard setelah penolakan (QMP)
+
+Boot di atas keluar pada BOOTOK dan tidak bisa menerima tombol, jadi bukti
+"keyboard masih melayani interrupt setelah penolakan" dijalankan sebagai sesi
+QMP terpisah (`WOS_INPUT_FAULT_CONFLICT=1 scripts/input-test.sh`):
+
+```
+  irq_conflict_done = 1                  (baris 249)
+  irqres_post[1] ... routed=1            (baris 253)
+  ...
+  irqres[1] owner=i8042-kbd ... irq=1064 eoi=1064 storm=0   (baris 372, setelah 529 tombol)
+  input_irq_count = 1064   input_irq_eoi = 1064
+```
+
+### Rollback
+
+| Jalur | Urutan |
+|---|---|
+| IRQ1 gagal | mask redirection → `ps2_set_irq1(0)` → `irq_attach(NULL)` → IDT ke `isr_stub_stray` → `irqres_release()` → mode polling |
+| Timer gagal setelah klaim | `timer_rollback()`: `cli` + LVT mask + `initial=0` → `irq_attach(NULL)` → IDT ke `isr_stub_stray` → `irqres_release()` |
+| Timer gagal saat klaim | IDT `0x40` dikembalikan ke `isr_stub_stray` |
+
+Titik kegagalan timer yang memakai rollback: `apic_lapic_enable`, `apic_set_tpr`,
+`NO_TICK`, `PIT`, `RATE`, serta `irq_attach` dan `mark_handler`.
+
+### Critical section storm
+
+`irqres_poll()` membungkus baca-lalu-nolkan `window_irqs` dengan
+`irq_save`/`irq_restore`. `irqres_lock_selftest()` dijalankan setelah timer dan
+mencetak `irqres_lock_ok = 1` pada kedua kondisi (IF=1 saat timer hidup, IF=0
+saat kalibrasi gagal). Tidak ada `sti` buta.
+
+## Keterbatasan yang diketahui (status N1–N7.5e.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

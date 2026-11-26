@@ -20,6 +20,14 @@ VARS_SRC="${WOS_OVMF_VARS:-$TC/fw/OVMF_VARS.fd}"
 CI="$ROOT/build/ci"
 mkdir -p "$CI"
 
+# CI menjalankan banyak build berturut-turut. Bila lingkungan memblokir
+# penghapusan massal berulang (guard sandbox), WOS_CI_REUSE=1 membuat build
+# memakai direktori yang ada: semua sumber tetap dikompilasi dan ditautkan
+# ulang, hanya `rm -rf` yang dilewati. Default tetap build bersih.
+if [ "${WOS_CI_REUSE:-0}" = "1" ]; then
+    export WOS_KEEP_BUILD=1
+fi
+
 # QEMU adalah binary Windows: path MSYS (/c/...) harus dikonversi.
 w() {
     if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
@@ -497,13 +505,39 @@ boot "$KLOG2"
 krc2=$?
 sed 's/\r$//' "$KLOG2" > "$KNORM2"
 [ "$krc2" -eq 33 ] || fail "konflik: exit $krc2, bukan 33"
-grep -q "irq_conflict_rejected = 1" "$KNORM2" || fail "konflik GSI/vector tidak ditolak"
+grep -q "irq_conflict_gsi_rejected = 1" "$KNORM2" || fail "konflik GSI tidak ditolak"
+grep -q "irq_conflict_vector_rejected = 1" "$KNORM2" || fail "konflik vector tidak ditolak"
 grep -q "irq_reserved_rejected = 1" "$KNORM2" || fail "vector reserved tidak ditolak"
-grep -q "irqres\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1" "$KNORM2" \
+grep -q "irq_conflict_out_null = 1" "$KNORM2" || fail "out-pointer ditulis saat penolakan"
+grep -q "irq_conflict_done = 1" "$KNORM2" || fail "penanda selesai injeksi tidak ada"
+
+# Snapshot PASCA-injeksi (prefix irqres_post), bukan snapshot sebelum injeksi.
+grep -q "irqres_post\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 routed=1" "$KNORM2" \
     || fail "resource keyboard berubah setelah percobaan konflik"
+grep -q "irqres_post\[0\] owner=lapic-timer" "$KNORM2" \
+    || fail "resource timer hilang setelah percobaan konflik"
+
+# Bukti bahwa snapshot itu memang diambil setelah injeksi selesai.
+L_DONE=$(line_of "irq_conflict_done = 1" "$KNORM2")
+L_POST=$(line_of "irqres_post\[1\]" "$KNORM2")
+[ -n "$L_DONE" ] && [ -n "$L_POST" ] && [ "$L_POST" -gt "$L_DONE" ] \
+    || fail "snapshot pasca-injeksi tidak berada setelah penanda selesai"
+
 grep -q "mode = interrupt" "$KNORM2" || fail "keyboard ikut mati setelah percobaan konflik"
+grep -q "irq_post_unhandled = 0" "$KNORM2" || fail "ada interrupt tanpa handler setelah injeksi"
+grep -q "irq_post_spurious = 0" "$KNORM2" || fail "ada spurious setelah injeksi"
 grep -q '^BOOTOK$' "$KNORM2" || fail "konflik: BOOTOK tidak muncul"
-ok "konflik: GSI/vector ganda dan vector reserved ditolak, resource lama utuh"
+ok "konflik: GSI, vector, dan vector reserved ditolak; resource pasca-injeksi utuh"
+
+# ---------------------------------------------------------------- #
+# CI tidak dapat mengirim tombol pada boot di atas (tanpa QMP, keluar di
+# BOOTOK). Sesi QMP terpisah di bawah membuktikan keyboard masih melayani
+# interrupt SETELAH penolakan.
+step "konflik resource: keyboard tetap melayani IRQ setelah penolakan (QMP)"
+WOS_INPUT_FAULT_CONFLICT=1 WOS_INPUT_EXPECT=irq \
+    bash "$ROOT/scripts/input-test.sh" > "$CI/input-conflict.log" 2>&1 \
+    || { tail -30 "$CI/input-conflict.log"; fail "sesi keyboard setelah konflik gagal"; }
+ok "$(grep -E '^  ok  ' "$CI/input-conflict.log" | tail -1 | sed 's/^  ok  //')"
 
 # ---------------------------------------------------------------- #
 step "pulihkan build normal"

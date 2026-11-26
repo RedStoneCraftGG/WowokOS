@@ -212,6 +212,25 @@ void timer_shutdown(void)
     g_t.ready = 0;
 }
 
+/*
+ * Rollback aktivasi timer (N7.5e.1). Dipakai SEMUA jalur gagal setelah klaim
+ * resource dan pemasangan handler berhasil, supaya tidak ada kombinasi
+ * "timer masih aktif tetapi handler sudah/akan dilepas".
+ *
+ * Urutan: matikan sumber (cli + mask LVT + initial 0), lepas handler,
+ * kembalikan IDT ke stub stray, lepas resource.
+ */
+static void timer_rollback(void)
+{
+    timer_shutdown();
+    irq_attach(WOS_VEC_TIMER, 0);
+    idt_set_handler(WOS_VEC_TIMER, isr_stub_stray);
+    if (g_res != 0) {
+        irqres_release(g_res);
+        g_res = 0;
+    }
+}
+
 int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
 {
     memset(&g_t, 0, sizeof(g_t));
@@ -262,16 +281,22 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
     }
 
     if (!irqres_claim_local("lapic-timer", WOS_VEC_TIMER, &g_res)) {
+        /* Entri IDT sudah dipasang di atas; kembalikan ke stub stray supaya
+         * tidak ada vektor yang menunjuk jalur timer tanpa pemilik. */
+        idt_set_handler(WOS_VEC_TIMER, isr_stub_stray);
         fail(&g_t, WOS_TIMER_FAIL_RESOURCE);
         return 0;
     }
     if (!irq_attach(WOS_VEC_TIMER, timer_irq_handler)) {
-        irqres_release(g_res);
-        g_res = 0;
+        timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_RESOURCE);
         return 0;
     }
-    irqres_mark_handler(g_res);
+    if (!irqres_mark_handler(g_res)) {
+        timer_rollback();
+        fail(&g_t, WOS_TIMER_FAIL_RESOURCE);
+        return 0;
+    }
 
     irq_set_platform(timer_platform_lapic_eoi, timer_platform_pic_eoi,
                      timer_platform_probe);
@@ -284,10 +309,12 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
      * PIC IMR = 0xFF (N7.5a), redirection I/O APIC dimask (N7.5b), LVT lain
      * dimask (N7.5b). TPR dibuka paling akhir. */
     if (!apic_lapic_enable(apic)) {
+        timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_NO_APIC);
         return 0;
     }
     if (!apic_set_tpr(apic, 0)) {
+        timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_NO_APIC);
         return 0;
     }
@@ -304,7 +331,7 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
         __asm__ volatile("pause");
     }
     if (g_ticks == start) {
-        timer_shutdown();
+        timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_NO_TICK);
         return 0;
     }
@@ -312,7 +339,7 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
     /* Bukti kedua: laju tick sesuai target, diukur dengan referensi PIT. */
     uint64_t t0 = g_ticks;
     if (!pit_wait_total(500000)) {
-        timer_shutdown();
+        timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_PIT);
         return 0;
     }
@@ -327,7 +354,7 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
      * terpisah sebagai `timer_rate_ok` dan hanya dicetak di build trace. */
     g_t.rate_ok = timer_freq_within(measured, WOS_TIMER_TARGET_HZ, 15) ? 1 : 0;
     if (measured < 25 || measured > 400) {
-        timer_shutdown();
+        timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_RATE);
         return 0;
     }

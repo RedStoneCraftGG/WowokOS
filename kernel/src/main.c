@@ -19,6 +19,7 @@
 #include "wos/kmem.h"
 #include "wos/input.h"
 #include "wos/irq.h"
+#include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
 #include "wos/log.h"
 #include "wos/madt.h"
@@ -212,14 +213,16 @@ static void dump_input(int ready, int timer_running)
     kprintf_kv("input_irq_lock_ok", input_lock_ok() ? 1 : 0);
 }
 
-static void dump_irqres(void)
+static void dump_irqres_named(const char *suffix)
 {
     kputs("\n-- irq resources --\n");
     for (int i = 0; i < WOS_IRQRES_MAX; i++) {
         const irqres_t *r = irqres_slot(i);
         if (r == 0)
             continue;
-        kputs("  irqres[");
+        kputs("  irqres");
+        kputs(suffix);
+        kputs("[");
         kputdec((uint64_t)i);
         kputs("] owner=");
         kputs(r->owner);
@@ -237,6 +240,11 @@ static void dump_irqres(void)
         kputs("\n");
     }
     kprintf_kv("irq_route_failures", irqres_route_failures());
+}
+
+static void dump_irqres(void)
+{
+    dump_irqres_named("");
 }
 
 static void dump_console(void)
@@ -427,6 +435,15 @@ void kernel_main(const wos_bootinfo_t *bi)
         klog(WOS_LOG_WARN, "timer LAPIC tidak siap; interrupt global tetap nonaktif");
     timer_dump();
 
+    /* N7.5e.1: buktikan critical section sampling storm tidak mengubah IF —
+     * baik saat IF=1 (timer jalan) maupun saat IF=0 (timer gagal). */
+    {
+        int lock_ok = irqres_lock_selftest(timer_ticks());
+        kprintf_kv("irqres_lock_ok", lock_ok ? 1 : 0);
+        if (!lock_ok)
+            kpanic("critical section irqres mengubah RFLAGS.IF");
+    }
+
 #ifdef WOS_FAULT_AFTER_TIMER
     /* Exception setelah IF=1: membuktikan jalur exception/panic tetap benar
      * saat timer berjalan. */
@@ -449,35 +466,67 @@ void kernel_main(const wos_bootinfo_t *bi)
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*
-     * Uji negatif: coba daftarkan ulang resource milik keyboard dan vector
-     * reserved. Keduanya harus ditolak tanpa mengubah resource yang ada.
+     * Uji negatif pada registry HIDUP (berisi timer + keyboard nyata):
+     *   A. konflik GSI saja   - GSI 1 milik keyboard, vector 0x32 bebas
+     *   B. konflik vector saja - vector 0x31 milik keyboard, GSI 3 bebas
+     *   C. vector reserved     - 0x0E dengan GSI bebas
+     * Ketiganya harus ditolak tanpa mengubah resource yang ada, dan `out`
+     * tidak boleh ditulis. Snapshot pasca-injeksi dicetak terpisah supaya CI
+     * tidak memeriksa snapshot sebelum injeksi.
      */
     {
+        int out_ok = 1;
         irqres_t *dup = 0;
         irqres_request_t q;
+
         memset(&q, 0, sizeof(q));
-        q.owner = "fault-conflict";
+        q.owner = "fault-gsi";
         q.gsi = 1;
-        q.vector = 0x31;
+        q.vector = 0x32;
         q.ioapic = 0;
         q.redir = 1;
-        int accepted = irqres_claim(&q, &dup);
-        kprintf_kv("irq_conflict_rejected", accepted ? 0 : 1);
-        if (accepted)
+        int gsi_rej = !irqres_claim(&q, &dup);
+        if (dup != 0)
+            out_ok = 0;
+        if (!gsi_rej)
             irqres_release(dup);
+        kprintf_kv("irq_conflict_gsi_rejected", gsi_rej ? 1 : 0);
 
-        irqres_t *dup2 = 0;
+        dup = 0;
+        memset(&q, 0, sizeof(q));
+        q.owner = "fault-vector";
+        q.gsi = 3;
+        q.vector = 0x31;
+        q.ioapic = 0;
+        q.redir = 3;
+        int vec_rej = !irqres_claim(&q, &dup);
+        if (dup != 0)
+            out_ok = 0;
+        if (!vec_rej)
+            irqres_release(dup);
+        kprintf_kv("irq_conflict_vector_rejected", vec_rej ? 1 : 0);
+
+        dup = 0;
         memset(&q, 0, sizeof(q));
         q.owner = "fault-reserved";
         q.gsi = 2;
         q.vector = 0x0E; /* exception */
         q.ioapic = 0;
         q.redir = 2;
-        int accepted2 = irqres_claim(&q, &dup2);
-        kprintf_kv("irq_reserved_rejected", accepted2 ? 0 : 1);
-        if (accepted2)
-            irqres_release(dup2);
+        int res_rej = !irqres_claim(&q, &dup);
+        if (dup != 0)
+            out_ok = 0;
+        if (!res_rej)
+            irqres_release(dup);
+        kprintf_kv("irq_reserved_rejected", res_rej ? 1 : 0);
+
+        kprintf_kv("irq_conflict_out_null", out_ok ? 1 : 0);
+        kprintf_kv("irq_conflict_done", 1);
     }
+    /* Snapshot SETELAH injeksi: inilah yang harus diperiksa CI. */
+    dump_irqres_named("_post");
+    kprintf_kv("irq_post_unhandled", irq_dispatch_stray_count());
+    kprintf_kv("irq_post_spurious", irq_dispatch_spurious_count());
 #endif
     shell_init(bi, &g_cpu);
 
