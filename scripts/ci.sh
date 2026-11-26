@@ -96,6 +96,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-pat.log") (PAT)"
     || { cat "$CI/test-timer.log"; fail "unit test timer gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-timer.log") (timer)"
 
+"$ROOT/build/test_irq.exe" > "$CI/test-irq.log" 2>&1 \
+    || { cat "$CI/test-irq.log"; fail "unit test dispatcher IRQ gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-irq.log") (dispatcher IRQ)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -237,8 +241,11 @@ grep -q "timer_bad_frames = 0" "$NORM" || fail "frame interrupt tidak wajar"
 grep -q "timer_pic_masked = 1" "$NORM" || fail "PIC tidak lagi dimask"
 grep -q "timer_ioapic_masked = 24" "$NORM" || fail "redirection entry tidak seluruhnya dimask"
 grep -q "timer_ioapic_total = 24" "$NORM" || fail "jumlah redirection entry berubah"
-grep -q "mode = polling (IRQ1 nonaktif, LAPIC timer aktif, IF=1)" "$NORM" \
-    || fail "status mode input tidak mencerminkan IF=1"
+grep -q "mode = interrupt (IRQ1 -> vektor 0x0000000000000031, GSI 1, redirection 1)" "$NORM" \
+    || fail "IRQ1 tidak aktif pada boot normal"
+grep -q "i8042_irq1 = 1" "$NORM" || fail "bit IRQ1 i8042 tidak aktif"
+grep -q "i8042_irq12 = 0" "$NORM" || fail "bit IRQ12 i8042 aktif"
+grep -q "input_irq_lock_ok = 1" "$NORM" || fail "critical section tidak memulihkan IF"
 ok "timer: IF=1, EOI per interrupt, tanpa stray/spurious, PIC dan I/O APIC tetap dimask"
 
 
@@ -460,6 +467,13 @@ bash "$ROOT/scripts/input-test.sh" > "$CI/input.log" 2>&1 \
     || { tail -25 "$CI/input.log"; fail "uji input keyboard gagal"; }
 n_ok=$(grep -c '^  ok  ' "$CI/input.log")
 ok "input: $n_ok assert lulus (karakter, modifier, backspace, enter, tab, riwayat, buffer penuh)"
+
+# ---------------------------------------------------------------- #
+step "IRQ1 gagal aktif -> fallback polling"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_IRQ1" WOS_INPUT_EXPECT=polling \
+    bash "$ROOT/scripts/input-test.sh" > "$CI/input-fallback.log" 2>&1 \
+    || { tail -25 "$CI/input-fallback.log"; fail "fallback polling gagal"; }
+ok "$(grep -c '^  ok  ' "$CI/input-fallback.log") assert lulus (fallback polling, keyboard tetap berfungsi)"
 
 # ---------------------------------------------------------------- #
 step "pulihkan build normal"

@@ -17,6 +17,7 @@
 #include "wos/idt.h"
 #include "wos/io.h"
 #include "wos/irq.h"
+#include "wos/irq_dispatch.h"
 #include "wos/log.h"
 #include "wos/string.h"
 #include "wos/timer.h"
@@ -53,10 +54,7 @@ static uint64_t g_text_hi;
 static volatile uint64_t g_ticks;
 static volatile uint64_t g_irqs;
 static volatile uint64_t g_eois;
-static volatile uint64_t g_spurious;
-static volatile uint64_t g_stray;
 static volatile uint64_t g_bad_frames;
-static volatile uint32_t g_stray_vector;
 
 /*
  * Satu kali tunggu PIT channel 2. Port 0x61 sudah dibuka pemanggil
@@ -177,6 +175,22 @@ static int calibrate(apic_state_t *apic, uint64_t *clock_out, timer_state_t *st)
     return WOS_TIMER_FAIL_NONE;
 }
 
+static void timer_platform_lapic_eoi(void);
+static void timer_platform_pic_eoi(void);
+static uint32_t timer_platform_probe(void);
+
+/* Handler timer: satu-satunya pemilik EOI untuk vektor 0x40. */
+static void timer_irq_handler(const wos_regs_t *r)
+{
+    g_ticks++;
+    g_irqs++;
+    /* Frame yang tidak masuk akal dihitung, bukan diabaikan diam-diam. */
+    if ((r->cs & 3u) != 0 || g_text_lo == 0 || r->rip < g_text_lo || r->rip >= g_text_hi)
+        g_bad_frames++;
+    apic_lapic_eoi(g_apic);
+    g_eois++;
+}
+
 static void fail(timer_state_t *st, int reason)
 {
     st->failure = reason;
@@ -242,6 +256,10 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
         if (v != WOS_VEC_TIMER && v != WOS_VEC_SPURIOUS)
             idt_set_handler(v, isr_stub_stray);
     }
+
+    irq_attach(WOS_VEC_TIMER, timer_irq_handler);
+    irq_set_platform(timer_platform_lapic_eoi, timer_platform_pic_eoi,
+                     timer_platform_probe);
 
     apic_lapic_write(apic, WOS_LAPIC_LVT_TIMER,
                      (uint32_t)WOS_VEC_TIMER | WOS_LAPIC_LVT_PERIODIC);
@@ -313,36 +331,21 @@ uint64_t timer_uptime_us(void)
     return timer_ticks_to_us(g_ticks, WOS_TIMER_TARGET_HZ);
 }
 
-void interrupt_dispatch(wos_regs_t *r)
+/* Callback platform untuk dispatcher: hanya dipakai jalur stray. */
+static void timer_platform_lapic_eoi(void)
 {
-    uint64_t v = r->vector;
-
-    if (v == WOS_VEC_TIMER) {
-        g_ticks++;
-        g_irqs++;
-        /* Frame yang tidak masuk akal dihitung, bukan diabaikan diam-diam. */
-        if ((r->cs & 3u) != 0 || g_text_lo == 0 || r->rip < g_text_lo ||
-            r->rip >= g_text_hi)
-            g_bad_frames++;
-        apic_lapic_eoi(g_apic);
-        g_eois++;
-        return;
-    }
-
-    if (v == WOS_VEC_SPURIOUS) {
-        /* Spurious tidak punya bit in-service, jadi TIDAK di-EOI. */
-        g_spurious++;
-        return;
-    }
-
-    /* Vektor lain: sentinel 0x100 dari stub generik. Kernel tidak boleh
-     * berhenti karena interrupt yang tidak dikenal. */
-    g_stray++;
-    if (g_stray == 1)
-        g_stray_vector = apic_lapic_in_service(g_apic);
     apic_lapic_eoi(g_apic);
-    outb(0x20, 0x20); /* PIC master, aman bila tidak ada in-service */
+}
+
+static void timer_platform_pic_eoi(void)
+{
+    outb(0x20, 0x20); /* PIC master */
     outb(0xA0, 0x20); /* PIC slave */
+}
+
+static uint32_t timer_platform_probe(void)
+{
+    return apic_lapic_in_service(g_apic);
 }
 
 void timer_dump(void)
@@ -350,10 +353,10 @@ void timer_dump(void)
     g_t.ticks = g_ticks;
     g_t.irqs = g_irqs;
     g_t.eois = g_eois;
-    g_t.spurious = g_spurious;
-    g_t.stray = g_stray;
+    g_t.spurious = irq_dispatch_spurious_count();
+    g_t.stray = irq_dispatch_stray_count();
     g_t.bad_frames = g_bad_frames;
-    g_t.stray_vector = g_stray_vector;
+    g_t.stray_vector = irq_dispatch_stray_vector();
 
     g_t.port61_after = inb(PIT_GATE_PORT);
 

@@ -143,6 +143,62 @@ int ps2_set_translation(int on)
     return write_data(cfg);
 }
 
+int ps2_set_irq1(int on)
+{
+    uint8_t cfg = 0;
+    uint8_t rb = 0;
+
+    if (!g_present)
+        return 0;
+
+#ifdef WOS_FAULT_IRQ1
+    /* Uji fallback CI: konfigurasi IRQ1 selalu gagal. */
+    return 0;
+#endif
+
+    if (!write_cmd(0x20))
+        return 0;
+    if (!read_raw(&cfg))
+        return 0;
+
+    if (on)
+        cfg = (uint8_t)(cfg | CFG_IRQ1);
+    else
+        cfg = (uint8_t)(cfg & ~CFG_IRQ1);
+    /* IRQ12 tidak pernah diaktifkan, apa pun keadaan sebelumnya. */
+    cfg = (uint8_t)(cfg & ~CFG_IRQ12);
+
+    if (!write_cmd(0x60))
+        return 0;
+    if (!write_data(cfg))
+        return 0;
+
+    if (!write_cmd(0x20))
+        return 0;
+    if (!read_raw(&rb))
+        return 0;
+
+    int irq1_ok = on ? ((rb & CFG_IRQ1) != 0) : ((rb & CFG_IRQ1) == 0);
+    int irq12_ok = (rb & CFG_IRQ12) == 0;
+    return irq1_ok && irq12_ok;
+}
+
+int ps2_get_irq_bits(int *irq1, int *irq12)
+{
+    uint8_t cfg = 0;
+    if (!g_present)
+        return 0;
+    if (!write_cmd(0x20))
+        return 0;
+    if (!read_raw(&cfg))
+        return 0;
+    if (irq1)
+        *irq1 = (cfg & CFG_IRQ1) != 0;
+    if (irq12)
+        *irq12 = (cfg & CFG_IRQ12) != 0;
+    return 1;
+}
+
 int ps2_init(void)
 {
     uint8_t cfg = 0;

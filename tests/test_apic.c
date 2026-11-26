@@ -513,6 +513,41 @@ static void test_routing_no_ioapic(void)
     CHECK_EQ(irq_routing_build(0, &m, 0, 0, WOS_VEC_DEV_BASE), 0);
 }
 
+static void test_redir_encoding(void)
+{
+    printf("[encoding redirection I/O APIC]\n");
+
+    /* IRQ1 di QEMU: default/default, diprogram masked dulu. */
+    uint32_t lo = ioapic_redir_low(0x31, WOS_MADT_POLARITY_DEFAULT,
+                                   WOS_MADT_TRIGGER_DEFAULT, 1);
+    CHECK_EQ(lo & 0xFFu, 0x31);
+    CHECK_EQ(lo & (1u << 16), 1u << 16); /* masked */
+    CHECK_EQ(lo & (1u << 13), 0);        /* active high */
+    CHECK_EQ(lo & (1u << 15), 0);        /* edge */
+    CHECK_EQ(lo & 0x0700u, 0);           /* delivery mode fixed */
+    CHECK_EQ(lo & 0x0800u, 0);           /* destination mode physical */
+
+    /* unmask hanya mengubah bit 16 */
+    uint32_t lo2 = ioapic_redir_low(0x31, WOS_MADT_POLARITY_DEFAULT,
+                                    WOS_MADT_TRIGGER_DEFAULT, 0);
+    CHECK_EQ(lo2, lo & ~(1u << 16));
+
+    /* active-low level */
+    lo = ioapic_redir_low(0x40, WOS_MADT_POLARITY_LOW, WOS_MADT_TRIGGER_LEVEL, 0);
+    CHECK_EQ(lo & (1u << 13), 1u << 13);
+    CHECK_EQ(lo & (1u << 15), 1u << 15);
+
+    /* active-high edge */
+    lo = ioapic_redir_low(0x40, WOS_MADT_POLARITY_HIGH, WOS_MADT_TRIGGER_EDGE, 0);
+    CHECK_EQ(lo & (1u << 13), 0);
+    CHECK_EQ(lo & (1u << 15), 0);
+
+    /* destination APIC ID di bit 24..31 */
+    CHECK_EQ(ioapic_redir_high(0), 0);
+    CHECK_EQ(ioapic_redir_high(3), 3u << 24);
+    CHECK_EQ(ioapic_redir_high(0x1FFu), 0xFFu << 24);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -525,6 +560,7 @@ int main(void)
     test_lapic_fail();
     test_ioapic_ok();
     test_ioapic_fail();
+    test_redir_encoding();
     test_routing_qemu();
     test_routing_gsi_range();
     test_routing_conflict();

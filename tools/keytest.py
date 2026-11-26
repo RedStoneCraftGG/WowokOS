@@ -105,6 +105,8 @@ SCENARIO = [
     ("type", "x" * 140), ("key", "ret"),
     # riwayat lengkap
     ("type", "hist"), ("key", "ret"),
+    # statistik interrupt keyboard (N7.5d)
+    ("type", "irq"), ("key", "ret"),
 ]
 
 

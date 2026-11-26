@@ -25,6 +25,7 @@
     jmp irq_common
     .endm
 
+    IRQ_STUB isr_stub_irq1, 0x31
     IRQ_STUB isr_stub_timer, 0x40
     IRQ_STUB isr_stub_spurious, 0xFF
     IRQ_STUB isr_stub_stray, 0x100

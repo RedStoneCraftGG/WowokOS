@@ -26,7 +26,9 @@ mkdir -p "$RUN"
 cp "$VARS_SRC" "$RUN/vars.fd"
 
 echo "== build (tanpa hook exit) =="
-WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1 \
+WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 \
+    WOS_EXTRA_KERNEL_CFLAGS="${WOS_EXTRA_KERNEL_CFLAGS:-}" \
+    bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1 \
     || { tail -20 "$RUN/build.log"; fail "build gagal"; }
 
 echo "== sesi keyboard =="
@@ -58,7 +60,7 @@ ok "caps lock menghasilkan CAPS"
 grep -q "^abcyz$" "$NORM" || fail "backspace tidak bekerja"
 ok "backspace (abcX -> abcyz)"
 
-grep -q "perintah: help echo clear cpu mem hist version" "$NORM" \
+grep -q "perintah: help echo clear cpu mem hist irq version" "$NORM" \
     || fail "tab completion tidak menghasilkan help"
 ok "tab completion (he + Tab -> help)"
 
@@ -72,6 +74,24 @@ ok "buffer penuh dilaporkan"
 grep -q "echo dua" "$NORM" || fail "hist tidak memuat riwayat"
 grep -q "8  hist" "$NORM" || fail "hist tidak menampilkan entri terakhir"
 ok "perintah hist menampilkan riwayat"
+
+EXPECT="${WOS_INPUT_EXPECT:-irq}"
+if [ "$EXPECT" = "irq" ]; then
+    grep -q "input_mode = interrupt" "$NORM" || fail "input bukan mode interrupt"
+    n_irq=$(sed -n 's/^  input_irq_count = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    n_eoi=$(sed -n 's/^  input_irq_eoi = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    [ -n "$n_irq" ] && [ "$n_irq" -gt 0 ] || fail "tidak ada interrupt keyboard"
+    [ "$n_irq" = "$n_eoi" ] || fail "IRQ=$n_irq tetapi EOI=$n_eoi"
+    grep -q "input_irq_matches = 1" "$NORM" || fail "jumlah EOI tidak cocok"
+    grep -q "i8042_irq12 = 0" "$NORM" || fail "IRQ12 aktif"
+    grep -q "input_overrun = 0" "$NORM" || fail "budget ISR habis"
+    ok "IRQ1: $n_irq interrupt, $n_eoi EOI, IRQ12 nonaktif"
+else
+    # Fallback: IRQ1 gagal, input tetap polling dan tetap berfungsi.
+    grep -q "mode = polling (IRQ1 nonaktif" "$NORM" || fail "fallback bukan polling"
+    grep -q "input_mode = polling" "$NORM" || fail "mode runtime bukan polling"
+    ok "fallback: mode polling, keyboard tetap berfungsi"
+fi
 
 echo
 printf '\033[32msemua assert input lulus\033[0m\n'

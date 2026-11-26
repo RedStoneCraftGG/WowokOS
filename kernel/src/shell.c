@@ -11,9 +11,10 @@
 #include "wos/mem.h"
 #include "wos/shell.h"
 #include "wos/string.h"
+#include "wos/timer.h"
 
-static const char *const g_cmds[] = { "help", "echo", "clear", "cpu",
-                                      "mem",  "hist", "version", 0 };
+static const char *const g_cmds[] = { "help", "echo", "clear", "cpu", "mem",
+                                      "hist", "irq",  "version", 0 };
 
 static linein_t g_li;
 static const wos_bootinfo_t *g_bi;
@@ -97,6 +98,27 @@ static void cmd_hist(void)
     }
 }
 
+static void cmd_irq(void)
+{
+    int irq1 = 0, irq12 = 0;
+    int have_bits = input_irq_bits(&irq1, &irq12);
+
+    kputs("  input_mode = ");
+    kputs(input_mode() == WOS_INPUT_MODE_IRQ ? "interrupt" : "polling");
+    kputs("\n");
+    kprintf_kh("input_irq_vector", (uint64_t)input_irq_vector());
+    kprintf_kv("input_irq_count", input_irq_count());
+    kprintf_kv("input_irq_eoi", input_irq_eoi_count());
+    kprintf_kv("input_irq_matches",
+               (input_irq_count() == input_irq_eoi_count()) ? 1 : 0);
+    kprintf_kv("input_mouse_dropped", input_irq_mouse_dropped());
+    kprintf_kv("input_overrun", input_irq_overrun());
+    kprintf_kv("input_queue_dropped", input_dropped());
+    kprintf_kv("i8042_irq1", have_bits ? (uint64_t)irq1 : 0);
+    kprintf_kv("i8042_irq12", have_bits ? (uint64_t)irq12 : 0);
+    kprintf_kv("timer_ticks", timer_ticks());
+}
+
 static void exec_line(const char *line)
 {
     char cmd[16];
@@ -116,7 +138,7 @@ static void exec_line(const char *line)
         return;
 
     if (eq(cmd, "help")) {
-        kputs("perintah: help echo clear cpu mem hist version\n");
+        kputs("perintah: help echo clear cpu mem hist irq version\n");
     } else if (eq(cmd, "echo")) {
         kputs(args);
         kputs("\n");
@@ -129,8 +151,10 @@ static void exec_line(const char *line)
         cmd_mem();
     } else if (eq(cmd, "hist")) {
         cmd_hist();
+    } else if (eq(cmd, "irq")) {
+        cmd_irq();
     } else if (eq(cmd, "version")) {
-        kputs("WowokOS Next - N6 keyboard & input\n");
+        kputs("WowokOS Next - N7.5d keyboard IRQ1\n");
     } else {
         kputs("perintah tidak dikenal: ");
         kputs(cmd);

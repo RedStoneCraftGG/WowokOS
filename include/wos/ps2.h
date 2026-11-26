@@ -38,4 +38,14 @@ int ps2_kbd_enable(void);
 /* Mengatur bit translation pada configuration byte controller. */
 int ps2_set_translation(int on);
 
+/*
+ * Mengaktifkan/mematikan IRQ1 pada configuration byte controller.
+ * IRQ12 selalu dipaksa nonaktif. Readback diverifikasi: bit IRQ1 sesuai
+ * permintaan dan bit IRQ12 tetap 0. 1 bila berhasil dan konsisten.
+ */
+int ps2_set_irq1(int on);
+
+/* Membaca kembali bit IRQ1/IRQ12 dari configuration byte controller. */
+int ps2_get_irq_bits(int *irq1, int *irq12);
+
 #endif /* WOS_PS2_H */

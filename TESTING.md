@@ -919,7 +919,80 @@ potongan berikutnya lebih pendek.
   menyebut "tidak ada STI" yang sudah tidak benar sejak N7.5c. Mekanisme input
   tidak berubah.
 
-## Keterbatasan yang diketahui (status N1–N7.5c)
+## N7.5d — IRQ1 keyboard
+
+### Unit test host
+
+```
+ok  26 lulus, 0 gagal (dispatcher IRQ)
+ok 447 lulus, 0 gagal (APIC/routing)   ← +14 encoding redirection
+```
+
+| Area | Cakupan |
+|---|---|
+| handler pemilik EOI | handler dipanggil sekali; dispatcher TIDAK memanggil EOI |
+| detach | setelah `irq_attach(v, 0)`, vektor kembali menjadi stray |
+| spurious | dihitung, tanpa EOI, tanpa handler |
+| stray | dihitung, EOI LAPIC + PIC sekali, probe hanya pada kejadian pertama |
+| batas vektor | 0/255 diterima, 256 dan 0xFFFFFFFF ditolak |
+| encoding redirection | vector, polarity bit 13, trigger bit 15, mask bit 16, dest bit 24 |
+| unmask | hanya mengubah bit 16, field lain identik |
+
+### QEMU — IRQ1 aktif
+
+```
+  mode = interrupt (IRQ1 -> vektor 0x0000000000000031, GSI 1, redirection 1)
+  i8042_irq1 = 1      i8042_irq12 = 0      input_irq_lock_ok = 1
+  irq_pic1_imr = 0xff irq_pic2_imr = 0xff
+  timer_ioapic_masked = 24   timer_ioapic_total = 24
+```
+
+Sesi keyboard nyata (QMP `send-key`, seluruh skenario N6 + perintah `irq`):
+
+```
+  input_mode = interrupt      input_irq_count = 462
+  input_irq_eoi = 462         input_irq_matches = 1
+  input_mouse_dropped = 0     input_overrun = 0
+  timer_ticks = 1353
+```
+
+462 interrupt untuk 230+ tombol (make + break) dengan 462 EOI — satu EOI per
+interrupt, tidak ada yang ganda. `timer_ticks` bertambah selama sesi,
+membuktikan timer 0x40 tetap bekerja setelah dispatcher dipindahkan.
+
+### Fallback
+
+| Build | Mode | Keyboard | Timer | Exit |
+|---|---|---|---|---|
+| normal | interrupt | berfungsi | berjalan | 33 |
+| `WOS_FAULT_IRQ1` | polling | berfungsi | berjalan | 33 |
+| `WOS_FAULT_NO_PS2` | polling | tidak tersedia | berjalan | 33 |
+| APIC gagal | polling | berfungsi | mati (IF=0) | 33 |
+
+Fallback diuji dengan sesi keyboard penuh (`WOS_INPUT_EXPECT=polling`), bukan
+hanya grep log: seluruh 10 assert input tetap lulus dalam mode polling.
+
+### Temuan: respons perintah i8042 direbut ISR
+
+Percobaan pertama membaca configuration byte untuk verifikasi **setelah**
+IRQ1 di-unmask. Hasilnya `ps2_get_irq_bits()` gagal: respons `0x20` menempati
+output buffer yang sama dengan scancode, memicu IRQ1, lalu dibaca ISR sebagai
+data keyboard. Perbaikan: readback dilakukan selagi redirection entry masih
+dimask, hasilnya di-cache, dan unmask tetap menjadi langkah terakhir.
+
+### Catatan N7.5d
+
+- `interrupt_dispatch()` pindah ke `irq_dispatch.c`; `timer_hw.c` tidak lagi
+  mengetahui keyboard. Perilaku N7.5c dipertahankan (assert lama tetap lulus).
+- Handler menerima `const wos_regs_t *`, sehingga pemeriksaan frame timer
+  (`timer_bad_frames`) tetap berjalan.
+- Budget ISR 16 byte; buffer i8042 hanya satu byte sehingga budget praktis
+  tidak pernah habis. Jika habis, `input_overrun` bertambah dan ISR tidak
+  melakukan loop tambahan.
+- IRQ12 tidak pernah di-unmask: bit IRQ12 di configuration byte dipaksa 0 dan
+  diverifikasi readback; redirection entry 12 tetap masked.
+
+## Keterbatasan yang diketahui (status N1–N7.5d)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
@@ -949,9 +1022,10 @@ potongan berikutnya lebih pendek.
     belum dipakai.
 13. **Terminal bukan desktop**: tidak ada jendela, compositor, atau window
     manager.
-14. **Interrupt global aktif sejak N7.5c.** Hanya vektor timer `0x40` yang
-    di-unmask; PIC `IMR=0xFF` dan seluruh 24 redirection entry tetap dimask.
-    Vektor lain memakai stub stray yang menghitung dan kembali, bukan panic.
+14. **Interrupt global aktif sejak N7.5c.** Dua vektor perangkat di-unmask:
+    timer `0x40` dan keyboard `0x31`. PIC `IMR=0xFF`; dari 24 redirection
+    entry hanya entry 1 (IRQ1) yang tidak dimask. Vektor lain memakai stub
+    stray yang menghitung dan kembali, bukan panic.
 15. **IST tidak dipakai**; TSS hanya menyediakan RSP0 untuk transisi ring 0.
 16. **Belum ada unwinder**, sehingga dump exception tidak memuat stack trace.
 17. **Belum ada dukungan PAT**, sehingga tipe cache hanya dapat dipilih lewat
@@ -976,14 +1050,20 @@ potongan berikutnya lebih pendek.
     `lapic_enable()` sudah ada dan diuji, tetapi belum dipanggil.
 27. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
     tidak ada alias dengan cache type berbeda.
-28. **IRQ1 belum aktif**; input masih polling seperti N6.
+28. **IRQ1 aktif**; polling hanya dipakai bila IRQ1 gagal diaktifkan atau
+    PS/2 tidak tersedia. Kedua mode tidak pernah berjalan bersamaan.
 29. **Tick 100 Hz bukan waktu dinding**: tidak dikoreksi NTP/RTC dan tidak
     menghitung waktu saat interrupt mati. Tidak ada scheduler/preemption.
 30. **Laju tick bergantung host.** Di bawah TCG QEMU dapat menunda pengiriman
     timer; 98–100 Hz adalah hasil ukur, bukan jaminan.
 31. **Kalibrasi bergantung PIT 8254.** Tanpa PIT yang menanggapi, timer tidak
     dinyalakan dan kernel boot dengan IF=0.
-32. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
+32. **Hanya keyboard pada IRQ1.** IRQ12 (mouse) tidak pernah diaktifkan; data
+    aux yang muncul dibaca lalu dibuang agar tidak menyumbat output buffer.
+33. **Perintah i8042 tidak dapat dilakukan setelah IRQ1 aktif** tanpa memask
+    redirection entry lebih dulu: respons perintah berbagi output buffer
+    dengan scancode dan akan direbut ISR.
+34. **MTRR belum dibaca maupun divalidasi.** Tipe cache yang dilaporkan adalah
     tipe pilihan PAT; tipe efektif (PAT + MTRR) tidak diaudit.
 
 ## Yang belum diuji (dan tidak diklaim)

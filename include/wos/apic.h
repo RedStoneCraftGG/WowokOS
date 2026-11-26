@@ -162,4 +162,12 @@ int ioapic_init(ioapic_state_t *st, const ioapic_io_t *io, uint32_t gsi_base);
  * diaktifkan. */
 uint32_t ioapic_count_masked(const ioapic_state_t *st, const ioapic_io_t *io);
 
+/*
+ * Encoding redirection entry (murni, diuji host).
+ * low:  vector | polarity<<13 | trigger<<15 | mask<<16
+ * high: destination APIC ID << 24
+ */
+uint32_t ioapic_redir_low(uint32_t vector, int polarity, int trigger, int masked);
+uint32_t ioapic_redir_high(uint32_t dest_apic_id);
+
 #endif /* WOS_APIC_H */

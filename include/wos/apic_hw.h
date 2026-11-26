@@ -77,4 +77,12 @@ uint32_t apic_lapic_in_service(const apic_state_t *st);
 /* Membaca ulang redirection entry dan menghitung yang masih dimask. */
 int apic_ioapic_recheck(const apic_state_t *st, uint32_t *masked_out, uint32_t *total_out);
 
+/*
+ * Memprogram satu redirection entry: entry dimask lebih dulu, destination dan
+ * konfigurasi ditulis, seluruh field diverifikasi lewat readback, dan entry
+ * hanya di-unmask bila `unmask` = 1. 1 bila berhasil dan verifikasi cocok.
+ */
+int apic_ioapic_route(apic_state_t *st, int ioapic_index, uint32_t redir_index,
+                      uint32_t vector, int polarity, int trigger, int unmask);
+
 #endif /* WOS_APIC_HW_H */

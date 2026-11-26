@@ -52,6 +52,7 @@ apic.h         LAPIC xAPIC + I/O APIC lewat akses register abstrak
 irqroute.h     tabel IRQ -> GSI -> vektor (murni)
 apic_hw.h      glue kernel: MMIO, init LAPIC/IOAPIC, dump
 timer.h        LAPIC timer: kalibrasi, tick, state
+irq_dispatch.h dispatcher vektor + registrasi handler (netral)
 string.h       runtime freestanding (mem*, strlen, strncmp)
 ```
 
@@ -92,7 +93,8 @@ irqroute.c   routing IRQ -> GSI -> vektor, deteksi konflik (murni)
 apic_hw.c    pemetaan MMIO (PAT indeks 3), orkestrasi init, dump register
 timer.c      aritmetika kalibrasi (murni, dapat diuji host)
 timer_hw.c   PIT, LAPIC timer, ISR, penghitung tick
-irq_stubs.S  stub interrupt 0x40 / 0xFF / sentinel stray
+irq_stubs.S  stub interrupt 0x31 / 0x40 / 0xFF / sentinel stray
+irq_dispatch.c  routing vektor -> handler, kebijakan stray/spurious
 string.c     runtime freestanding
 ```
 
@@ -192,6 +194,10 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | Hanya timer yang di-unmask | LVT lain, PIC, dan 24 redirection entry tetap dimask |
 | EOI per interrupt | `timer_eoi_matches` + hitungan EOI di build trace |
 | Stray tidak mematikan kernel | stub generik menghitung, EOI, lalu kembali |
+| IRQ1 interrupt-driven | i8042 bit IRQ1 + redirection GSI 1, polling berhenti |
+| Satu pemilik EOI | handler memegang EOI; dispatcher tidak menambah EOI |
+| IRQ12 tidak pernah aktif | bit IRQ12 dipaksa 0 dan diverifikasi readback |
+| Fallback polling | IRQ1 gagal → controller dikembalikan, entry tetap dimask |
 | `isa-debug-exit` + `BOOTOK` | `scripts/ci.sh` |
 
 ## N6: keyboard dan input
@@ -650,6 +656,85 @@ Semua jalur tetap menghasilkan `BOOTOK` dengan PIC dimask dan tanpa interrupt.
    dalamnya, sehingga laju terbaca 80–100 Hz karena kuantisasi fase. Jendela
    diperpanjang ke 500 ms; hasilnya stabil 98–100 Hz.
 
+## N7.5d: IRQ1 keyboard
+
+### Alur
+
+```
+keyboard -> i8042 output buffer (0x60)
+         -> IRQ1 -> I/O APIC GSI 1 (redirection 1)
+         -> LAPIC vector 0x31 -> IDT -> isr_stub_irq1
+         -> irq_dispatch -> input_irq1_handler
+         -> baca 0x60 -> kb_decode -> kbq_push -> EOI LAPIC
+         -> shell_task: input_get (critical section) -> linein
+```
+
+`interrupt_dispatch()` dipindahkan dari `timer_hw.c` ke `irq_dispatch.c`
+netral. Setiap modul mendaftar lewat `irq_attach(vector, handler)`; handler
+memegang EOI-nya sendiri sehingga tidak ada EOI ganda. Spurious `0xFF`
+dihitung tanpa EOI, vektor tanpa handler menjadi stray yang di-EOI sekali.
+
+### Urutan aktivasi
+
+1. `input_init()` N6: controller, scancode set, queue, decoder, scanning
+2. timer LAPIC berjalan (IF=1, jalur EOI siap)
+3. `idt_set_handler(0x31, isr_stub_irq1)` + `irq_attach`
+4. redirection entry GSI 1 diprogram **masked**, diverifikasi readback
+5. i8042: bit IRQ1 diset, bit IRQ12 dipaksa 0, readback diverifikasi
+6. `ps2_flush()`
+7. mode input menjadi interrupt → **polling berhenti**
+8. redirection entry di-**unmask** (langkah terakhir), diverifikasi ulang
+
+Kegagalan pada langkah mana pun: IRQ1 dimatikan lagi di i8042, redirection
+entry tetap masked, mode kembali polling.
+
+### ISR
+
+Budget 16 byte, tanpa loop tak terbatas, tanpa heap/log. Setiap byte dibaca
+dari `0x60` **sebelum** EOI. Data aux (bit 5 status) dibaca lalu dibuang agar
+tidak menyumbat output buffer; IRQ12 tetap tidak diaktifkan.
+
+Buffer output i8042 hanya menampung satu byte, jadi budget 16 praktis tidak
+pernah habis. Kalau terjadi juga, dihitung sebagai `input_overrun` dan **tidak**
+di-loop terus: interrupt edge tidak dijamin datang lagi untuk byte tertinggal.
+
+### Sinkronisasi
+
+`input_get()` masuk critical section yang menyimpan RFLAGS lalu `cli`, dan
+memulihkannya dengan nilai itu — bukan `sti` buta. Self-test saat aktivasi
+memverifikasi dua kasus: IF semula 1 kembali 1, IF semula 0 tetap 0.
+
+Decoder dan port `0x60` hanya disentuh produsen aktif: ISR dalam mode
+interrupt, kernel dalam mode polling. Kedua mode tidak pernah bersamaan.
+
+### Hasil
+
+```
+mode = interrupt (IRQ1 -> vektor 0x31, GSI 1, redirection 1)
+i8042_irq1 = 1     i8042_irq12 = 0     input_irq_lock_ok = 1
+```
+
+Sesi keyboard nyata (QMP `send-key`, 230+ tombol):
+
+```
+input_mode = interrupt      input_irq_count = 462
+input_irq_eoi = 462         input_irq_matches = 1
+input_mouse_dropped = 0     input_overrun = 0
+timer_ticks = 1353
+```
+
+Timer tetap berjalan selama sesi keyboard, EOI cocok satu-satu dengan
+interrupt, dan tidak ada byte yang tertinggal.
+
+### Temuan penting
+
+**Respons perintah i8042 berbagi output buffer dengan scancode.** Setelah
+IRQ1 di-unmask, membaca configuration byte (`0x20`) memicu IRQ1 dan byte
+responsnya direbut ISR — pembacaan di kernel gagal. Karena itu seluruh
+readback controller dilakukan **selagi redirection entry masih dimask**, dan
+hasilnya di-cache untuk ditampilkan. Ini juga alasan urutan aktivasi
+menempatkan unmask di langkah terakhir.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -684,7 +769,8 @@ Semua jalur tetap menghasilkan `BOOTOK` dengan PIC dimask dan tanpa interrupt.
 17. **MMIO APIC dipetakan pada jendela identitas**, bukan VA khusus, supaya
     tidak ada alias dengan cache type berbeda. Ini bergantung pada identity
     0–8 GiB yang masih dipertahankan.
-18. **IRQ1 belum aktif**; input masih polling seperti N6.
+18. **IRQ1 aktif** sejak N7.5d; polling hanya dipakai bila IRQ1 gagal
+    diaktifkan atau PS/2 tidak tersedia.
 19. **Interrupt global kini aktif** sejak N7.5c. Hanya vektor timer (0x40) yang
     di-unmask; PIC dan seluruh redirection I/O APIC tetap dimask.
 20. **Tick bukan waktu dinding.** Tick counter 100 Hz tidak dikoreksi NTP/RTC,
@@ -706,7 +792,6 @@ Semua jalur tetap menghasilkan `BOOTOK` dengan PIC dimask dan tanpa interrupt.
 `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
 *font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
 
-## Langkah berikutnya (N7.5d)
+## Langkah berikutnya
 
-IRQ1 keyboard: memindahkan input dari polling ke interrupt, mempertahankan
-decoder dan queue N6, dengan EOI yang benar dan tanpa pekerjaan berat di ISR.
+Menunggu review N7.5d. Belum ada milestone berikutnya yang dimulai.

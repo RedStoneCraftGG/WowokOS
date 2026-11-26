@@ -274,6 +274,75 @@ int apic_ioapic_recheck(const apic_state_t *st, uint32_t *masked_out, uint32_t *
     return 1;
 }
 
+int apic_ioapic_route(apic_state_t *st, int ioapic_index, uint32_t redir_index,
+                      uint32_t vector, int polarity, int trigger, int unmask)
+{
+    if (st == 0 || ioapic_index < 0 || ioapic_index >= st->ioapic_count)
+        return 0;
+
+    ioapic_state_t *io_st = &st->ioapic[ioapic_index];
+    if (!io_st->mmio_mapped || redir_index >= io_st->redir_count)
+        return 0;
+
+    volatile uint32_t *base = (volatile uint32_t *)(uintptr_t)io_st->mmio_va;
+    uint8_t lo_idx = (uint8_t)(WOS_IOAPIC_REG_REDTBL + redir_index * 2);
+    uint8_t hi_idx = (uint8_t)(lo_idx + 1);
+
+    uint32_t dest = (uint32_t)st->lapic.apic_id;
+    uint32_t lo_masked = ioapic_redir_low(vector, polarity, trigger, 1);
+    uint32_t hi = ioapic_redir_high(dest);
+
+    /* 1. Mask dulu sebelum mengubah konfigurasi apa pun. */
+    base[0] = lo_idx;
+    base[4] = lo_masked;
+
+    /* 2. Destination lebih dulu, baru konfigurasi; keduanya masih masked. */
+    base[0] = hi_idx;
+    base[4] = hi;
+    base[0] = lo_idx;
+    base[4] = lo_masked;
+
+    /* 3. Verifikasi keadaan masked sebelum di-unmask. */
+    base[0] = lo_idx;
+    uint32_t rb_lo = base[4];
+    base[0] = hi_idx;
+    uint32_t rb_hi = base[4];
+    if ((rb_lo & WOS_IOAPIC_REDIR_MASK) == 0 || (rb_hi & 0xFF000000u) != hi)
+        return 0;
+
+    if (!unmask)
+        return (rb_lo & 0xFFu) == (vector & 0xFFu);
+
+    /* 4. Unmask paling akhir, lalu verifikasi seluruh field. */
+    uint32_t lo = ioapic_redir_low(vector, polarity, trigger, 0);
+    base[0] = lo_idx;
+    base[4] = lo;
+    base[0] = lo_idx;
+    rb_lo = base[4];
+    base[0] = hi_idx;
+    rb_hi = base[4];
+
+    uint32_t want_pol = (polarity == WOS_MADT_POLARITY_LOW) ? (1u << 13) : 0;
+    uint32_t want_trig = (trigger == WOS_MADT_TRIGGER_LEVEL) ? (1u << 15) : 0;
+
+    if ((rb_lo & 0xFFu) != (vector & 0xFFu))
+        return 0;
+    if (rb_lo & WOS_IOAPIC_REDIR_MASK)
+        return 0;
+    if ((rb_lo & (1u << 13)) != want_pol)
+        return 0;
+    if ((rb_lo & (1u << 15)) != want_trig)
+        return 0;
+    if ((rb_lo & 0x0700u) != 0) /* delivery mode fixed */
+        return 0;
+    if ((rb_lo & 0x0800u) != 0) /* destination mode physical */
+        return 0;
+    if (((rb_hi >> 24) & 0xFFu) != (dest & 0xFFu))
+        return 0;
+
+    return 1;
+}
+
 void apic_dump(const apic_state_t *st)
 {
     kputs("\n-- apic --\n");

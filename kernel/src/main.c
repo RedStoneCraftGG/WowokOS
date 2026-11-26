@@ -24,6 +24,7 @@
 #include "wos/mem.h"
 #include "wos/vmm.h"
 #include "wos/panic.h"
+#include "wos/ps2.h"
 #include "wos/shell.h"
 #include "wos/terminal.h"
 #include "wos/timer.h"
@@ -187,12 +188,26 @@ static void dump_input(int ready, int timer_running)
         kputdec(input_scancode_set());
     else
         kputs("-");
-    kputs("\n  mode = polling (IRQ1 nonaktif, ");
-    if (timer_running)
-        kputs("LAPIC timer aktif, IF=1)");
-    else
-        kputs("IF=0)");
+    kputs("\n  mode = ");
+    if (input_mode() == WOS_INPUT_MODE_IRQ) {
+        kputs("interrupt (IRQ1 -> vektor ");
+        kputhex(input_irq_vector());
+        kputs(", GSI 1, redirection 1)");
+    } else {
+        kputs("polling (IRQ1 nonaktif, ");
+        if (timer_running)
+            kputs("LAPIC timer aktif, IF=1)");
+        else
+            kputs("IF=0)");
+    }
     kputs("\n");
+
+    int irq1 = 0, irq12 = 0;
+    if (input_irq_bits(&irq1, &irq12)) {
+        kprintf_kv("i8042_irq1", irq1 ? 1 : 0);
+        kprintf_kv("i8042_irq12", irq12 ? 1 : 0);
+    }
+    kprintf_kv("input_irq_lock_ok", input_lock_ok() ? 1 : 0);
 }
 
 static void dump_console(void)
@@ -389,12 +404,16 @@ void kernel_main(const wos_bootinfo_t *bi)
     __asm__ volatile("ud2" ::: "memory");
 #endif
 
-    /* --- N6: keyboard dan input (polling, IRQ1 tetap nonaktif) --- */
+    /* --- N6 / N7.5d: keyboard, IRQ1 bila seluruh jalur siap --- */
     int kb_ok = input_init();
-    if (kb_ok)
-        klog(WOS_LOG_INFO, "keyboard PS/2 siap; input lewat polling");
-    else
+    if (kb_ok) {
+        if (input_irq1_activate(&g_apic, &g_apic.routing))
+            klog(WOS_LOG_INFO, "keyboard IRQ1 aktif; polling dihentikan");
+        else
+            klog(WOS_LOG_WARN, "IRQ1 tidak dapat diaktifkan; input tetap polling");
+    } else {
         klog(WOS_LOG_WARN, "keyboard tidak tersedia; input dinonaktifkan");
+    }
     dump_input(kb_ok, timer_ok);
     shell_init(bi, &g_cpu);
 

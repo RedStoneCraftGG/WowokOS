@@ -20,6 +20,23 @@ static inline void io_wait(void)
     outb(0x80, 0);
 }
 
+/*
+ * Critical section singkat: simpan RFLAGS lalu matikan interrupt. Pemulihan
+ * memakai nilai yang disimpan, bukan `sti` buta — kalau pemanggil berjalan
+ * dengan IF=0, IF tetap 0 setelahnya.
+ */
+static inline uint64_t irq_save(void)
+{
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static inline void irq_restore(uint64_t flags)
+{
+    __asm__ volatile("pushq %0; popfq" ::"r"(flags) : "memory", "cc");
+}
+
 static inline __attribute__((noreturn)) void cpu_halt_forever(void)
 {
     for (;;) {

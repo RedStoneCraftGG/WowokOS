@@ -255,3 +255,21 @@ uint32_t ioapic_count_masked(const ioapic_state_t *st, const ioapic_io_t *io)
     }
     return masked;
 }
+
+uint32_t ioapic_redir_low(uint32_t vector, int polarity, int trigger, int masked)
+{
+    uint32_t v = vector & 0xFFu;
+    /* Bit 8..10 (delivery mode) dan 11 (dest mode) tetap 0: fixed, physical. */
+    if (polarity == WOS_MADT_POLARITY_LOW)
+        v |= (1u << 13);
+    if (trigger == WOS_MADT_TRIGGER_LEVEL)
+        v |= (1u << 15);
+    if (masked)
+        v |= WOS_IOAPIC_REDIR_MASK;
+    return v;
+}
+
+uint32_t ioapic_redir_high(uint32_t dest_apic_id)
+{
+    return (dest_apic_id & 0xFFu) << 24;
+}
