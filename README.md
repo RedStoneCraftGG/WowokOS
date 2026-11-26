@@ -188,10 +188,12 @@ Toolchain: `llvm-mingw` (clang 18 + lld) di `../.toolchain`.
 | xAPIC, bukan x2APIC | `apic_platform_check()` menolak x2APIC secara eksplisit |
 | APIC ID divalidasi | register MMIO vs CPUID.1:EBX[31:24] vs MADT |
 | MMIO PAT-selected UC tanpa alias | halaman 2 MiB dipecah; hanya halaman APIC jadi PCD\|PWT |
-| Redirection entry dimask | 24/24 diverifikasi dengan readback |
+| Redirection entry dimask saat init | 24/24 diverifikasi dengan readback (N7.5b) |
 | Konflik routing ditolak | GSI/vektor duplikat ditandai, tidak "diperbaiki" |
 | Kalibrasi timer tanpa asumsi | PIT 8254 sebagai referensi, dua jendela harus sepakat |
-| Hanya timer yang di-unmask | LVT lain, PIC, dan 24 redirection entry tetap dimask |
+| Sumber interrupt yang aktif | LAPIC timer (LVT) + I/O APIC entry 1 (IRQ1); sisanya masked |
+| PIC tetap dimask | `IMR=0xFF` dibaca ulang setelah IRQ1 aktif |
+| IRQ12 / entry 12 masked | bit IRQ12 dipaksa 0; redirection 12 tidak pernah ditulis |
 | EOI per interrupt | `timer_eoi_matches` + hitungan EOI di build trace |
 | Stray tidak mematikan kernel | stub generik menghitung, EOI, lalu kembali |
 | IRQ1 interrupt-driven | i8042 bit IRQ1 + redirection GSI 1, polling berhenti |
@@ -605,6 +607,10 @@ timer_bad_frames = 0      timer_pic_masked = 1
 timer_ioapic_masked = 24  timer_ioapic_total = 24
 ```
 
+`timer_ioapic_masked = 24` adalah **snapshot sebelum IRQ1 diaktifkan**: dump ini
+dicetak di `timer_init`, sebelum N7.5d membuka entry 1. Setelah N7.5d, keadaan
+akhirnya 1 entry unmasked dan 23 masked (lihat bagian N7.5d).
+
 Build `-DWOS_TIMER_TRACE` menambahkan angka yang memang berubah antar-run:
 
 ```
@@ -714,6 +720,21 @@ mode = interrupt (IRQ1 -> vektor 0x31, GSI 1, redirection 1)
 i8042_irq1 = 1     i8042_irq12 = 0     input_irq_lock_ok = 1
 ```
 
+Keadaan mask setelah aktivasi IRQ1:
+
+| Sumber | Status |
+|---|---|
+| LAPIC timer, LVT entry timer (vektor 0x40) | aktif (unmasked) |
+| I/O APIC redirection 1 — IRQ1, GSI 1 | **unmasked** |
+| I/O APIC redirection 0, 2–23 | masked |
+| I/O APIC redirection 12 — IRQ12 | masked |
+| LVT LAPIC lain (thermal, perf, LINT0/1, error) | masked |
+| PIC master dan slave | `IMR = 0xFF` |
+
+Entry 1 dibuka lewat `apic_ioapic_route(..., unmask=1)`, yang membaca ulang
+entry dan menolak bila bit mask masih set atau field lain tidak sesuai. 23
+entry lain tidak pernah ditulis setelah `ioapic_init` memask semuanya.
+
 Sesi keyboard nyata (QMP `send-key`, 230+ tombol):
 
 ```
@@ -771,8 +792,9 @@ menempatkan unmask di langkah terakhir.
     0–8 GiB yang masih dipertahankan.
 18. **IRQ1 aktif** sejak N7.5d; polling hanya dipakai bila IRQ1 gagal
     diaktifkan atau PS/2 tidak tersedia.
-19. **Interrupt global kini aktif** sejak N7.5c. Hanya vektor timer (0x40) yang
-    di-unmask; PIC dan seluruh redirection I/O APIC tetap dimask.
+19. **Interrupt global aktif sejak N7.5c.** Dua sumber di-unmask: LAPIC timer
+    (vektor `0x40`) dan I/O APIC redirection entry 1 (IRQ1, vektor `0x31`).
+    Entry 0 dan 2–23 tetap masked, PIC `IMR=0xFF`.
 20. **Tick bukan waktu dinding.** Tick counter 100 Hz tidak dikoreksi NTP/RTC,
     tidak menghitung waktu saat interrupt mati, dan belum dipakai untuk
     preemption. Tidak ada scheduler.

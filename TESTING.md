@@ -944,8 +944,14 @@ ok 447 lulus, 0 gagal (APIC/routing)   ← +14 encoding redirection
   mode = interrupt (IRQ1 -> vektor 0x0000000000000031, GSI 1, redirection 1)
   i8042_irq1 = 1      i8042_irq12 = 0      input_irq_lock_ok = 1
   irq_pic1_imr = 0xff irq_pic2_imr = 0xff
-  timer_ioapic_masked = 24   timer_ioapic_total = 24
+  timer_ioapic_masked = 24   timer_ioapic_total = 24   ← snapshot sebelum IRQ1
 ```
+
+`timer_ioapic_masked = 24` berasal dari `timer_dump()` yang berjalan **sebelum**
+`input_irq1_activate()`. Setelah aktivasi, keadaan sebenarnya: entry 1
+unmasked, 23 entry lain masked, entry 12 (IRQ12) masked, PIC `IMR=0xFF`.
+Entry 1 dibuka dengan `apic_ioapic_route(..., unmask=1)` yang memverifikasi
+readback (bit mask harus 0, vektor/polarity/trigger/destination harus cocok).
 
 Sesi keyboard nyata (QMP `send-key`, seluruh skenario N6 + perintah `irq`):
 
