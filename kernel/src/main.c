@@ -175,7 +175,7 @@ static void dump_madt(const madt_info_t *m)
     }
 }
 
-static void dump_input(int ready)
+static void dump_input(int ready, int timer_running)
 {
     kputs("\n-- input --\n");
     kputs("  controller_i8042 = ");
@@ -187,7 +187,12 @@ static void dump_input(int ready)
         kputdec(input_scancode_set());
     else
         kputs("-");
-    kputs("\n  mode = polling (IRQ1 nonaktif, tidak ada STI)\n");
+    kputs("\n  mode = polling (IRQ1 nonaktif, ");
+    if (timer_running)
+        kputs("LAPIC timer aktif, IF=1)");
+    else
+        kputs("IF=0)");
+    kputs("\n");
 }
 
 static void dump_console(void)
@@ -390,7 +395,7 @@ void kernel_main(const wos_bootinfo_t *bi)
         klog(WOS_LOG_INFO, "keyboard PS/2 siap; input lewat polling");
     else
         klog(WOS_LOG_WARN, "keyboard tidak tersedia; input dinonaktifkan");
-    dump_input(kb_ok);
+    dump_input(kb_ok, timer_ok);
     shell_init(bi, &g_cpu);
 
     kputs("\n-- handoff --\n");

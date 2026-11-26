@@ -45,6 +45,7 @@ typedef struct {
     int calibrated;
     int ready;
     int verified;
+    int rate_ok; /* laju terukur dalam +-15% target; diagnostik, bukan gerbang */
     int failed;
     int failure;
 
@@ -55,6 +56,8 @@ typedef struct {
     uint64_t measured_hz;
     uint64_t cal_counts[2];  /* diagnostik: count pada jendela 20/40 ms */
     uint64_t verify_delta;   /* diagnostik: tick selama jendela verifikasi */
+    uint8_t port61_before;   /* audit: keadaan port 0x61 sebelum kalibrasi */
+    uint8_t port61_after;    /* audit: keadaan port 0x61 sesudahnya */
 
     uint64_t ticks;
     uint64_t irqs;

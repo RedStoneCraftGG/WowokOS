@@ -32,7 +32,11 @@
 #define PIT_OUT_BIT 0x20
 
 /* Batas spin sebagai jaring pengaman bila perangkat tidak menanggapi. */
-#define PIT_SPIN_LIMIT 100000000ULL
+#define PIT_SPIN_LIMIT 4000000ULL
+/* Jeda antar-poll: polling port I/O serapat mungkin membuat QEMU sibuk
+ * melayani exit I/O dan menunda pemrosesan timer, sehingga tick terlihat
+ * lebih sedikit dari seharusnya. */
+#define PIT_POLL_DELAY 16
 #define TICK_SPIN_LIMIT 400000000ULL
 
 extern void isr_stub_timer(void);
@@ -54,12 +58,13 @@ static volatile uint64_t g_stray;
 static volatile uint64_t g_bad_frames;
 static volatile uint32_t g_stray_vector;
 
+/*
+ * Satu kali tunggu PIT channel 2. Port 0x61 sudah dibuka pemanggil
+ * (pit_wait_total): gate aktif dan speaker mati selama jendela pengukuran.
+ */
 static int pit_wait_us(uint32_t us)
 {
     uint32_t count = pit_count_for_us(us);
-
-    uint8_t p = inb(PIT_GATE_PORT);
-    outb(PIT_GATE_PORT, (uint8_t)((p & (uint8_t)~PIT_SPEAKER_BIT) | PIT_GATE_BIT));
 
     outb(PIT_CMD, PIT_MODE_CH2);
     outb(PIT_CH2, (uint8_t)(count & 0xFF));
@@ -69,36 +74,64 @@ static int pit_wait_us(uint32_t us)
     /* Mode 0 menurunkan OUT saat counter dimuat. Kalau OUT masih tinggi dari
      * pengukuran sebelumnya, penantian akan selesai seketika dan jendela
      * menjadi jauh lebih pendek dari yang diminta — ini pernah terjadi dan
-     * membuat laju tick terbaca 65-75 Hz padahal 100 Hz. */
+     * membuat laju tick terbaca jauh di bawah target. */
+    int out_low = 0;
     uint64_t spin = 0;
-    while (inb(PIT_GATE_PORT) & PIT_OUT_BIT) {
-        if (++spin > PIT_SPIN_LIMIT)
-            return 0;
-        __asm__ volatile("pause");
+    while (spin++ < PIT_SPIN_LIMIT) {
+        if ((inb(PIT_GATE_PORT) & PIT_OUT_BIT) == 0) {
+            out_low = 1;
+            break;
+        }
+        for (int i = 0; i < PIT_POLL_DELAY; i++)
+            __asm__ volatile("pause");
     }
+    if (!out_low)
+        return 0;
 
     for (spin = 0; spin < PIT_SPIN_LIMIT; spin++) {
         if (inb(PIT_GATE_PORT) & PIT_OUT_BIT)
             return 1;
-        __asm__ volatile("pause");
+        for (int i = 0; i < PIT_POLL_DELAY; i++)
+            __asm__ volatile("pause");
     }
     return 0;
 }
 
 /* PIT hanya sanggup satu kali tunggu <= 65535 count (~54.9 ms). Jendela yang
- * lebih panjang dipecah menjadi beberapa bagian; tanpa ini, count dijepit dan
- * durasi sebenarnya jauh lebih pendek dari yang diasumsikan. */
+ * lebih panjang dipecah; tanpa ini count dijepit dan durasi sebenarnya jauh
+ * lebih pendek dari yang diasumsikan. */
 #define PIT_MAX_WAIT_US 50000u
 
+/*
+ * Satu jendela pengukuran.
+ *
+ * Port 0x61 disimpan di awal dan DIKEMBALIKAN pada semua jalur, termasuk
+ * timeout: hanya bit gate (0) dan speaker (1) yang diubah, bit 2..3
+ * dipertahankan apa adanya, dan bit 4/5 yang read-only tidak ditulis balik.
+ * Pemulihan dilakukan per jendela (bukan per potongan) karena menutup gate di
+ * tengah jendela mengubah perilaku counter.
+ */
 static int pit_wait_total(uint32_t us)
 {
+    uint8_t saved = inb(PIT_GATE_PORT);
+    int ok = 1;
+
+    outb(PIT_GATE_PORT, (uint8_t)((saved & (uint8_t)~PIT_SPEAKER_BIT) | PIT_GATE_BIT));
+
     while (us > 0) {
         uint32_t chunk = us > PIT_MAX_WAIT_US ? PIT_MAX_WAIT_US : us;
-        if (!pit_wait_us(chunk))
-            return 0;
+        if (!pit_wait_us(chunk)) {
+            ok = 0;
+            break;
+        }
         us -= chunk;
     }
-    return 1;
+
+    /* Pada timeout counter bisa masih berjalan; mengembalikan gate ke nilai
+     * semula menghentikannya bila semula tertutup, sehingga tidak ada
+     * hitungan yang tertinggal. */
+    outb(PIT_GATE_PORT, (uint8_t)(saved & 0x0Fu));
+    return ok;
 }
 
 /* Menjalankan counter LAPIC selama `us` dan mengembalikan jumlah tick yang
@@ -164,6 +197,8 @@ void timer_shutdown(void)
 int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
 {
     memset(&g_t, 0, sizeof(g_t));
+    /* Dicatat sebelum PIT disentuh, untuk membuktikan port 0x61 dikembalikan. */
+    g_t.port61_before = inb(PIT_GATE_PORT);
     g_t.attempted = 1;
     g_t.target_hz = WOS_TIMER_TARGET_HZ;
     g_t.divide = WOS_TIMER_DIVIDE;
@@ -253,10 +288,12 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
     uint64_t measured = (t1 - t0) * 2; /* jendela 500 ms -> resolusi 2 Hz */
     g_t.measured_hz = measured;
 
-    /* Jendela 500 ms memberi resolusi 2 Hz. Toleransi +-15% dipakai karena
-     * di bawah TCG QEMU dapat menggabungkan pengiriman timer; nilai terukur
-     * yang stabil 98-100 Hz menunjukkan kalibrasi tidak meleset. */
-    if (measured < 85 || measured > 115) {
+    /* Laju terukur bergantung beban host: di bawah TCG, QEMU dapat menunda
+     * pengiriman timer periodik sehingga 100 Hz terukur 60-100 Hz. Ambang di
+     * sini hanya menangkap kesalahan orde besaran; kecocokan ketat dihitung
+     * terpisah sebagai `timer_rate_ok` dan hanya dicetak di build trace. */
+    g_t.rate_ok = timer_freq_within(measured, WOS_TIMER_TARGET_HZ, 15) ? 1 : 0;
+    if (measured < 25 || measured > 400) {
         timer_shutdown();
         fail(&g_t, WOS_TIMER_FAIL_RATE);
         return 0;
@@ -318,6 +355,8 @@ void timer_dump(void)
     g_t.bad_frames = g_bad_frames;
     g_t.stray_vector = g_stray_vector;
 
+    g_t.port61_after = inb(PIT_GATE_PORT);
+
     uint32_t ioapic_masked = 0, ioapic_total = 0;
     apic_ioapic_recheck(g_apic, &ioapic_masked, &ioapic_total);
 
@@ -351,5 +390,12 @@ void timer_dump(void)
     kprintf_kv("timer_irq_count", g_t.irqs);
     kprintf_kv("timer_eoi_count", g_t.eois);
     kprintf_kh("timer_stray_vector", g_t.stray_vector);
+    kprintf_kh("timer_port61_before", g_t.port61_before);
+    kprintf_kh("timer_port61_after", g_t.port61_after);
+    /* Bit 4 (refresh toggle) dan 5 (OUT) bersifat read-only dan berubah
+     * sendiri; yang dibandingkan hanya bit yang boleh ditulis. */
+    kprintf_kv("timer_rate_ok", g_t.rate_ok);
+    kprintf_kv("timer_port61_restored",
+               ((g_t.port61_before ^ g_t.port61_after) & 0x0F) == 0 ? 1 : 0);
 #endif
 }

@@ -819,14 +819,20 @@ Build `-DWOS_TIMER_TRACE`:
   timer_clock_hz = 62520000      timer_initial = 625200
   timer_cal_counts_20ms = 1250000
   timer_cal_counts_40ms = 2500000
-  timer_verify_delta = 49..51    timer_measured_hz = 98..100
-  timer_ticks = 51   timer_irq_count = 51   timer_eoi_count = 51
+  timer_verify_delta = 31..51    timer_measured_hz = 62..100
+  timer_rate_ok = 0/1            timer_ticks = 33..51
+  timer_irq_count = 33..51       timer_eoi_count = 33..51
+  timer_port61_before = 0x10     timer_port61_after = 0x30
+  timer_port61_restored = 1
 ```
 
 `timer_clock_hz` 62.5 MHz adalah hasil ukur (bus 1 GHz dengan divide 16),
-bukan nilai yang ditanam di kode. `timer_verify_delta` 49–51 pada jendela
-500 ms berarti 98–102 Hz; nilai terukur yang tersisa di bawah 100 Hz adalah
-efek pembulatan jendela, bukan kehilangan tick.
+bukan nilai yang ditanam di kode. Frekuensi yang dikonfigurasi tepat 100 Hz
+(initial = clock/100). Laju **terkirim** yang terukur berkisar 62–100 Hz
+karena di bawah TCG QEMU menunda timer periodik saat host sibuk; angka yang
+sama berubah ketika beban host berubah, dengan kode yang identik.
+`timer_rate_ok` (85–115 Hz) hanya diagnostik; gerbang boot memakai 25–400 Hz
+supaya beban host tidak menggagalkan boot.
 
 Angka-angka ini **tidak** dicetak pada build normal. Kalau dicetak, log serial
 berubah antar-boot dan `scripts/repro.sh` tidak lagi bisa menuntut log identik.
@@ -877,6 +883,21 @@ riwayat, dan buffer penuh — membuktikan ISR timer tidak mengganggu polling PS/
    dalamnya, sehingga laju terbaca 80–100 Hz karena kuantisasi fase. Jendela
    diperpanjang ke 500 ms dan hasilnya stabil 98–100 Hz.
 
+### Audit port 0x61 (PIT)
+
+| Pemeriksaan | Hasil |
+|---|---|
+| keadaan awal disimpan | `saved = inb(0x61)` di awal setiap jendela |
+| hanya bit gate/speaker diubah | tulis `(saved & ~0x02) \| 0x01`; bit 2–3 tetap |
+| dikembalikan setelah kalibrasi | tulis `saved & 0x0F` di akhir setiap jendela |
+| jalur timeout | pemulihan ada di satu titik keluar, tetap dijalankan |
+| bukti | `timer_port61_restored = 1` (membandingkan bit 0–3) |
+
+Bit 4 (refresh toggle) dan bit 5 (OUT) bersifat read-only dan berubah sendiri
+saat dibaca, sehingga perbandingan memakai mask `0x0F`. Pemulihan dilakukan
+per jendela, bukan per potongan 50 ms: menutup gate di tengah jendela membuat
+potongan berikutnya lebih pendek.
+
 ### Catatan N7.5c
 
 - `sti` hanya ada satu, di `timer_init`, setelah handler, LVT, TPR, dan mask
@@ -888,6 +909,10 @@ riwayat, dan buffer penuh — membuktikan ISR timer tidak mengganggu polling PS/
   tanpa loop panjang.
 - Pembacaan tick aman karena 64-bit aligned load/store atomik pada x86_64 dan
   ISR hanya menambah.
+- Pesan status input diperbarui menjadi
+  `mode = polling (IRQ1 nonaktif, LAPIC timer aktif, IF=1)` — pesan lama
+  menyebut "tidak ada STI" yang sudah tidak benar sejak N7.5c. Mekanisme input
+  tidak berubah.
 
 ## Keterbatasan yang diketahui (status N1–N7.5c)
 

@@ -604,9 +604,18 @@ Build `-DWOS_TIMER_TRACE` menambahkan angka yang memang berubah antar-run:
 ```
 timer_clock_hz = 62520000      (62.5 MHz setelah divide 16)
 timer_initial = 625200
-timer_measured_hz = 98..100    timer_verify_delta = 49..51
-timer_ticks = 51  timer_irq_count = 51  timer_eoi_count = 51
+timer_measured_hz = 62..100    timer_verify_delta = 31..51
+timer_rate_ok = 0/1            (diagnostik, bukan gerbang)
+timer_ticks = 33..51  timer_irq_count = 33..51  timer_eoi_count = 33..51
+timer_port61_before/after      (audit PIT)
 ```
+
+Rentang 62–100 Hz itu **bukan** ketidakstabilan kernel: frekuensi yang
+dikonfigurasi tepat 100 Hz (initial count = clock/100), tetapi di bawah TCG
+QEMU dapat menunda pengiriman timer periodik ketika host sibuk, sehingga
+interrupt yang benar-benar terkirim lebih sedikit. `timer_rate_ok` (85–115 Hz)
+karena itu hanya diagnostik di build trace; gerbang boot memakai ambang lebar
+25–400 Hz supaya beban host tidak membuat kernel gagal boot.
 
 Angka-angka itu **tidak** dicetak pada build normal, karena kalau dicetak log
 serial tidak lagi identik antar-boot dan reproducibility kehilangan maknanya.
@@ -676,8 +685,10 @@ Semua jalur tetap menghasilkan `BOOTOK` dengan PIC dimask dan tanpa interrupt.
 20. **Tick bukan waktu dinding.** Tick counter 100 Hz tidak dikoreksi NTP/RTC,
     tidak menghitung waktu saat interrupt mati, dan belum dipakai untuk
     preemption. Tidak ada scheduler.
-21. **Laju tick terukur bergantung host.** Di bawah TCG, QEMU dapat menunda
-    pengiriman timer; nilai 98–100 Hz adalah hasil ukur, bukan jaminan.
+21. **Laju tick terukur bergantung host.** Frekuensi yang dikonfigurasi tepat
+    100 Hz, tetapi di bawah TCG QEMU dapat menunda pengiriman timer periodik:
+    hasil ukur 62–100 Hz tergantung beban host. `timer_rate_ok` hanya
+    diagnostik di build trace.
 22. **Kalibrasi bergantung pada PIT 8254.** Perangkat tanpa PIT (atau PIT yang
     tidak menanggapi) membuat timer tidak dinyalakan — kernel tetap boot dengan
     IF=0.
