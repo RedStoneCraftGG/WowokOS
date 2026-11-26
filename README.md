@@ -629,7 +629,12 @@ serial tidak lagi identik antar-boot dan reproducibility kehilangan maknanya.
 | Kalibrasi tidak konsisten | `timer_failure = 3`, IF=0 |
 | Initial count nol | `timer_failure = 5`, IF=0 |
 | Tidak ada tick setelah STI | `timer_failure = 6`, timer dimask lagi, IF=0 |
-| Laju di luar 85–115 Hz | `timer_failure = 7`, timer dimask lagi, IF=0 |
+| Laju di luar 25–400 Hz | `timer_failure = 7`, timer dimask lagi, IF=0 |
+
+Laju 85–115 Hz **bukan** gerbang boot: nilai itu hanya `timer_rate_ok` yang
+dicetak di build trace. Laju terukur 62–100 Hz di QEMU TCG tetap dianggap sehat
+dan timer terus berjalan; ambang 25–400 Hz hanya menangkap kesalahan orde
+besaran. Tidak ada jalur yang mematikan timer karena host sedang sibuk.
 
 Semua jalur tetap menghasilkan `BOOTOK` dengan PIC dimask dan tanpa interrupt.
 

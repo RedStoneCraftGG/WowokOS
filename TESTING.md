@@ -849,6 +849,11 @@ lewat build trace.
 | `WOS_FAULT_APIC_MMIO` | 0 | 1 | 0 | 33 | ya |
 | `WOS_FAULT_PAT_NONUC` | 0 | 1 | 0 | 33 | ya |
 
+Gerbang laju memakai **25–400 Hz**; di luar itu `timer_failure = 7` dan timer
+dimask lagi. Kecocokan ketat 85–115 Hz hanya `timer_rate_ok` di build trace,
+bukan gerbang — laju terukur 62–100 Hz di QEMU TCG tetap sehat dan timer terus
+berjalan.
+
 ### Exception setelah IF=1
 
 `-DWOS_FAULT_AFTER_TIMER` memicu `ud2` setelah timer berjalan:
