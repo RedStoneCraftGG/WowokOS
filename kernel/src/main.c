@@ -327,6 +327,12 @@ static void dump_task(void)
     kprintf_kv("task_selftest_reaped", rt.reaped);
     kprintf_kv("task_selftest_id_changed", rt.id_changed ? 1 : 0);
     kprintf_kv("task_selftest_callee_saved", rt.callee_saved_ok ? 1 : 0);
+    kprintf_kv("task_selftest_task_if", rt.task_if_enabled ? 1 : 0);
+    kprintf_kv("task_selftest_boot_if", rt.bootstrap_if_after ? 1 : 0);
+    kprintf_kv("task_switch_count", rt.switches);
+    kprintf_kv("task_switch_violations", rt.switch_violations);
+    kprintf_kh("task_switch_trampoline_rsp", rt.trampoline_rsp);
+    kprintf_kh("task_switch_entry_rsp", rt.entry_call_rsp);
     kprintf_kh("task_selftest_stack_addr", rt.task_stack_addr);
     kprintf_kh("task_selftest_boot_addr", rt.boot_stack_addr);
 }
@@ -716,6 +722,12 @@ void kernel_main(const wos_bootinfo_t *bi)
 
 #if defined(WOS_FAULT_UD) || defined(WOS_FAULT_GP) || defined(WOS_FAULT_PF)
     fault_selftest();
+#endif
+
+#ifdef WOS_FAULT_TASK_EXIT_BOOT
+    /* V06: task_exit() dari bootstrap harus ditolak dengan panic yang jelas,
+     * bukan crash. Hanya ada di build fault injection. */
+    task_exit();
 #endif
 
     /* Milestone boot baru ditandai setelah semua inisialisasi selesai.

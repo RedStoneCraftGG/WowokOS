@@ -1195,28 +1195,46 @@ berikutnya, round-robin, yield, atau preemption.
 `kernel/src/task_switch.S`:
 
 ```asm
-task_switch:                 ; rdi = from, rsi = to
+task_switch:                      ; rdi = from, rsi = to
+    cli                           ; 1. interrupt mati selama switch
+    movl $1, task_switch_guard(%rip)
     mov %r15, 0(%rdi) ... mov %rbp, 40(%rdi)
     mov %rsp, 48(%rdi)
-    lea .Lresume(%rip), %rax ; rip = titik lanjut
-    mov %rax, 56(%rdi)
-    pushfq ; popq %rax
-    mov %rax, 64(%rdi)       ; rflags
-    movq $0, 72(%rdi)        ; rdi caller-saved
+    lea .Lresume(%rip), %rax ; mov %rax, 56(%rdi)
+    pushfq ; popq %rax ; mov %rax, 64(%rdi)
+    movq $0, 72(%rdi)             ; rdi caller-saved
 
     mov 0(%rsi), %r15 ... mov 40(%rsi), %rbp
-    mov 64(%rsi), %rax ; pushq %rax ; popfq
+    mov 64(%rsi), %rax
+    btrq $9, %rax                 ; 2. RFLAGS tanpa IF
+    pushq %rax ; popfq            ;    masih di stack LAMA
     mov 72(%rsi), %rdi
-    mov 48(%rsi), %rsp
+    mov 48(%rsi), %rsp            ; 3. tukar stack
     mov 56(%rsi), %rax
-    jmp *%rax
+    movl $0, task_switch_guard(%rip)
+    sti                           ; 4. buka interrupt paling akhir
+    jmp *%rax                     ;    shadow STI menutup jendela
 .Lresume:
     ret
 ```
 
+Urutannya disengaja:
+
+1. `cli` adalah instruksi pertama, jadi tidak ada interrupt maskable yang
+   dapat berjalan di atas context yang setengah dipulihkan.
+2. RFLAGS tujuan dipulihkan **sebelum** rsp ditukar dan dengan bit IF
+   dibersihkan (`btrq $9`). `pushq/popfq` karenanya memakai stack lama yang
+   masih valid — tidak ada penulisan ke red zone context tujuan.
+3. rsp dan rip tujuan dipasang setelah seluruh register pulih.
+4. `sti` baru dijalankan setelah context tujuan utuh. Jendela bayangan STI
+   menunda pengenalan interrupt sampai setelah `jmp`, sehingga interrupt
+   pertama sudah berjalan di atas context yang lengkap.
+
+Konsekuensi: IF selalu 1 setelah switch. Invarian kernel: setiap context task
+dibuat dengan IF=1 dan switch hanya dipanggil dari normal context dengan IF=1
+(diperiksa `task_run_once()` dan `task_exit()`).
+
 - Hanya register callee-saved ABI yang disimpan; sisanya caller-saved.
-- RFLAGS dipulihkan **sebelum** rsp ditukar, sehingga `pushq/popfq` memakai
-  stack lama yang masih valid dan tidak menulis ke red zone context tujuan.
 - Context yang dilanjutkan kembali ke `.Lresume` lalu `ret` ke pemanggil.
 - Offset dijaga `_Static_assert` di `task.c`; struktur 80 byte tanpa padding.
 
@@ -1281,6 +1299,17 @@ task_selftest_id_changed = 1
 task_selftest_stack_addr = 0xffffffff88000ff8   (heap)
 task_selftest_boot_addr  = 0xffffffff800b7d00   (stack kernel)
 ```
+
+### Pengerasan N7.6b.2.1
+
+| Uji | Bukti runtime |
+|---|---|
+| V01 tidak ada interrupt di tengah switch | `task_switch_guard` dinaikkan setelah `cli` dan diturunkan sebelum `sti`; ISR membacanya. Boot normal: `task_switch_violations = 0` untuk 4 switch |
+| detektor V01 benar-benar bekerja | build `-DWOS_FAULT_SWITCH_WINDOW` sengaja membuka jendela IF=1 → `violations > 0` |
+| V02 interrupt aktif setelah switch | `task_selftest_task_if = 1`, `task_selftest_boot_if = 1` |
+| V03 alignment di pintu trampoline | `task_switch_trampoline_rsp = 0x…28` (%16 == 8) |
+| V04 alignment saat entry memanggil C | `task_switch_entry_rsp = 0x…e8` (%16 == 8) |
+| V06 exit dari bootstrap ditolak | build `-DWOS_FAULT_TASK_EXIT_BOOT` → panic `task_exit dari konteks tidak valid`, exit 65, tanpa BOOTOK |
 
 ## Deviasi dan batasan yang perlu diketahui
 

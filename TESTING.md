@@ -1632,7 +1632,54 @@ entry (yang memanggil helper C), lalu `task_exit()` dan di-reap bootstrap.
 | C24 work queue tidak berubah | PASS | CI: handoff kwork tetap pada tick 300 |
 | C25 idle loop tetap berfungsi | PASS | CI: HLT/wakeup seimbang pada sesi QMP |
 
-## Keterbatasan yang diketahui (status N1–N7.6b.2)
+## N7.6b.2.1 — interrupt safety context switch
+
+Urutan switch diubah: `cli` di awal, RFLAGS tujuan dipulihkan tanpa IF
+sebelum rsp ditukar, dan `sti; jmp` di akhir. Lihat README untuk urutan
+lengkap dan alasannya.
+
+### Boot normal
+
+```
+  task_selftest_task_if = 1
+  task_selftest_boot_if = 1
+  task_switch_count = 4
+  task_switch_violations = 0
+  task_switch_trampoline_rsp = 0xffffffff88001028   (%16 == 8)
+  task_switch_entry_rsp = 0xffffffff88000fe8        (%16 == 8)
+```
+
+### Build fault injection
+
+| Build | Hasil |
+|---|---|
+| `-DWOS_FAULT_SWITCH_WINDOW` | jendela IF=1 dibuka di tengah jalur switch; `task_switch_violations = 2` → detektor benar-benar menangkap interrupt di tengah switch |
+| `-DWOS_FAULT_TASK_EXIT_BOOT` | `task_exit()` dari bootstrap → `[PANIC] task_exit dari konteks tidak valid`, exit 65, tanpa BOOTOK |
+
+### Pemenuhan V01–V08
+
+| ID | Status | Bukti |
+|---|---|---|
+| V01 tidak ada interrupt di tengah pemulihan | PASS | `task_switch_violations = 0` pada 4 switch nyata; detektor dibuktikan bekerja lewat build `WOS_FAULT_SWITCH_WINDOW` (`violations = 2`) |
+| V02 interrupt aktif setelah switch | PASS | `task_selftest_task_if = 1` dan `task_selftest_boot_if = 1` |
+| V03 alignment di pintu trampoline | PASS | `task_switch_trampoline_rsp` dicatat asm sebelum instruksi apa pun menyentuh stack; nilainya %16 == 8 |
+| V04 alignment saat entry memanggil C | PASS | `task_probe_rsp()` mengembalikan rsp di pintu masuk fungsi C; nilainya %16 == 8 |
+| V05 bootstrap kembali dengan stack/register benar | PASS | `boot_intact = 1` dan `callee_saved = 1` |
+| V06 exit dari bootstrap ditolak | PASS | build `WOS_FAULT_TASK_EXIT_BOOT`: panic yang jelas, exit 65 |
+| V07 dua task self-test berjalan dan di-reap | PASS | `runs = 2`, `reaped = 2`, `stack_bytes = 0` |
+| V08 work queue dan idle loop | PASS | CI: handoff kwork tetap pada tick 300; HLT/wakeup seimbang di sesi QMP |
+
+### Catatan N7.6b.2.1
+
+- `task_switch_guard` hanya satu word yang dibaca ISR timer; biayanya satu
+  load + cabang per tick.
+- Bit IF tidak dipulihkan dari context tujuan melainkan dipaksa 1 lewat `sti`
+  di akhir; invariannya adalah seluruh context task berjalan dengan IF=1 dan
+  switch hanya dari normal context IF=1.
+- Satu-satunya `pushq/popfq` terjadi sebelum rsp ditukar, pada stack context
+  asal — tidak ada penulisan ke red zone context tujuan.
+
+## Keterbatasan yang diketahui (status N1–N7.6b.2.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

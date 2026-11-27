@@ -21,6 +21,7 @@
 #include "wos/irqres.h"
 #include "wos/kwork.h"
 #include "wos/log.h"
+#include "wos/task.h"
 #include "wos/string.h"
 #include "wos/timer.h"
 
@@ -222,6 +223,10 @@ static uint32_t timer_platform_probe(void);
 /* Handler timer: satu-satunya pemilik EOI untuk vektor 0x40. */
 static void timer_irq_handler(const wos_regs_t *r)
 {
+    /* N7.6b.2.1 / V01: bila interrupt masuk ketika context switch belum
+     * selesai, guard masih 1 dan pelanggaran tercatat. */
+    task_switch_guard_observe();
+
     g_ticks++;
     g_irqs++;
     irqres_count_irq(g_res);

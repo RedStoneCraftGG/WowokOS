@@ -323,6 +323,17 @@ grep -q "task_selftest_terminated = 1" "$NORM" || fail "task tidak TERMINATED"
 grep -q "task_selftest_id_changed = 1" "$NORM" || fail "ID lama hidup kembali setelah reuse"
 grep -q "task_selftest_reaped = 2" "$NORM" || fail "jumlah reclamation salah"
 grep -q "task_selftest_callee_saved = 1" "$NORM" || fail "register callee-saved tidak selamat"
+
+# N7.6b.2.1: interrupt safety dan alignment runtime.
+grep -q "task_selftest_task_if = 1" "$NORM" || fail "IF tidak aktif di dalam task"
+grep -q "task_selftest_boot_if = 1" "$NORM" || fail "IF tidak pulih di bootstrap"
+grep -q "task_switch_count = 4" "$NORM" || fail "jumlah context switch bukan 4"
+grep -q "task_switch_violations = 0" "$NORM" || fail "interrupt masuk di tengah context switch"
+# rsp di pintu masuk trampoline dan saat entry memanggil fungsi C harus %16==8.
+grep -qE "task_switch_trampoline_rsp = 0x[0-9a-f]*8$" "$NORM" \
+    || fail "alignment trampoline bukan 8 mod 16"
+grep -qE "task_switch_entry_rsp = 0x[0-9a-f]*8$" "$NORM" \
+    || fail "alignment panggilan entry bukan 8 mod 16"
 ok "task: 2 task berjalan di stack sendiri, kembali ke bootstrap, stack di-reap"
 
 
@@ -509,6 +520,44 @@ grep -q "rip = 0x" "$ANORM" || fail "after-timer: RIP tidak dicetak"
 grep -q "\[PANIC\]" "$ANORM" || fail "after-timer: panic tidak tercetak"
 if grep -q '^BOOTOK$' "$ANORM"; then fail "after-timer: BOOTOK tetap tercetak"; fi
 ok "after-timer: #UD saat IF=1 menghasilkan dump dan panic, tanpa BOOTOK"
+
+# ---------------------------------------------------------------- #
+# N7.6b.2.1 / V01: buktikan detektor interrupt-safety benar-benar bekerja.
+# Build ini sengaja membuka jendela IF=1 di tengah jalur switch; ISR harus
+# melihat task_switch_guard dan menaikkan penghitung pelanggaran.
+step "context switch: detektor interrupt safety (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SWITCH_WINDOW" bash "$ROOT/build.sh" \
+    > "$CI/build-swwin.log" 2>&1 \
+    || { tail -20 "$CI/build-swwin.log"; fail "build switch-window gagal"; }
+SWLOG="$CI/serial-swwin.log"
+SWNORM="$CI/serial-swwin.norm"
+boot "$SWLOG"
+swrc=$?
+sed 's/\r$//' "$SWLOG" > "$SWNORM"
+[ "$swrc" -eq 33 ] || fail "switch-window: exit $swrc, bukan 33"
+n_viol=$(sed -n 's/^  task_switch_violations = \([0-9]*\)$/\1/p' "$SWNORM" | tail -1)
+[ -n "$n_viol" ] || fail "switch-window: penghitung pelanggaran tidak terbaca"
+[ "$n_viol" -gt 0 ] || fail "switch-window: detektor tidak menangkap interrupt di tengah switch"
+grep -q '^BOOTOK$' "$SWNORM" || fail "switch-window: BOOTOK tidak muncul"
+ok "switch-window: detektor menangkap $n_viol interrupt di tengah switch (invarian terbukti)"
+
+# ---------------------------------------------------------------- #
+# N7.6b.2.1 / V06: task_exit() dari bootstrap harus ditolak dengan panic.
+step "task_exit dari bootstrap ditolak (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_TASK_EXIT_BOOT" bash "$ROOT/build.sh" \
+    > "$CI/build-exitboot.log" 2>&1 \
+    || { tail -20 "$CI/build-exitboot.log"; fail "build exit-boot gagal"; }
+ELOG="$CI/serial-exitboot.log"
+ENORM="$CI/serial-exitboot.norm"
+boot "$ELOG"
+erc=$?
+sed 's/\r$//' "$ELOG" > "$ENORM"
+[ "$erc" -eq 65 ] || fail "exit-boot: exit $erc, bukan 65"
+grep -q "task_exit dari konteks tidak valid" "$ENORM" \
+    || fail "exit-boot: pesan penolakan tidak muncul"
+grep -q "\[PANIC\]" "$ENORM" || fail "exit-boot: panic tidak tercetak"
+if grep -q '^BOOTOK$' "$ENORM"; then fail "exit-boot: BOOTOK tetap tercetak"; fi
+ok "exit-boot: task_exit() dari bootstrap ditolak dengan panic, tanpa BOOTOK"
 
 # ---------------------------------------------------------------- #
 apic_fallback_case() {

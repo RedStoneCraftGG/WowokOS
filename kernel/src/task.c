@@ -35,6 +35,7 @@ extern void task_test_free(void *ptr);
 #include "wos/irq_dispatch.h"
 #include "wos/kmem.h"
 #include "wos/panic.h"
+#include "wos/timer.h"
 
 #define TASK_SAVE() irq_save()
 #define TASK_RESTORE(f) irq_restore(f)
@@ -99,16 +100,26 @@ static int g_in_task;                      /* 1 saat menjalankan task */
 static uint64_t g_exited;
 static uint64_t g_reaped;
 static uint64_t g_canary_failures;
+static uint32_t g_switches;
+static uint32_t g_switch_violations;
 static wos_task_runtime_t g_runtime;
 
 #ifndef WOS_HOST_TEST
-static void task_entry_trampoline(void *context);
+/* Titik masuk asm (kernel/src/task_switch.S) dan badan C-nya. */
+extern void task_entry_trampoline_entry(void *context);
+extern uint64_t task_probe_rsp(void);
+void task_entry_trampoline_body(void *context) __attribute__((noreturn));
 #endif
+
+/* Dibaca ISR: 1 berarti context switch sedang berjalan (interrupt harus mati). */
+volatile uint32_t task_switch_guard;
+/* rsp tepat di pintu masuk trampoline, dicatat oleh asm (uji V03). */
+volatile uint64_t task_trampoline_rsp;
 
 uintptr_t task_entry_rip(void)
 {
 #ifndef WOS_HOST_TEST
-    return (uintptr_t)task_entry_trampoline;
+    return (uintptr_t)task_entry_trampoline_entry;
 #else
     /* Trampoline tidak dikompilasi di host; sentinel non-nol supaya initial
      * context tetap deterministik dan tidak pernah 0. */
@@ -494,7 +505,7 @@ int task_reap(void)
 #ifndef WOS_HOST_TEST
 /* Trampoline masuk task. Dipanggil lewat jmp dari task_switch dengan
  * rsp % 16 == 8 (state pasca-call) dan rdi = context task. */
-static void task_entry_trampoline(void *context)
+void task_entry_trampoline_body(void *context)
 {
     wos_task_id_t id = task_current_id();
     task_slot_t *t = slot_by_id(id);
@@ -503,6 +514,14 @@ static void task_entry_trampoline(void *context)
 
     t->entry(context);
     task_exit();
+}
+
+void task_switch_guard_observe(void)
+{
+    /* Dipanggil dari ISR: bila guard masih 1, ada interrupt yang masuk di
+     * tengah context switch — seharusnya tidak mungkin. */
+    if (task_switch_guard != 0)
+        g_switch_violations++;
 }
 
 void task_exit(void)
@@ -522,6 +541,7 @@ void task_exit(void)
 
     /* Stack TIDAK dibebaskan di sini: CPU masih memakainya. Bootstrap yang
      * melakukan reclamation setelah perpindahan selesai. */
+    g_switches++;
     task_switch(&t->ctx, &g_bootstrap_ctx);
 
     kpanic("task_exit kembali dari context switch");
@@ -545,6 +565,18 @@ int task_run_once(wos_task_id_t id)
     g_in_task = 1;
     TASK_RESTORE(flags);
 
+#ifdef WOS_FAULT_SWITCH_WINDOW
+    /* Uji detektor V01: buka jendela dengan IF=1 di tengah jalur switch.
+     * Interrupt timer harus melihat task_switch_guard dan menaikkan
+     * penghitung pelanggaran. Hanya ada di build fault injection. */
+    task_switch_guard = 1;
+    uint64_t t0 = timer_ticks();
+    while (timer_ticks() == t0)
+        __asm__ volatile("pause");
+    task_switch_guard = 0;
+#endif
+
+    g_switches++;
     task_switch(&g_bootstrap_ctx, &t->ctx);
 
     /* Kembali ke sini setelah task memanggil task_exit(). */
@@ -557,9 +589,11 @@ int task_run_once(wos_task_id_t id)
 typedef struct {
     const void *expected;
     uintptr_t stack_mark;
+    uint64_t call_rsp; /* rsp saat entry memanggil fungsi C (uji V04) */
     int ctx_ok;
     int calls;
     int helper_ok;
+    int if_enabled;    /* IF di dalam task (uji V02) */
 } task_probe_t;
 
 __attribute__((noinline)) static int task_probe_helper(int v)
@@ -573,7 +607,9 @@ static void task_probe_entry(void *context)
     volatile uint64_t local = 0;
 
     p->stack_mark = (uintptr_t)&local;
+    p->call_rsp = task_probe_rsp();
     p->ctx_ok = (context == p->expected) ? 1 : 0;
+    p->if_enabled = irq_interrupts_enabled() ? 1 : 0;
     p->calls++;
     p->helper_ok = (task_probe_helper(21) == 42) ? 1 : 0;
 }
@@ -638,6 +674,10 @@ int task_selftest(void)
             (have_after && after.state == WOS_TASK_TERMINATED) ? 1 : 0;
         g_runtime.canary_ok = task_stack_ok(id) ? 1 : 0;
         g_runtime.ctx_ok = probe.ctx_ok;
+        g_runtime.task_if_enabled = probe.if_enabled;
+        g_runtime.entry_call_rsp = probe.call_rsp;
+        g_runtime.trampoline_rsp = task_trampoline_rsp;
+        g_runtime.bootstrap_if_after = irq_interrupts_enabled() ? 1 : 0;
         g_runtime.task_stack_addr = (uint64_t)probe.stack_mark;
         g_runtime.in_task_stack =
             (probe.stack_mark >=
@@ -654,6 +694,9 @@ int task_selftest(void)
         if (probe.calls != 1 || probe.ctx_ok != 1 || probe.helper_ok != 1 ||
             g_runtime.state_terminated != 1 || g_runtime.canary_ok != 1 ||
             g_runtime.in_task_stack != 1 || g_runtime.boot_intact != 1 ||
+            probe.if_enabled != 1 || g_runtime.bootstrap_if_after != 1 ||
+            (probe.call_rsp % 16) != 8 ||
+            (task_trampoline_rsp % 16) != 8 ||
             g_runtime.stack_bytes_at_exit <
                 (uint64_t)WOS_TASK_CANARY_BYTES + WOS_TASK_STACK_MIN)
             all_ok = 0;
@@ -685,6 +728,9 @@ int task_selftest(void)
     g_runtime.callee_saved_ok = callee_ok;
     if (!callee_ok)
         all_ok = 0;
+
+    g_runtime.switches = g_switches;
+    g_runtime.switch_violations = g_switch_violations;
 
     g_runtime.ok = all_ok;
     return all_ok;
@@ -749,6 +795,8 @@ void task_test_reset(void)
     g_exited = 0;
     g_reaped = 0;
     g_canary_failures = 0;
+    g_switches = 0;
+    g_switch_violations = 0;
     g_in_task = 0;
     memset(&g_bootstrap_ctx, 0, sizeof(g_bootstrap_ctx));
     memset(&g_runtime, 0, sizeof(g_runtime));

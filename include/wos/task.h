@@ -144,6 +144,13 @@ typedef struct {
     int id_changed;        /* slot dipakai ulang menghasilkan ID baru */
     int callee_saved_ok;   /* r12-r15 bootstrap selamat melewati switch */
 
+    int task_if_enabled;      /* IF di dalam task (harus 1) */
+    int bootstrap_if_after;   /* IF setelah kembali ke bootstrap (harus 1) */
+    uint32_t switches;        /* jumlah context switch yang dieksekusi */
+    uint32_t switch_violations; /* ISR melihat switch belum selesai (harus 0) */
+    uint64_t trampoline_rsp;  /* rsp di pintu masuk trampoline (uji V03) */
+    uint64_t entry_call_rsp;  /* rsp saat entry memanggil fungsi C (uji V04) */
+
     uint64_t stack_bytes_at_exit; /* stack belum dibebaskan saat exit */
     uint64_t task_stack_addr;     /* contoh alamat di stack task */
     uint64_t boot_stack_addr;     /* contoh alamat di stack bootstrap */
@@ -164,6 +171,13 @@ uintptr_t task_entry_rip(void);
 
 /* Snapshot hasil uji runtime. `out` NULL diabaikan. */
 void task_get_runtime(wos_task_runtime_t *out);
+
+/*
+ * Dipanggil dari ISR: mencatat pelanggaran bila interrupt masuk ketika
+ * context switch belum selesai (task_switch_guard masih 1). Seharusnya tidak
+ * pernah terjadi; penghitungnya adalah bukti runtime untuk uji V01.
+ */
+void task_switch_guard_observe(void);
 
 /*
  * Membuat task: mengalokasikan stack dari kernel heap, menulis canary, dan
