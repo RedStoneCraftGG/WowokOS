@@ -41,9 +41,10 @@
 
 /*
  * ID task: 0 tidak pernah valid (0 = "tidak ada task").
- * Bentuk: (generation << 8) | slot. Generation bertambah setiap slot dipakai
- * ulang, jadi ID lama tidak pernah cocok lagi dengan task baru. Benturan baru
- * mungkin setelah 2^32 pemakaian ulang slot yang sama.
+ * Bentuk: (generation << 8) | slot, generation 56 bit (maksimum
+ * 0x00FFFFFFFFFFFFFF). Generation bertambah setiap slot dipakai ulang dan
+ * TIDAK PERNAH wraparound: slot yang mencapai maksimum dipensiunkan permanen
+ * saat dilepas, sehingga ID lama tidak mungkin menjadi valid kembali.
  */
 typedef uint64_t wos_task_id_t;
 
@@ -100,9 +101,11 @@ typedef struct {
     uint32_t terminated;
     uint32_t blocked;
 
+    uint32_t retired;          /* slot yang dipensiunkan permanen */
+
     uint64_t created;
     uint64_t rejected_invalid; /* input salah, ukuran stack salah, dari ISR */
-    uint64_t rejected_no_slot; /* seluruh slot terpakai */
+    uint64_t rejected_no_slot; /* tidak ada slot tersedia (termasuk pensiun) */
     uint64_t rejected_alloc;   /* alokasi stack gagal */
 
     uint64_t stack_bytes;      /* total byte stack yang sedang teralokasi */
@@ -134,6 +137,11 @@ int task_init(void);
  *
  * Ditolak bila: dipanggil dari konteks interrupt, name/entry NULL atau name
  * kosong, atau stack_size di luar [MIN, MAX] (0 berarti default).
+ *
+ * `stack_size` adalah ukuran yang DIMINTA. Ukuran efektif dibulatkan ke atas
+ * ke kelipatan 16 (4097 -> 4112, 32767 -> 32768) dan itulah yang disimpan di
+ * TCB serta dilaporkan `task_get_info()`. Karena MAX kelipatan 16, pembulatan
+ * tidak pernah melewati MAX.
  *
  * Pemanggil memiliki `context`; queue hanya menyimpan pointer. Stack tidak
  * pernah dialokasikan sebagian: kegagalan mengembalikan slot ke UNUSED dan
@@ -168,6 +176,10 @@ int task_get_info(wos_task_id_t id, wos_task_info_t *out);
 #ifdef WOS_HOST_TEST
 /* Reset penuh untuk host test; tidak ada di build kernel. */
 void task_test_reset(void);
+
+/* Menyetel generation sebuah slot agar batas atas dapat diuji tanpa iterasi
+ * miliaran kali. Gagal bila slot di luar rentang atau generation > maksimum. */
+int task_test_set_generation(uint32_t slot, uint64_t generation);
 #endif
 
 #endif /* WOS_TASK_H */

@@ -296,6 +296,111 @@ static void test_stack_sizes(void)
     CHECK_EQ(st.rejected_invalid, 4);
 }
 
+static void test_stack_rounding(void)
+{
+    printf("[stack: requested vs effective]\n");
+    fresh();
+
+    static const struct {
+        uint32_t requested;
+        uint32_t effective;
+    } cases[] = {
+        { 4096, 4096 }, { 4097, 4112 }, { 4100, 4112 },
+        { 16001, 16016 }, { 32767, 32768 }, { 32768, 32768 },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wos_task_id_t id = task_create("round", entry_a, 0, cases[i].requested);
+        CHECK(id != 0);
+
+        wos_task_info_t info;
+        CHECK_EQ(task_get_info(id, &info), 1);
+        CHECK_EQ(info.stack_size, cases[i].effective);
+        CHECK_EQ(info.stack_size % 16, 0);
+
+        /* Area stack tepat sebesar ukuran efektif, canary tetap di luarnya. */
+        CHECK_EQ((uintptr_t)info.stack_top - (uintptr_t)info.stack_alloc,
+                 WOS_TASK_CANARY_BYTES + info.stack_size);
+        CHECK(info.context.rsp >=
+              (uintptr_t)info.stack_alloc + WOS_TASK_CANARY_BYTES);
+        CHECK_EQ(info.context.rsp % 16, 8);
+    }
+
+    /* Di atas MAX tetap ditolak, termasuk nilai yang pembulatannya akan
+     * melewati MAX. */
+    CHECK_EQ(task_create("over", entry_a, 0, 32769), 0);
+    CHECK_EQ(task_create("under", entry_a, 0, 4095), 0);
+}
+
+static void test_generation_retirement(void)
+{
+    printf("[generation: batas atas dan pensiun]\n");
+    fresh();
+
+    const uint64_t gen_max = 0x00FFFFFFFFFFFFFFull;
+
+    /* Generation normal bertambah setiap slot dipakai ulang. */
+    wos_task_id_t a = make("gen-a");
+    CHECK(a != 0);
+    CHECK_EQ((uint64_t)a >> 8, 1);
+    CHECK_EQ((uint64_t)(a & 0xFFu), 0);
+
+    CHECK_EQ(task_release(a), 1);
+
+    wos_task_id_t b = make("gen-b");
+    CHECK(b != 0);
+    CHECK_EQ((uint64_t)b >> 8, 2);
+    CHECK(b != a);
+    CHECK_EQ(task_get_info(a, 0), 0); /* ID lama tetap ditolak */
+
+    /* Dekatkan slot 0 ke batas atas (tanpa iterasi miliaran kali). */
+    CHECK_EQ(task_release(b), 1);
+    CHECK_EQ(task_test_set_generation(0, gen_max - 1), 1);
+
+    wos_task_id_t c = make("gen-max");
+    CHECK(c != 0);
+    CHECK_EQ((uint64_t)c & 0xFFu, 0);      /* masih slot 0 */
+    CHECK_EQ((uint64_t)c >> 8, gen_max);   /* tidak wrap ke 0 */
+
+    /* Dilepas pada generation maksimum: slot pensiun permanen. */
+    CHECK_EQ(task_release(c), 1);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.retired, 1);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(task_get_info(c, 0), 0);
+
+    /* Slot pensiun tidak dipilih lagi. */
+    wos_task_id_t d = make("gen-d");
+    CHECK(d != 0);
+    CHECK((uint64_t)(d & 0xFFu) != 0);
+
+    /* task_init() tidak menghidupkan kembali slot pensiun. */
+    CHECK_EQ(task_init(), 1);
+    task_get_stats(&st);
+    CHECK_EQ(st.retired, 1);
+
+    wos_task_id_t e = make("gen-e");
+    CHECK(e != 0);
+    CHECK((uint64_t)(e & 0xFFu) != 0);
+
+    /* Slot lain yang belum pensiun tetap dapat dipakai ulang. */
+    CHECK_EQ(task_release(d), 1);
+    wos_task_id_t f = make("gen-f");
+    CHECK(f != 0);
+    CHECK_EQ((uint64_t)f & 0xFFu, (uint64_t)d & 0xFFu);
+    CHECK(f != d);
+
+    task_get_stats(&st);
+    CHECK_EQ(st.retired, 1);
+    CHECK_EQ(st.used, 2); /* e dan f */
+
+    /* Helper test menolak argumen di luar batas. */
+    CHECK_EQ(task_test_set_generation(WOS_TASK_MAX, 1), 0);
+    CHECK_EQ(task_test_set_generation(0, gen_max + 1), 0);
+}
+
 static void test_invalid_input(void)
 {
     printf("[T11/T12/T21 entry, context, dan konteks ISR]\n");
@@ -568,6 +673,8 @@ int main(void)
     test_capacity();
     test_ids();
     test_stack_sizes();
+    test_stack_rounding();
+    test_generation_retirement();
     test_invalid_input();
     test_name_copy();
     test_alloc_failure();

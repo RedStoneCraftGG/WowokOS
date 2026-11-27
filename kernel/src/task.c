@@ -41,6 +41,9 @@ extern void task_test_free(void *ptr);
 
 #define TASK_CANARY_SEED 0xC0DEC0DE5A5AA5A5ull
 
+/* Generation 56 bit: (generation << 8) | slot tetap muat di 64 bit. */
+#define TASK_GENERATION_MAX 0x00FFFFFFFFFFFFFFull
+
 /* Kontrak layout untuk assembly context switch N7.6b.2: tanpa padding dan
  * offset tetap. Bila salah satu gagal, switch tidak boleh ditulis. */
 _Static_assert(sizeof(wos_task_context_t) == 80, "konteks task harus 80 byte");
@@ -57,7 +60,10 @@ _Static_assert(offsetof(wos_task_context_t, rdi) == 72, "offset rdi");
 
 typedef struct {
     wos_task_state_t state;
-    uint32_t generation;
+    /* 56 bit: batas atas TASK_GENERATION_MAX. Tidak pernah wraparound. */
+    uint64_t generation;
+    /* Slot pensiun permanen: generation sudah maksimum saat dilepas. */
+    int retired;
     wos_task_id_t id;
 
     char name[WOS_TASK_NAME_MAX];
@@ -178,14 +184,24 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
 
     if (stack_size == 0)
         stack_size = WOS_TASK_STACK_DEFAULT;
-    /* Batas diperiksa SEBELUM penambahan apa pun, jadi tidak ada overflow. */
+    /* Batas diperiksa pada ukuran yang DIMINTA, sebelum penambahan apa pun,
+     * jadi pembulatan di bawah tidak dapat overflow. */
     if (stack_size < WOS_TASK_STACK_MIN || stack_size > WOS_TASK_STACK_MAX) {
         count_reject(&g_rejected_invalid);
         return 0;
     }
 
-    /* canary + stack + sisa pembulatan ke 16 byte. */
-    uint64_t total = (uint64_t)WOS_TASK_CANARY_BYTES + (uint64_t)stack_size + 15u;
+    /* Ukuran efektif selalu kelipatan 16. MAX juga kelipatan 16, sehingga
+     * pembulatan tidak mungkin melewati MAX; pemeriksaan berikut hanya jaring
+     * pengaman bila konstanta itu berubah. */
+    uint32_t effective = (uint32_t)((stack_size + 15u) & ~15u);
+    if (effective < stack_size || effective > WOS_TASK_STACK_MAX) {
+        count_reject(&g_rejected_invalid);
+        return 0;
+    }
+
+    /* Canary 16 byte + stack efektif (keduanya kelipatan 16). */
+    uint64_t total = (uint64_t)WOS_TASK_CANARY_BYTES + (uint64_t)effective;
     uint8_t *alloc = (uint8_t *)TASK_ALLOC(total);
     if (alloc == 0) {
         count_reject(&g_rejected_alloc);
@@ -194,7 +210,7 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
 
     uint8_t *top = (uint8_t *)(((uintptr_t)alloc + total) & ~(uintptr_t)15u);
     if (((uintptr_t)alloc & 15u) != 0 ||
-        (uintptr_t)top < (uintptr_t)alloc + WOS_TASK_CANARY_BYTES + stack_size) {
+        (uintptr_t)top < (uintptr_t)alloc + WOS_TASK_CANARY_BYTES + effective) {
         /* Allocator tidak memberi 16-byte alignment: tolak, jangan diam-diam
          * mempersempit stack. */
         TASK_FREE(alloc);
@@ -206,10 +222,15 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
 
     int slot = -1;
     for (int i = 0; i < WOS_TASK_MAX; i++) {
-        if (g_tasks[i].state == WOS_TASK_UNUSED) {
-            slot = i;
-            break;
+        if (g_tasks[i].retired || g_tasks[i].state != WOS_TASK_UNUSED)
+            continue;
+        if (g_tasks[i].generation >= TASK_GENERATION_MAX) {
+            /* Sisa slot yang tidak dapat naik lagi: pensiunkan sekarang. */
+            g_tasks[i].retired = 1;
+            continue;
         }
+        slot = i;
+        break;
     }
     if (slot < 0) {
         TASK_RESTORE(flags);
@@ -219,9 +240,9 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
     }
 
     task_slot_t *t = &g_tasks[slot];
-    uint32_t generation = t->generation + 1u;
-    if (generation == 0)
-        generation = 1u; /* 0 tidak pernah dipakai: ID 0 berarti "tidak ada" */
+    /* Slot dengan generation maksimum tidak pernah dipilih di atas, jadi
+     * penambahan ini tidak dapat melewati TASK_GENERATION_MAX. */
+    uint64_t generation = t->generation + 1u;
 
     memset(t, 0, sizeof(*t));
     t->generation = generation;
@@ -233,10 +254,10 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
     t->stack_alloc = alloc;
     t->stack_alloc_size = total;
     t->stack_top = top;
-    t->stack_size = stack_size;
+    t->stack_size = effective;
 
     t->canary = TASK_CANARY_SEED ^ ((uint64_t)(uint32_t)(slot + 1) << 32) ^
-                (uint64_t)generation;
+                generation;
     ((uint64_t *)(void *)alloc)[0] = t->canary;
     ((uint64_t *)(void *)alloc)[1] = t->canary;
 
@@ -268,10 +289,14 @@ int task_release(wos_task_id_t id)
     uint8_t *alloc = t->stack_alloc;
     uint64_t total = t->stack_alloc_size;
 
-    /* Generation TIDAK direset: ID lama harus tetap tidak valid. */
-    uint32_t generation = t->generation;
+    /* Generation TIDAK direset: ID lama harus tetap tidak valid. Slot yang
+     * sudah mencapai maksimum dipensiunkan permanen supaya ID lama tidak
+     * pernah dapat menjadi valid kembali. */
+    uint64_t generation = t->generation;
+    int retired = t->retired || (generation >= TASK_GENERATION_MAX);
     memset(t, 0, sizeof(*t));
     t->generation = generation;
+    t->retired = retired;
     t->state = WOS_TASK_UNUSED;
 
     if (g_stack_bytes >= total)
@@ -315,6 +340,8 @@ void task_get_stats(wos_task_stats_t *out)
     memset(out, 0, sizeof(*out));
     out->capacity = WOS_TASK_MAX;
     for (int i = 0; i < WOS_TASK_MAX; i++) {
+        if (g_tasks[i].retired)
+            out->retired++;
         switch (g_tasks[i].state) {
         case WOS_TASK_UNUSED:
             break;
@@ -372,6 +399,16 @@ int task_get_info(wos_task_id_t id, wos_task_info_t *out)
 }
 
 #ifdef WOS_HOST_TEST
+/* Mendekatkan generation sebuah slot ke batas atas tanpa iterasi miliaran
+ * kali. Hanya untuk host test. */
+int task_test_set_generation(uint32_t slot, uint64_t generation)
+{
+    if (slot >= WOS_TASK_MAX || generation > TASK_GENERATION_MAX)
+        return 0;
+    g_tasks[slot].generation = generation;
+    return 1;
+}
+
 void task_test_reset(void)
 {
     memset(g_tasks, 0, sizeof(g_tasks));

@@ -1487,7 +1487,7 @@ context switch, yield, atau eksekusi.
 ### Unit test host
 
 ```
-ok  171 lulus, 0 gagal (model task)
+ok  246 lulus, 0 gagal (model task)
 ```
 
 | Uji | Isi |
@@ -1514,6 +1514,8 @@ ok  171 lulus, 0 gagal (model task)
 | T20 overflow | `0xFFFFFFFF` dan `MAX*2` ditolak sebelum penambahan apa pun |
 | T21 konteks ISR | pembuatan task ditolak, jumlah task tidak berubah |
 | T22 IF | IF awal 1 dan IF awal 0 sama-sama dipertahankan pada create/stats/info/stack_ok/release |
+| T23 pembulatan stack | 4096→4096, 4097→4112, 4100→4112, 16001→16016, 32767→32768, 32768→32768; 32769 dan 4095 ditolak; ukuran efektif selalu kelipatan 16 dan `top - alloc == canary + efektif` |
+| T24 generation maksimum | generation 56 bit tidak wrap (MAX-1 → MAX); slot yang dilepas pada MAX dipensiunkan; slot pensiun tidak dipilih lagi, tidak dihidupkan `task_init()`, ID lamanya tetap tidak valid; slot lain tetap dapat dipakai ulang |
 
 ### CI
 
@@ -1531,6 +1533,7 @@ ok  171 lulus, 0 gagal (model task)
   task_stack_default = 16384
   task_stack_min = 4096
   task_stack_max = 32768
+  task_retired = 0
   task_created = 0
   task_rejected_invalid = 0
   task_rejected_no_slot = 0
@@ -1548,6 +1551,10 @@ Model task siap sebelum loop, dan belum ada task yang dibuat maupun dijalankan.
 - Alokasi heap dilakukan di luar critical section; slot dipublikasikan
   (`UNUSED` → `READY`) setelah seluruh field, canary, dan context siap.
 - Generation tidak direset saat release, sehingga ID lama tetap tidak valid.
+- Generation 56 bit dan slot yang mencapai maksimum dipensiunkan permanen;
+  tidak ada wraparound yang dapat membuat ID lama valid kembali.
+- Ukuran stack yang diminta dibulatkan ke atas ke kelipatan 16; TCB dan
+  `task_get_info()` melaporkan ukuran efektif.
 - Yang **belum** diuji dan memang belum ada: context switch, eksekusi task,
   ready queue, `task_yield`, dan `task_exit`.
 

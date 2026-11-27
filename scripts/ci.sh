@@ -302,6 +302,7 @@ grep -q "task_stack_default = 16384" "$NORM" || fail "default stack bukan 16 KiB
 grep -q "task_stack_min = 4096" "$NORM" || fail "minimum stack bukan 4 KiB"
 grep -q "task_stack_max = 32768" "$NORM" || fail "maksimum stack bukan 32 KiB"
 grep -q "task_used = 0" "$NORM" || fail "ada task pada boot"
+grep -q "task_retired = 0" "$NORM" || fail "ada slot pensiun pada boot"
 grep -q "task_running = 0" "$NORM" || fail "ada task RUNNING sebelum scheduler"
 grep -q "task_stack_bytes = 0" "$NORM" || fail "stack task teralokasi pada boot"
 grep -q "task_current_id = 0" "$NORM" || fail "bootstrap dilaporkan sebagai task"

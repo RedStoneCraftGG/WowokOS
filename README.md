@@ -1075,10 +1075,16 @@ metadata. State: `UNUSED`, `READY`, `RUNNING`, `TERMINATED`, dan `BLOCKED`
 | `canary` | nilai canary task ini |
 | `ctx` | `wos_task_context_t` |
 
-ID 0 tidak pernah valid dan berarti "tidak ada task". Generation bertambah
-setiap slot dipakai ulang, sehingga ID lama tidak pernah cocok lagi dengan
-task baru (`slot_by_id` membandingkan ID penuh, bukan hanya nomor slot).
-Benturan baru mungkin setelah 2^32 pemakaian ulang slot yang sama.
+ID 0 tidak pernah valid dan berarti "tidak ada task". Generation 56 bit
+(maksimum `0x00FFFFFFFFFFFFFF`) bertambah setiap slot dipakai ulang, sehingga
+ID lama tidak pernah cocok lagi dengan task baru (`slot_by_id` membandingkan
+ID penuh, bukan hanya nomor slot).
+
+Generation **tidak pernah wraparound**. Slot yang mencapai generation
+maksimum lalu dilepas akan **dipensiunkan permanen** (`retired`): tidak dipilih
+lagi oleh `task_create()`, tidak dihidupkan kembali oleh `task_init()`, dan ID
+lamanya tetap tidak valid. Slot lain yang belum pensiun tetap dapat dipakai
+ulang seperti biasa. Jumlah slot pensiun terlihat di `task_retired`.
 
 Bootstrap/idle bukan task: `task_current_id()` mengembalikan 0 selama tidak
 ada task berstatus `RUNNING`.
@@ -1092,8 +1098,23 @@ ada task berstatus `RUNNING`.
 | maksimum | 32 KiB | 32 task x 32 KiB = 1 MiB = setengah heap 2 MiB |
 
 Ukuran 0 berarti default. Nilai di luar rentang ditolak **sebelum** penambahan
-apa pun, jadi tidak ada overflow aritmetika. Stack dialokasikan lewat
-`kmalloc()` (bukan PMM) sebesar `canary + stack + 15`, lalu:
+apa pun, jadi tidak ada overflow aritmetika.
+
+`stack_size` yang diminta dibulatkan **ke atas** ke kelipatan 16; angka itulah
+yang disimpan di TCB dan dilaporkan `task_get_info()` sebagai ukuran efektif:
+
+| Diminta | Efektif |
+|---|---|
+| 4096 | 4096 |
+| 4097 | 4112 |
+| 4100 | 4112 |
+| 16001 | 16016 |
+| 32767 | 32768 |
+| 32769 | ditolak (di atas MAX) |
+
+Karena MAX (32768) kelipatan 16, pembulatan tidak pernah melewati MAX. Stack
+dialokasikan lewat `kmalloc()` (bukan PMM) sebesar `canary + ukuran efektif`,
+lalu:
 
 ```
 alloc (16-aligned)          top = align_down(alloc + total, 16)
@@ -1103,7 +1124,7 @@ alloc (16-aligned)          top = align_down(alloc + total, 16)
                   ^ stack_alloc + 16            ^ stack_top
 ```
 
-`stack_top - (stack_alloc + 16) == stack_size` tepat, sehingga pembulatan
+`stack_top - (stack_alloc + 16) == ukuran efektif` tepat, sehingga pembulatan
 alignment tidak mempersempit stack. Bila allocator tidak memberi alignment
 16 byte, permintaan ditolak — bukan diam-diam diperkecil.
 

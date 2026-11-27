@@ -302,6 +302,7 @@ static void dump_task(void)
     kprintf_kv("task_stack_default", WOS_TASK_STACK_DEFAULT);
     kprintf_kv("task_stack_min", WOS_TASK_STACK_MIN);
     kprintf_kv("task_stack_max", WOS_TASK_STACK_MAX);
+    kprintf_kv("task_retired", st.retired);
     kprintf_kv("task_created", st.created);
     kprintf_kv("task_rejected_invalid", st.rejected_invalid);
     kprintf_kv("task_rejected_no_slot", st.rejected_no_slot);
