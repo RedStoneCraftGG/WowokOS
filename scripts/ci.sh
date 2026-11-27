@@ -120,6 +120,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kwork.log") (work queue)"
     || { cat "$CI/test-idle.log"; fail "unit test idle gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-idle.log") (loop idle)"
 
+"$ROOT/build/test_task.exe" > "$CI/test-task.log" 2>&1 \
+    || { cat "$CI/test-task.log"; fail "unit test model task gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task.log") (model task)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -291,6 +295,17 @@ grep -q "idle_can_hlt = 1" "$NORM" || fail "idle menolak HLT padahal syarat terp
 grep -q "idle_hlt_count = 0" "$NORM" || fail "HLT terjadi sebelum loop utama"
 grep -q "idle_if_invalid_count = 0" "$NORM" || fail "ada permintaan tidur dengan IF=0"
 ok "idle: syarat HLT terpenuhi saat boot, belum ada HLT sebelum loop"
+
+# N7.6b.1: model task siap, belum ada task yang dibuat atau dijalankan.
+grep -q "task_capacity = 32" "$NORM" || fail "kapasitas task bukan 32"
+grep -q "task_stack_default = 16384" "$NORM" || fail "default stack bukan 16 KiB"
+grep -q "task_stack_min = 4096" "$NORM" || fail "minimum stack bukan 4 KiB"
+grep -q "task_stack_max = 32768" "$NORM" || fail "maksimum stack bukan 32 KiB"
+grep -q "task_used = 0" "$NORM" || fail "ada task pada boot"
+grep -q "task_running = 0" "$NORM" || fail "ada task RUNNING sebelum scheduler"
+grep -q "task_stack_bytes = 0" "$NORM" || fail "stack task teralokasi pada boot"
+grep -q "task_current_id = 0" "$NORM" || fail "bootstrap dilaporkan sebagai task"
+ok "task: 32 slot, stack 4/16/32 KiB, belum ada task dibuat"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")

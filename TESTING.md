@@ -1479,7 +1479,79 @@ Timer gagal → IF=0 → HLT tidak pernah dieksekusi; loop memakai fallback
 - Jumlah HLT dapat melebihi jumlah tick: setelah bangun karena keyboard, loop
   dapat tidur lagi sebelum tick berikutnya.
 
-## Keterbatasan yang diketahui (status N1–N7.6a)
+## N7.6b.1 — model task, stack, dan initial context
+
+Task belum dijalankan pada milestone ini: tidak ada scheduler, ready queue,
+context switch, yield, atau eksekusi.
+
+### Unit test host
+
+```
+ok  171 lulus, 0 gagal (model task)
+```
+
+| Uji | Isi |
+|---|---|
+| T01 inisialisasi | kapasitas 32, seluruh statistik nol, `task_current_id() == 0` |
+| T02 init ulang | `task_init()` kedua tidak menghapus task, statistik dan stack utuh |
+| T03 kapasitas | 32 task dibuat, `used = 32` |
+| T04 penolakan ke-33 | ditolak, `rejected_no_slot = 1`, stack yang terlanjur dialokasikan dibebaskan |
+| T05 ID unik | dua task berbeda punya ID berbeda; slot berbeda pun ID berbeda |
+| T06 reuse slot | release lalu create: ID baru berbeda, ID lama tidak valid, canary lama tidak dapat diperiksa |
+| T07 default stack | 16384 byte |
+| T08 custom stack | 8192 byte sesuai permintaan |
+| T09 minimum | `MIN-1` ditolak, `MIN` diterima |
+| T10 maksimum | `MAX+1` ditolak, `MAX` diterima |
+| T11 entry NULL | ditolak, `rejected_invalid` bertambah |
+| T12 context NULL | diterima, `ctx.rdi == 0` |
+| T13 nama | disalin ke buffer internal; buffer pemanggil diubah, nama task tidak berubah; nama panjang dipotong ke 15 karakter + NUL |
+| T14 alokasi gagal | tidak ada task tersisa, `rejected_alloc = 1`, `live_bytes` tidak berubah |
+| T15 alignment | `stack_alloc` dan `stack_top` 16-aligned, `rsp % 16 == 8` |
+| T16 canary valid | `task_stack_ok() == 1` |
+| T17 canary rusak | korupsi word pertama/kedua terdeteksi, pemulihan mengembalikan 1; ID asing ditolak |
+| T18 context | `r15..rbp = 0`, `rip = entry`, `rdi = context`, `rflags = 0x202`, deterministik antar task |
+| T19 layout ABI | `[rsp] == 0` (placeholder), `rsp` di dalam area stack, `top - alloc == canary + stack_size` |
+| T20 overflow | `0xFFFFFFFF` dan `MAX*2` ditolak sebelum penambahan apa pun |
+| T21 konteks ISR | pembuatan task ditolak, jumlah task tidak berubah |
+| T22 IF | IF awal 1 dan IF awal 0 sama-sama dipertahankan pada create/stats/info/stack_ok/release |
+
+### CI
+
+16 suite host, seluruh matriks boot dan fault injection, dua sesi QMP keyboard
+(normal dan `tcal`), serta langkah konflik registry.
+
+### Boot normal
+
+```
+-- task --
+  task_capacity = 32
+  task_used = 0
+  task_ready = 0
+  task_running = 0
+  task_stack_default = 16384
+  task_stack_min = 4096
+  task_stack_max = 32768
+  task_created = 0
+  task_rejected_invalid = 0
+  task_rejected_no_slot = 0
+  task_rejected_alloc = 0
+  task_stack_bytes = 0
+  task_current_id = 0
+```
+
+Model task siap sebelum loop, dan belum ada task yang dibuat maupun dijalankan.
+
+### Catatan N7.6b.1
+
+- `task_init()` inisialisasi satu kali; reset antar-test memakai
+  `task_test_reset()` yang hanya ada di build host.
+- Alokasi heap dilakukan di luar critical section; slot dipublikasikan
+  (`UNUSED` → `READY`) setelah seluruh field, canary, dan context siap.
+- Generation tidak direset saat release, sehingga ID lama tetap tidak valid.
+- Yang **belum** diuji dan memang belum ada: context switch, eksekusi task,
+  ready queue, `task_yield`, dan `task_exit`.
+
+## Keterbatasan yang diketahui (status N1–N7.6b.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

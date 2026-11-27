@@ -31,6 +31,7 @@
 #include "wos/ps2.h"
 #include "wos/shell.h"
 #include "wos/string.h"
+#include "wos/task.h"
 #include "wos/terminal.h"
 #include "wos/timer.h"
 
@@ -288,6 +289,27 @@ static void dump_idle(void)
     kprintf_kv("idle_if_invalid_count", st.if_invalid_count);
 }
 
+static void dump_task(void)
+{
+    wos_task_stats_t st;
+    task_get_stats(&st);
+
+    kputs("\n-- task --\n");
+    kprintf_kv("task_capacity", st.capacity);
+    kprintf_kv("task_used", st.used);
+    kprintf_kv("task_ready", st.ready);
+    kprintf_kv("task_running", st.running);
+    kprintf_kv("task_stack_default", WOS_TASK_STACK_DEFAULT);
+    kprintf_kv("task_stack_min", WOS_TASK_STACK_MIN);
+    kprintf_kv("task_stack_max", WOS_TASK_STACK_MAX);
+    kprintf_kv("task_created", st.created);
+    kprintf_kv("task_rejected_invalid", st.rejected_invalid);
+    kprintf_kv("task_rejected_no_slot", st.rejected_no_slot);
+    kprintf_kv("task_rejected_alloc", st.rejected_alloc);
+    kprintf_kv("task_stack_bytes", st.stack_bytes);
+    kprintf_kv("task_current_id", task_current_id());
+}
+
 static void dump_console(void)
 {
     const wos_term_t *t = console_terminal();
@@ -470,6 +492,10 @@ void kernel_main(const wos_bootinfo_t *bi)
      * Diinisialisasi SEBELUM produsen mana pun diaktifkan (timer di bawah). */
     if (!kwork_init())
         kpanic("inisialisasi work queue gagal");
+    /* N7.6b.1: model task siap, tetapi belum ada task yang dibuat maupun
+     * dijalankan pada milestone ini. */
+    if (!task_init())
+        kpanic("inisialisasi model task gagal");
     klog(WOS_LOG_INFO, "work queue siap: 64 entri, budget 8 per iterasi");
 
     /* --- N7.5c: LAPIC timer ---
@@ -518,6 +544,7 @@ void kernel_main(const wos_bootinfo_t *bi)
     dump_irqres();
     dump_kwork();
     dump_idle();
+    dump_task();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

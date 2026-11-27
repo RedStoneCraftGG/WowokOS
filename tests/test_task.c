@@ -1,0 +1,582 @@
+/*
+ * WowokOS Next - unit test model task (N7.6b.1)
+ *
+ * Menguji TCB, slot, ID/generation, stack (ukuran, alignment, canary), dan
+ * initial context. Tidak ada context switching di sini: task tidak pernah
+ * dijalankan.
+ *
+ * Shim menyediakan irq_save/irq_restore (simulasi IF), penanda konteks
+ * interrupt, dan allocator arena dengan injeksi kegagalan.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wos/task.h"
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (cond) {                                                     \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);     \
+        }                                                               \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                  \
+    do {                                                                \
+        unsigned long long _a = (unsigned long long)(a);                \
+        unsigned long long _b = (unsigned long long)(b);                \
+        if (_a == _b) {                                                 \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s == %s (0x%llx != 0x%llx)\n",        \
+                   __FILE__, __LINE__, #a, #b, _a, _b);                 \
+        }                                                               \
+    } while (0)
+
+/* --------------------- shim interrupt + allocator --------------------- */
+
+static int g_in_isr;
+static int g_if = 1;
+static int g_depth;
+static int g_underflow;
+static uint32_t g_saves;
+static uint32_t g_restores;
+
+uint64_t task_test_irq_save(void)
+{
+    uint64_t flags = (uint64_t)(g_if & 1);
+    g_saves++;
+    g_if = 0;
+    g_depth++;
+    return flags;
+}
+
+void task_test_irq_restore(uint64_t flags)
+{
+    g_restores++;
+    if (g_depth <= 0)
+        g_underflow++;
+    else
+        g_depth--;
+    g_if = (int)(flags & 1u);
+}
+
+int task_test_in_interrupt(void)
+{
+    return g_in_isr;
+}
+
+#define ARENA_SIZE (4u * 1024u * 1024u)
+static uint8_t g_arena[ARENA_SIZE] __attribute__((aligned(16)));
+static size_t g_used;
+static int g_fail_next;
+static uint32_t g_live_allocs;
+static uint64_t g_live_bytes;
+static uint32_t g_alloc_calls;
+
+void *task_test_alloc(uint64_t size)
+{
+    g_alloc_calls++;
+    if (g_fail_next > 0) {
+        g_fail_next--;
+        return 0;
+    }
+    uint64_t rounded = (size + 15u) & ~(uint64_t)15u;
+    if (g_used + rounded + 16u > ARENA_SIZE)
+        return 0;
+
+    uint8_t *p = &g_arena[g_used];
+    g_used += (size_t)(rounded + 16u);
+    *(uint64_t *)(void *)p = rounded; /* header ukuran untuk free */
+    g_live_allocs++;
+    g_live_bytes += rounded;
+    return p + 16; /* tetap 16-byte aligned */
+}
+
+void task_test_free(void *ptr)
+{
+    if (ptr == 0)
+        return;
+    uint8_t *p = (uint8_t *)ptr - 16;
+    uint64_t size = *(uint64_t *)(void *)p;
+    if (g_live_allocs > 0)
+        g_live_allocs--;
+    if (g_live_bytes >= size)
+        g_live_bytes -= size;
+}
+
+static void test_env_reset(void)
+{
+    g_in_isr = 0;
+    g_if = 1;
+    g_depth = 0;
+    g_underflow = 0;
+    g_saves = 0;
+    g_restores = 0;
+    g_used = 0;
+    g_fail_next = 0;
+    g_live_allocs = 0;
+    g_live_bytes = 0;
+    g_alloc_calls = 0;
+}
+
+static void fresh(void)
+{
+    test_env_reset();
+    task_test_reset();
+    task_init();
+}
+
+static int sections_ok(void)
+{
+    return g_saves == g_restores && g_depth == 0 && g_underflow == 0;
+}
+
+/* ---------------------------- helpers -------------------------------- */
+
+static void entry_a(void *ctx)
+{
+    (void)ctx;
+}
+
+static void entry_b(void *ctx)
+{
+    (void)ctx;
+}
+
+static wos_task_id_t make(const char *name)
+{
+    return task_create(name, entry_a, 0, 0);
+}
+
+/* ------------------------------ tests -------------------------------- */
+
+static void test_init(void)
+{
+    printf("[T01 inisialisasi]\n");
+    test_env_reset();
+    task_test_reset();
+
+    CHECK_EQ(task_init(), 1);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.capacity, WOS_TASK_MAX);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.ready, 0);
+    CHECK_EQ(st.running, 0);
+    CHECK_EQ(st.created, 0);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(task_current_id(), 0);
+}
+
+static void test_reinit(void)
+{
+    printf("[T02 init ulang tidak menghapus task]\n");
+    fresh();
+
+    wos_task_id_t id = make("satu");
+    CHECK(id != 0);
+
+    wos_task_stats_t before;
+    task_get_stats(&before);
+
+    CHECK_EQ(task_init(), 1); /* panggilan ulang */
+
+    wos_task_stats_t after;
+    task_get_stats(&after);
+    CHECK_EQ(after.used, before.used);
+    CHECK_EQ(after.created, before.created);
+    CHECK_EQ(after.stack_bytes, before.stack_bytes);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+}
+
+static void test_capacity(void)
+{
+    printf("[T03/T04 kapasitas 32 dan penolakan ke-33]\n");
+    fresh();
+
+    wos_task_id_t ids[WOS_TASK_MAX];
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        ids[i] = make("t");
+        CHECK(ids[i] != 0);
+    }
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, WOS_TASK_MAX);
+    CHECK_EQ(st.ready, WOS_TASK_MAX);
+    CHECK_EQ(st.rejected_no_slot, 0);
+
+    uint64_t live_before = g_live_bytes;
+    CHECK_EQ(make("ke-33"), 0);
+
+    task_get_stats(&st);
+    CHECK_EQ(st.used, WOS_TASK_MAX);
+    CHECK_EQ(st.rejected_no_slot, 1);
+    CHECK_EQ(g_live_bytes, live_before); /* stack yang terlanjur dialokasikan dibebaskan */
+}
+
+static void test_ids(void)
+{
+    printf("[T05/T06 ID unik dan slot reuse]\n");
+    fresh();
+
+    wos_task_id_t a = make("a");
+    wos_task_id_t b = make("b");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK(a != b);
+
+    /* ID berbeda juga untuk slot berbeda dengan generation sama. */
+    wos_task_info_t ia, ib;
+    CHECK_EQ(task_get_info(a, &ia), 1);
+    CHECK_EQ(task_get_info(b, &ib), 1);
+    CHECK(ia.id != ib.id);
+
+    /* Reuse slot: release lalu buat lagi. */
+    CHECK_EQ(task_release(a), 1);
+    CHECK_EQ(task_get_info(a, 0), 0);
+    CHECK_EQ(task_stack_ok(a), 0);
+
+    wos_task_id_t c = make("c");
+    CHECK(c != 0);
+    CHECK(c != a); /* generation naik, ID lama tidak valid */
+    CHECK(c != b);
+
+    /* ID lama tidak boleh cocok dengan task baru. */
+    CHECK_EQ(task_get_info(a, &ia), 0);
+    wos_task_info_t ic;
+    CHECK_EQ(task_get_info(c, &ic), 1);
+    CHECK_EQ(ic.state, WOS_TASK_READY);
+}
+
+static void test_stack_sizes(void)
+{
+    printf("[T07/T08/T09/T10/T20 ukuran stack]\n");
+    fresh();
+
+    /* default */
+    wos_task_id_t d = make("default");
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(d, &info), 1);
+    CHECK_EQ(info.stack_size, WOS_TASK_STACK_DEFAULT);
+
+    /* custom */
+    wos_task_id_t c = task_create("custom", entry_a, 0, 8192);
+    CHECK(c != 0);
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.stack_size, 8192);
+
+    /* minimum */
+    CHECK_EQ(task_create("kecil", entry_a, 0, WOS_TASK_STACK_MIN - 1), 0);
+    wos_task_id_t mn = task_create("min", entry_a, 0, WOS_TASK_STACK_MIN);
+    CHECK(mn != 0);
+
+    /* maksimum */
+    CHECK_EQ(task_create("besar", entry_a, 0, WOS_TASK_STACK_MAX + 1), 0);
+    wos_task_id_t mx = task_create("max", entry_a, 0, WOS_TASK_STACK_MAX);
+    CHECK(mx != 0);
+
+    /* overflow / nilai ekstrem ditolak sebelum penambahan apa pun */
+    CHECK_EQ(task_create("ovf", entry_a, 0, 0xFFFFFFFFu), 0);
+    CHECK_EQ(task_create("ovf2", entry_a, 0, WOS_TASK_STACK_MAX * 2u), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.rejected_invalid, 4);
+}
+
+static void test_invalid_input(void)
+{
+    printf("[T11/T12/T21 entry, context, dan konteks ISR]\n");
+    fresh();
+
+    /* entry NULL */
+    CHECK_EQ(task_create("x", 0, 0, 0), 0);
+    /* nama NULL / kosong */
+    CHECK_EQ(task_create(0, entry_a, 0, 0), 0);
+    CHECK_EQ(task_create("", entry_a, 0, 0), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.rejected_invalid, 3);
+
+    /* context NULL diterima */
+    wos_task_id_t id = task_create("nullctx", entry_a, 0, 0);
+    CHECK(id != 0);
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+    CHECK_EQ(info.context.rdi, 0);
+
+    /* dari konteks interrupt: ditolak, tidak mengubah apa pun */
+    uint32_t used_before = st.used;
+    g_in_isr = 1;
+    CHECK_EQ(task_create("isr", entry_a, 0, 0), 0);
+    g_in_isr = 0;
+
+    task_get_stats(&st);
+    CHECK_EQ(st.used, used_before + 1);
+    CHECK_EQ(st.rejected_invalid, 4);
+}
+
+static void test_name_copy(void)
+{
+    printf("[T13 nama disalin]\n");
+    fresh();
+
+    char buf[WOS_TASK_NAME_MAX];
+    memset(buf, 0, sizeof(buf));
+    strcpy(buf, "alpha");
+
+    wos_task_id_t id = task_create(buf, entry_a, 0, 0);
+    CHECK(id != 0);
+
+    /* ubah buffer pemanggil: nama task tidak boleh ikut berubah */
+    memset(buf, 'z', sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+    CHECK(strcmp(info.name, "alpha") == 0);
+    CHECK_EQ(info.name[WOS_TASK_NAME_MAX - 1], 0);
+
+    /* nama panjang dipotong dan tetap NUL-terminated */
+    wos_task_id_t l = task_create("0123456789ABCDEFGHIJ", entry_a, 0, 0);
+    CHECK(l != 0);
+    CHECK_EQ(task_get_info(l, &info), 1);
+    CHECK_EQ(strlen(info.name), WOS_TASK_NAME_MAX - 1);
+    CHECK(strcmp(info.name, "0123456789ABCDE") == 0);
+}
+
+static void test_alloc_failure(void)
+{
+    printf("[T14 kegagalan alokasi tidak meninggalkan task]\n");
+    fresh();
+
+    wos_task_stats_t before;
+    task_get_stats(&before);
+    uint64_t live_before = g_live_bytes;
+
+    g_fail_next = 1;
+    CHECK_EQ(make("gagal"), 0);
+
+    wos_task_stats_t after;
+    task_get_stats(&after);
+    CHECK_EQ(after.used, before.used);
+    CHECK_EQ(after.created, before.created);
+    CHECK_EQ(after.rejected_alloc, 1);
+    CHECK_EQ(g_live_bytes, live_before); /* tidak ada kebocoran */
+
+    /* slot masih dapat dipakai setelah kegagalan */
+    wos_task_id_t ok = make("ok");
+    CHECK(ok != 0);
+    CHECK_EQ(task_stack_ok(ok), 1);
+}
+
+static void test_stack_layout(void)
+{
+    printf("[T15/T19 alignment dan layout stack]\n");
+    fresh();
+
+    wos_task_id_t id = make("layout");
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+
+    /* canary menempati 16 byte pertama alokasi */
+    CHECK_EQ((uintptr_t)info.stack_alloc % 16, 0);
+    CHECK_EQ((uintptr_t)info.stack_top % 16, 0);
+
+    /* stack efektif tepat sebesar yang diminta, di atas canary */
+    CHECK_EQ((uintptr_t)info.stack_top - (uintptr_t)info.stack_alloc,
+             WOS_TASK_CANARY_BYTES + info.stack_size);
+
+    /* rsp awal: ABI System V — rsp % 16 == 8 seperti setelah `call` */
+    CHECK_EQ(info.context.rsp % 16, 8);
+    CHECK_EQ(info.context.rsp, (uintptr_t)info.stack_top - 8);
+
+    /* slot return address ada di dalam stack dan masih placeholder */
+    CHECK_EQ(*(uint64_t *)(uintptr_t)info.context.rsp, 0);
+
+    /* rsp berada di dalam area stack, bukan di canary */
+    CHECK(info.context.rsp >= (uintptr_t)info.stack_alloc + WOS_TASK_CANARY_BYTES);
+    CHECK(info.context.rsp < (uintptr_t)info.stack_top);
+}
+
+static void test_canary(void)
+{
+    printf("[T16/T17 canary valid dan terdeteksi rusak]\n");
+    fresh();
+
+    wos_task_id_t id = make("canary");
+    CHECK_EQ(task_stack_ok(id), 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+
+    uint64_t *canary = (uint64_t *)(void *)info.stack_alloc;
+    uint64_t saved0 = canary[0];
+    uint64_t saved1 = canary[1];
+
+    /* simulasi overflow yang mencapai canary */
+    canary[0] = saved0 ^ 0xFFu;
+    CHECK_EQ(task_stack_ok(id), 0);
+
+    canary[0] = saved0;
+    CHECK_EQ(task_stack_ok(id), 1);
+
+    canary[1] = saved1 ^ 0xFFu;
+    CHECK_EQ(task_stack_ok(id), 0);
+
+    canary[1] = saved1;
+    CHECK_EQ(task_stack_ok(id), 1);
+
+    /* ID tidak dikenal */
+    CHECK_EQ(task_stack_ok(0), 0);
+    CHECK_EQ(task_stack_ok(id + 0x1000), 0);
+}
+
+static void test_initial_context(void)
+{
+    printf("[T18 initial context deterministik]\n");
+    fresh();
+
+    static int payload_a;
+    static int payload_b;
+
+    wos_task_id_t a = task_create("ctx-a", entry_a, &payload_a, 0);
+    wos_task_id_t b = task_create("ctx-b", entry_b, &payload_b, 0);
+    CHECK(a != 0);
+    CHECK(b != 0);
+
+    wos_task_info_t ia, ib;
+    CHECK_EQ(task_get_info(a, &ia), 1);
+    CHECK_EQ(task_get_info(b, &ib), 1);
+
+    /* register callee-saved dimulai dari nol, eksplisit */
+    CHECK_EQ(ia.context.r15, 0);
+    CHECK_EQ(ia.context.r14, 0);
+    CHECK_EQ(ia.context.r13, 0);
+    CHECK_EQ(ia.context.r12, 0);
+    CHECK_EQ(ia.context.rbx, 0);
+    CHECK_EQ(ia.context.rbp, 0);
+
+    CHECK_EQ(ia.context.rip, (uintptr_t)entry_a);
+    CHECK_EQ(ib.context.rip, (uintptr_t)entry_b);
+    CHECK_EQ(ia.context.rdi, (uintptr_t)&payload_a);
+    CHECK_EQ(ib.context.rdi, (uintptr_t)&payload_b);
+    CHECK_EQ(ia.context.rflags, WOS_TASK_RFLAGS_INIT);
+    CHECK_EQ(ia.context.rflags & 0x200u, 0x200u); /* IF=1 */
+
+    /* dua task berbeda punya stack berbeda */
+    CHECK(ia.context.rsp != ib.context.rsp);
+
+    /* deterministik: task ketiga dengan parameter sama menghasilkan field
+     * non-stack yang identik dengan task pertama */
+    wos_task_id_t c = task_create("ctx-c", entry_a, &payload_a, 0);
+    wos_task_info_t ic;
+    CHECK_EQ(task_get_info(c, &ic), 1);
+    CHECK_EQ(ic.context.rip, ia.context.rip);
+    CHECK_EQ(ic.context.rdi, ia.context.rdi);
+    CHECK_EQ(ic.context.rflags, ia.context.rflags);
+    CHECK_EQ(ic.context.r15, ia.context.r15);
+    CHECK_EQ(ic.context.rbp, ia.context.rbp);
+}
+
+static void test_if_preserved(void)
+{
+    printf("[T22 IF dipertahankan]\n");
+    fresh();
+
+    test_env_reset();
+    wos_task_id_t id = make("if");
+    CHECK(id != 0);
+    CHECK_EQ(g_if, 1);
+    CHECK_EQ(sections_ok(), 1);
+
+    test_env_reset();
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(g_if, 1);
+    CHECK_EQ(sections_ok(), 1);
+
+    test_env_reset();
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+    CHECK_EQ(g_if, 1);
+    CHECK_EQ(sections_ok(), 1);
+
+    test_env_reset();
+    CHECK_EQ(task_stack_ok(id), 1);
+    CHECK_EQ(g_if, 1);
+
+    test_env_reset();
+    CHECK_EQ(task_release(id), 1);
+    CHECK_EQ(g_if, 1);
+    CHECK_EQ(sections_ok(), 1);
+
+    /* IF awal 0 juga dipertahankan */
+    test_env_reset();
+    g_if = 0;
+    CHECK(make("if0") != 0); /* ID valid meski IF=0 */
+    CHECK_EQ(g_if, 0);
+    CHECK_EQ(sections_ok(), 1);
+}
+
+static void test_release_rules(void)
+{
+    printf("[release: ID tidak dikenal dan slot kembali UNUSED]\n");
+    fresh();
+
+    CHECK_EQ(task_release(0), 0);
+    CHECK_EQ(task_release(0xDEADBEEF), 0);
+
+    wos_task_id_t id = make("rel");
+    CHECK(id != 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 1);
+    uint64_t bytes = st.stack_bytes;
+    CHECK(bytes > 0);
+
+    CHECK_EQ(task_release(id), 1);
+
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(st.created, 1); /* statistik pembuatan tidak ikut direset */
+    CHECK_EQ(task_release(id), 0); /* sudah dilepas */
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("WowokOS Next - unit test model task\n\n");
+
+    test_init();
+    test_reinit();
+    test_capacity();
+    test_ids();
+    test_stack_sizes();
+    test_invalid_input();
+    test_name_copy();
+    test_alloc_failure();
+    test_stack_layout();
+    test_canary();
+    test_initial_context();
+    test_if_preserved();
+    test_release_rules();
+
+    printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

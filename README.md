@@ -1051,6 +1051,118 @@ Perintah `idle` mencetak penghitung itu beserta keputusan saat ini
 (`idle_can_hlt`). Boot dump juga mencetak blok `-- idle --` sebelum loop
 dimulai, sehingga terlihat apakah syarat HLT terpenuhi di platform tersebut.
 
+## N7.6b.1: model task, stack, dan initial context
+
+Fondasi task management. **Belum ada scheduler, ready queue, context switch,
+yield, atau eksekusi task** — tidak ada task yang pernah berjalan pada
+milestone ini.
+
+### TCB dan task ID
+
+TCB disimpan di array statis `g_tasks[32]`; tidak ada alokasi heap untuk
+metadata. State: `UNUSED`, `READY`, `RUNNING`, `TERMINATED`, dan `BLOCKED`
+(reserved, belum dipakai).
+
+| Field | Isi |
+|---|---|
+| `state` | state task |
+| `generation` | penghitung pemakaian slot |
+| `id` | `(generation << 8) \| slot` |
+| `name[16]` | salinan nama, selalu NUL-terminated |
+| `entry`, `context` | fungsi masuk dan pointer opaque milik pemanggil |
+| `stack_alloc`, `stack_alloc_size` | awal alokasi (canary) dan ukuran total |
+| `stack_top`, `stack_size` | alamat tertinggi (16-aligned) dan ukuran efektif |
+| `canary` | nilai canary task ini |
+| `ctx` | `wos_task_context_t` |
+
+ID 0 tidak pernah valid dan berarti "tidak ada task". Generation bertambah
+setiap slot dipakai ulang, sehingga ID lama tidak pernah cocok lagi dengan
+task baru (`slot_by_id` membandingkan ID penuh, bukan hanya nomor slot).
+Benturan baru mungkin setelah 2^32 pemakaian ulang slot yang sama.
+
+Bootstrap/idle bukan task: `task_current_id()` mengembalikan 0 selama tidak
+ada task berstatus `RUNNING`.
+
+### Stack
+
+| Batas | Nilai | Alasan |
+|---|---|---|
+| default | 16 KiB | cukup untuk task kernel yang memakai printf/heap |
+| minimum | 4 KiB | canary 16 B + frame ABI + beberapa frame pemanggilan |
+| maksimum | 32 KiB | 32 task x 32 KiB = 1 MiB = setengah heap 2 MiB |
+
+Ukuran 0 berarti default. Nilai di luar rentang ditolak **sebelum** penambahan
+apa pun, jadi tidak ada overflow aritmetika. Stack dialokasikan lewat
+`kmalloc()` (bukan PMM) sebesar `canary + stack + 15`, lalu:
+
+```
+alloc (16-aligned)          top = align_down(alloc + total, 16)
++----------------+-----------------------------+
+| canary 2 word  |  stack (tumbuh ke bawah)    |
++----------------+-----------------------------+
+                  ^ stack_alloc + 16            ^ stack_top
+```
+
+`stack_top - (stack_alloc + 16) == stack_size` tepat, sehingga pembulatan
+alignment tidak mempersempit stack. Bila allocator tidak memberi alignment
+16 byte, permintaan ditolak — bukan diam-diam diperkecil.
+
+Kegagalan (slot penuh atau alokasi gagal) membebaskan stack dan
+mengembalikan slot ke `UNUSED`; tidak ada task setengah jadi yang terlihat
+karena `state` baru berubah ke `READY` setelah semua field siap.
+
+### Canary
+
+Dua word di awal alokasi, nilainya `seed ^ (slot+1) << 32 ^ generation`
+sehingga berbeda antar task dan antar pemakaian slot. `task_stack_ok(id)`
+membaca tepat dua word itu — tidak pernah melewati alokasi.
+
+Canary hanya mendeteksi kerusakan yang **mencapai** area canary, yaitu
+overflow yang cukup dalam. Canary bukan proteksi terhadap semua overflow, dan
+milestone ini tidak menambahkan guard page lewat VMM.
+
+### Initial context
+
+```c
+typedef struct {
+    uint64_t r15, r14, r13, r12, rbx, rbp;  /* offset 0..40 */
+    uint64_t rsp;                            /* 48 */
+    uint64_t rip;                            /* 56 */
+    uint64_t rflags;                         /* 64 */
+    uint64_t rdi;                            /* 72 — argumen entry */
+} wos_task_context_t;                        /* 80 byte, tanpa padding */
+```
+
+- `r15..rbp = 0` eksplisit, `rflags = 0x202` (IF=1), `rip = entry`,
+  `rdi = context`.
+- `rsp = stack_top - 8` dan `stack_top % 16 == 0`, sehingga entry melihat
+  `rsp % 16 == 8` persis seperti setelah `call` (ABI System V).
+- Slot return address di `[rsp]` diisi 0 sebagai placeholder. N7.6b.2 wajib
+  menggantinya dengan trampoline exit sebelum task pertama dijalankan.
+
+Desain yang dipilih: context eksplisit di TCB, bukan frame palsu di stack.
+Switch nanti cukup menyimpan/memulihkan 10 field 8-byte lalu `jmp` ke `rip`;
+tidak ada padding tersembunyi dan seluruh isi context dapat diperiksa dari
+host test. Alternatif "push register ke stack lalu tukar rsp" lebih ringkas
+di assembly tetapi menyembunyikan state di dalam stack task, sehingga lebih
+sulit diaudit dan diuji.
+
+### API
+
+```c
+int          task_init(void);
+wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
+                          void *context, uint32_t stack_size);
+int          task_release(wos_task_id_t id);
+wos_task_id_t task_current_id(void);
+int          task_stack_ok(wos_task_id_t id);
+void         task_get_stats(wos_task_stats_t *out);
+int          task_get_info(wos_task_id_t id, wos_task_info_t *out);
+```
+
+`task_release()` adalah primitif pengelolaan slot (membebaskan stack dan
+menandai slot `UNUSED`), bukan task exit: tidak ada perpindahan context.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -1121,6 +1233,20 @@ dimulai, sehingga terlihat apakah syarat HLT terpenuhi di platform tersebut.
 29. **Pointer `context` tidak divalidasi.** Queue tidak mengetahui masa hidup
     objek; pointer ke stack lokal yang sudah keluar cakupannya menjadi dangling
     dan merupakan bug pemanggil.
+30. **Task belum pernah dijalankan.** N7.6b.1 hanya menyiapkan TCB, stack, dan
+    initial context; belum ada scheduler, ready queue, atau context switch.
+    `task_current_id()` selalu 0 karena tidak ada task berstatus `RUNNING`.
+31. **Initial context belum dikonsumsi siapa pun.** Layout dan alignment sudah
+    ditetapkan, tetapi belum ada assembly yang memulihkannya; slot return
+    address masih placeholder 0 dan wajib diganti trampoline exit di N7.6b.2.
+32. **Canary bukan guard page.** Hanya mendeteksi kerusakan yang mencapai dua
+    word di dasar alokasi; overflow yang berhenti di tengah stack tidak
+    terdeteksi.
+33. **`task_release()` bukan task exit.** Hanya membebaskan slot yang tidak
+    sedang berjalan; tidak ada perpindahan context maupun penjadwalan ulang.
+34. **Stack task memakai heap yang sama** dengan subsistem lain (2 MiB). 32
+    task dengan stack maksimum menghabiskan 1 MiB; kombinasi lain dibatasi oleh
+    sisa heap, bukan oleh `WOS_TASK_STACK_MAX`.
 
 ## Lisensi font
 

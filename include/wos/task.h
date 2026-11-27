@@ -1,0 +1,173 @@
+#ifndef WOS_TASK_H
+#define WOS_TASK_H
+
+#include <stdint.h>
+
+/*
+ * Model task (N7.6b.1).
+ *
+ * Milestone ini HANYA menyediakan metadata, stack, canary, dan initial
+ * context. Belum ada scheduler, ready queue, context switch, yield, atau
+ * eksekusi task: tidak ada task yang pernah berjalan.
+ *
+ * TCB disimpan di array statis; stack dialokasikan dari kernel heap.
+ */
+
+#define WOS_TASK_MAX 32
+#define WOS_TASK_NAME_MAX 16
+
+/*
+ * Batas ukuran stack.
+ *
+ * MIN 4 KiB: ruang terkecil yang masih menampung canary 16 B, satu frame
+ * ABI 16 B, dan beberapa frame pemanggilan (printf kernel memakai ~1 KiB).
+ * Di bawah itu stack tidak dapat dipakai untuk kode kernel nyata.
+ *
+ * MAX 32 KiB: 32 task x 32 KiB = 1 MiB, yaitu setengah dari heap 2 MiB
+ * (WOS_HEAP_SIZE). Dengan batas ini seluruh slot masih dapat diisi stack
+ * maksimum tanpa menghabiskan heap untuk keperluan lain.
+ */
+#define WOS_TASK_STACK_DEFAULT (16u * 1024u)
+#define WOS_TASK_STACK_MIN (4u * 1024u)
+#define WOS_TASK_STACK_MAX (32u * 1024u)
+
+/* Canary dua word di dasar alokasi stack. */
+#define WOS_TASK_CANARY_WORDS 2u
+#define WOS_TASK_CANARY_BYTES (WOS_TASK_CANARY_WORDS * 8u)
+
+/* RFLAGS awal task: bit 1 selalu 1, IF=1 (task berjalan dengan interrupt
+ * aktif; context switch nanti tidak boleh mengubah ini). */
+#define WOS_TASK_RFLAGS_INIT 0x202ull
+
+/*
+ * ID task: 0 tidak pernah valid (0 = "tidak ada task").
+ * Bentuk: (generation << 8) | slot. Generation bertambah setiap slot dipakai
+ * ulang, jadi ID lama tidak pernah cocok lagi dengan task baru. Benturan baru
+ * mungkin setelah 2^32 pemakaian ulang slot yang sama.
+ */
+typedef uint64_t wos_task_id_t;
+
+typedef void (*wos_task_entry_t)(void *context);
+
+typedef enum {
+    WOS_TASK_UNUSED = 0,
+    WOS_TASK_READY,
+    WOS_TASK_RUNNING,
+    WOS_TASK_TERMINATED,
+    /* Reserved untuk N7.6b berikutnya; belum pernah dipakai. */
+    WOS_TASK_BLOCKED
+} wos_task_state_t;
+
+/*
+ * Konteks CPU yang disimpan di TCB — bukan global state.
+ *
+ * Urutan field adalah kontrak untuk assembly context switch N7.6b.2: seluruh
+ * field berukuran 8 byte dan berurutan, sehingga switch dapat memindahkan
+ * blok ini dengan mov berurutan tanpa padding tersembunyi.
+ *
+ *   offset  0  r15
+ *           8  r14
+ *          16  r13
+ *          24  r12
+ *          32  rbx
+ *          40  rbp
+ *          48  rsp
+ *          56  rip
+ *          64  rflags
+ *          72  rdi   (argumen entry; dipulihkan switch sebelum lompat ke rip)
+ *
+ * rdi disertakan karena entry task menerima `void *context` di RDI menurut
+ * ABI System V. Tanpa field ini, switch harus memakai trampoline tambahan.
+ */
+typedef struct {
+    uint64_t r15;
+    uint64_t r14;
+    uint64_t r13;
+    uint64_t r12;
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t rsp;
+    uint64_t rip;
+    uint64_t rflags;
+    uint64_t rdi;
+} wos_task_context_t;
+
+typedef struct {
+    uint32_t capacity;
+    uint32_t used;
+    uint32_t ready;
+    uint32_t running;
+    uint32_t terminated;
+    uint32_t blocked;
+
+    uint64_t created;
+    uint64_t rejected_invalid; /* input salah, ukuran stack salah, dari ISR */
+    uint64_t rejected_no_slot; /* seluruh slot terpakai */
+    uint64_t rejected_alloc;   /* alokasi stack gagal */
+
+    uint64_t stack_bytes;      /* total byte stack yang sedang teralokasi */
+} wos_task_stats_t;
+
+/* Snapshot satu task untuk diagnostik dan pengujian. */
+typedef struct {
+    wos_task_id_t id;
+    wos_task_state_t state;
+    char name[WOS_TASK_NAME_MAX];
+
+    uint8_t *stack_alloc;  /* awal alokasi (canary) */
+    uint8_t *stack_top;    /* alamat tertinggi stack (16-byte aligned) */
+    uint32_t stack_size;   /* ukuran stack efektif */
+    uint64_t canary;
+
+    wos_task_context_t context;
+} wos_task_info_t;
+
+/*
+ * Inisialisasi satu kali. Panggilan berikutnya idempoten: tidak menghapus
+ * task yang sudah dibuat dan tidak mereset statistik.
+ */
+int task_init(void);
+
+/*
+ * Membuat task: mengalokasikan stack dari kernel heap, menulis canary, dan
+ * menyiapkan initial context. Mengembalikan ID task, atau 0 bila ditolak.
+ *
+ * Ditolak bila: dipanggil dari konteks interrupt, name/entry NULL atau name
+ * kosong, atau stack_size di luar [MIN, MAX] (0 berarti default).
+ *
+ * Pemanggil memiliki `context`; queue hanya menyimpan pointer. Stack tidak
+ * pernah dialokasikan sebagian: kegagalan mengembalikan slot ke UNUSED dan
+ * membebaskan stack.
+ */
+wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
+                          void *context, uint32_t stack_size);
+
+/*
+ * Melepas task yang tidak sedang berjalan: membebaskan stack dan
+ * mengembalikan slot ke UNUSED. Generation tetap dinaikkan pada pemakaian
+ * berikutnya, jadi ID lama tetap tidak valid.
+ *
+ * Ditolak untuk task RUNNING atau ID yang tidak dikenal. Ini primitif
+ * pengelolaan slot, bukan task exit: tidak ada perpindahan context.
+ */
+int task_release(wos_task_id_t id);
+
+/* ID task yang sedang RUNNING, atau 0 bila tidak ada (bootstrap/idle bukan
+ * task dan tidak memiliki slot). */
+wos_task_id_t task_current_id(void);
+
+/* 1 bila canary stack task utuh. 0 bila task tidak dikenal atau canary rusak. */
+int task_stack_ok(wos_task_id_t id);
+
+/* Snapshot statistik. `out` NULL diabaikan. */
+void task_get_stats(wos_task_stats_t *out);
+
+/* Snapshot satu task. 0 bila ID tidak dikenal. */
+int task_get_info(wos_task_id_t id, wos_task_info_t *out);
+
+#ifdef WOS_HOST_TEST
+/* Reset penuh untuk host test; tidak ada di build kernel. */
+void task_test_reset(void);
+#endif
+
+#endif /* WOS_TASK_H */
