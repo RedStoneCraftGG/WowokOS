@@ -896,6 +896,90 @@ karena itu belum membuktikan apa pun. Perbaikannya:
 Hasil: boot normal `cs_runs = 2` (IF=1 lalu IF=0), boot `tcal` `cs_runs = 1`
 (IF=0 saja, `if1_tested = 0`).
 
+## N7.5f: work queue kernel generik
+
+Produsen (ISR atau konteks kernel) memasukkan pekerjaan ke ring buffer FIFO
+statis; worker di loop idle mengambilnya dan menjalankan callback **di konteks
+kernel normal**. Callback tidak pernah dijalankan di ISR, di dalam
+`interrupt_dispatch()`, di jalur EOI, di exception handler, atau di dalam
+critical section queue.
+
+| Properti | Nilai |
+|---|---|
+| Kapasitas | 64 entri, statis (`KWORK_QUEUE_CAPACITY`) |
+| Struktur | ring buffer FIFO, head/tail/count |
+| Budget default | 8 callback per iterasi loop (`KWORK_DEFAULT_BUDGET`) |
+| Overflow | entri baru ditolak (`rejected_full`), entri lama utuh |
+| Alokasi | tidak ada — queue statis, tanpa heap |
+| Blocking | tidak ada |
+| Prioritas / coalescing / cancellation | tidak ada |
+| SMP | tidak ada |
+| Scheduler / kernel thread | tidak ada |
+
+### API
+
+```c
+int      kwork_init(void);
+int      kwork_schedule(kwork_callback_t callback, void *context);
+uint32_t kwork_run(uint32_t budget);
+int      kwork_pending(void);
+void     kwork_get_stats(kwork_stats_t *stats);
+```
+
+- `kwork_init()` mengosongkan queue dan statistik; harus dipanggil sebelum
+  produsen mana pun aktif. Menolak bila worker sedang berjalan.
+- `kwork_schedule()` aman dari ISR maupun konteks kernel. Menolak callback
+  NULL, queue yang belum diinisialisasi, dan queue penuh — tanpa mengubah
+  entri yang ada dan tanpa alokasi.
+- `kwork_run(budget)` hanya boleh dari konteks kernel normal. Ditolak bila
+  dipanggil dari konteks interrupt, bila IF=0, atau bila worker lain sedang
+  aktif (rekursif). Callback dijalankan tanpa memegang lock queue dan tanpa
+  interrupt dimatikan, sehingga callback boleh menjadwalkan kerja baru.
+- `kwork_pending()` dan `kwork_get_stats()` memberikan snapshot konsisten.
+
+### Konteks interrupt
+
+`IF=0` **bukan** penanda konteks interrupt: kode kernel normal juga mematikan
+interrupt di critical section. Penandanya `irq_in_interrupt_context()`, yaitu
+kedalaman `interrupt_dispatch()`. Exception CPU tidak melewati jalur itu dan
+tidak diubah oleh milestone ini.
+
+`kwork_run()` tetap menolak IF=0 sebagai pagar tambahan, walau bukan bukti
+konteks interrupt.
+
+### Kepemilikan `context`
+
+Queue hanya menyimpan pointer; objek tidak disalin dan tidak dibebaskan.
+Pemanggil memiliki masa hidup objek dan harus menjaminnya tetap valid sampai
+callback selesai. **Pointer ke variabel lokal stack tidak aman** kecuali masa
+hidupnya lebih luar daripada `kwork_run()`. `context` boleh NULL.
+
+### Statistik
+
+`scheduled` menghitung entri yang **diterima**; percobaan yang ditolak dicatat
+terpisah di `rejected_full` dan `rejected_invalid`. `executed` bertambah saat
+callback diambil dari queue (tepat sebelum dipanggil), sehingga identitas
+`scheduled == executed + pending` berlaku pada setiap snapshot — termasuk saat
+callback sedang berjalan. `scheduled + rejected_full` = seluruh percobaan
+enqueue. `high_watermark` adalah jumlah entri tertunda maksimum yang pernah
+tercapai dan tidak turun saat queue dikuras.
+
+### Demonstrasi ISR → worker
+
+ISR LAPIC timer menjadwalkan satu pekerjaan pada tick 300 (sekali saja), lalu
+tidak pernah lagi. Callback hanya mencatat konteks — tanpa log maupun alokasi
+di dalam ISR. Urutan EOI timer tidak berubah; penjadwalan dilakukan setelah
+EOI.
+
+```
+kwork_demo_scheduled = 1      kwork_demo_sched_tick = 300
+kwork_demo_runs = 1           kwork_demo_run_tick = 300
+kwork_demo_in_interrupt = 0   kwork_demo_if = 1
+```
+
+`in_interrupt = 0` dan `IF = 1` membuktikan callback berjalan di konteks kernel
+normal, bukan di dalam ISR.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -955,6 +1039,16 @@ Hasil: boot normal `cs_runs = 2` (IF=1 lalu IF=0), boot `tcal` `cs_runs = 1`
     dipanggil dari loop idle, jadi jendela bisa memanjang bila kernel sibuk dan
     ambang efektif ikut turun. Pada laju ketik terukur (46–200 IRQ/s) margin
     masih ≥10× terhadap ambang 2000.
+26. **Worker memeriksa queue setiap iterasi loop.** Dengan queue kosong itu
+    berarti satu critical section pendek per iterasi; `kwork_run_calls` tumbuh
+    sangat cepat (~1,8 juta/detik di QEMU) dan bukan ukuran beban kerja.
+27. **Budget membatasi jumlah callback, bukan durasi.** Callback yang lambat
+    menunda callback berikutnya dan seluruh iterasi loop; tidak ada preemption.
+28. **Tidak ada prioritas, coalescing, atau cancellation.** Satu entri = satu
+    pemanggilan callback; pekerjaan yang sudah masuk tidak dapat dibatalkan.
+29. **Pointer `context` tidak divalidasi.** Queue tidak mengetahui masa hidup
+    objek; pointer ke stack lokal yang sudah keluar cakupannya menjadi dangling
+    dan merupakan bug pemanggil.
 
 ## Lisensi font
 

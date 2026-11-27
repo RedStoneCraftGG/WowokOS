@@ -1236,7 +1236,94 @@ bekerja.
 - Ambang storm, algoritma deteksi, struktur registry, API klaim, dispatcher,
   EOI, routing, dan urutan aktivasi IRQ1 tidak berubah.
 
-## Keterbatasan yang diketahui (status N1–N7.5e.2)
+## N7.5f — work queue kernel generik
+
+Queue FIFO statis 64 entri. Produsen boleh ISR, konsumen hanya konteks kernel
+normal, callback tidak pernah dijalankan di dalam critical section.
+
+### Unit test host
+
+```
+ok  306 lulus, 0 gagal (work queue)
+```
+
+| Uji | Isi |
+|---|---|
+| WK01 inisialisasi | queue kosong, seluruh statistik nol, `get_stats(NULL)` aman |
+| WK02 enqueue | entri diterima, `pending=1`, `scheduled=1`, `high_watermark=1` |
+| WK03 FIFO | tiga entri dieksekusi berurutan 1,2,3 |
+| WK04 kapasitas | 64 entri diterima, `high_watermark=64` |
+| WK05 overflow | entri ke-65 ditolak, 64 entri lama utuh dan tereksekusi tepat sekali |
+| WK06 callback NULL | ditolak, `rejected_invalid=1`, queue tetap kosong |
+| WK07 budget | 0 / 1 / 8 / 100: tidak pernah melebihi budget, sisa tetap tertunda |
+| WK08 reentrant | callback A menjadwalkan C → urutan `A → B → C` |
+| worker rekursif | `kwork_run()` dari callback ditolak, state worker utuh, kerja berikutnya tetap jalan |
+| WK09 konteks | konteks interrupt dan IF=0 ditolak; kerja tetap tertunda lalu dieksekusi setelah konteks normal |
+| WK10 flag | setiap critical section memulihkan nilai yang ia simpan (save/restore berpasangan) |
+| WK11 snapshot | `scheduled == executed + pending` tetap berlaku saat snapshot diambil DARI DALAM callback |
+| WK14 high watermark | 0 → 10 → 64, tidak turun saat drain |
+| WK15 burst | 100 percobaan → 64 diterima, 36 ditolak; 64 tereksekusi berurutan |
+| WK16 beban | 80 produksi/80 eksekusi, `pending=0`; overload 200 → 136 ditolak tercatat |
+| budget vs self-scheduling | callback yang menjadwalkan diri tetap dibatasi budget, sisanya tertunda |
+
+### CI
+
+Seluruh matriks lulus: 14 suite host (total 2202 assert), boot positif,
+`-cpu max`, headless, BootInfo rusak, `ud/gp/pf/vmm-unmap/nx-exec/ro-write`,
+`no-ps2`, timer trace, `tcal`, `after-timer`, `apic-none`, `apic-mmio`,
+`pat-nonuc`, input QMP, fallback IRQ1, konflik, sesi QMP konflik, rebuild.
+
+### Boot normal
+
+```
+-- kwork --
+  kwork_capacity = 64
+  kwork_budget = 8
+  kwork_scheduled = 0
+  kwork_executed = 0
+  kwork_pending = 0
+  kwork_high_watermark = 0
+  kwork_rejected_full = 0
+  kwork_rejected_invalid = 0
+  kwork_in_interrupt = 0
+```
+
+Queue siap sebelum produsen mana pun, dan belum ada callback yang berjalan
+sebelum loop utama.
+
+### Handoff ISR → worker (sesi QMP)
+
+```
+  kwork_scheduled = 1
+  kwork_executed = 1
+  kwork_pending = 0
+  kwork_high_watermark = 1
+  kwork_in_interrupt = 0
+  kwork_demo_scheduled = 1
+  kwork_demo_sched_tick = 300
+  kwork_demo_runs = 1
+  kwork_demo_in_interrupt = 0
+  kwork_demo_if = 1
+  kwork_demo_run_tick = 300
+```
+
+ISR timer menjadwalkan pada tick 300, callback berjalan pada tick yang sama
+tetapi setelah ISR keluar: `in_interrupt = 0`, `IF = 1`, dan hanya satu kali.
+Timer tetap melayani 100 Hz dan EOI tetap seimbang; sesi yang sama mencatat
+1074 interrupt / 1074 EOI untuk 534 tombol, queue input 1070, 0 dibuang.
+
+### Catatan N7.5f
+
+- Konteks interrupt dideteksi dengan kedalaman `interrupt_dispatch()`
+  (`irq_in_interrupt_context()`), bukan dari IF. Exception tidak diubah.
+- `kwork_run()` menolak IF=0 sebagai pagar tambahan meski IF=0 bukan bukti
+  konteks interrupt.
+- Worker dipanggil setiap iterasi loop idle dengan budget 8; tidak ada `hlt`
+  di loop, jadi tidak ada pekerjaan yang tertahan saat CPU tidur.
+- `scheduled` menghitung entri yang diterima; percobaan yang ditolak tercatat
+  di `rejected_full`/`rejected_invalid`.
+
+## Keterbatasan yang diketahui (status N1–N7.5f)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

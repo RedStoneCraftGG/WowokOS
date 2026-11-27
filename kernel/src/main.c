@@ -21,6 +21,7 @@
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
+#include "wos/kwork.h"
 #include "wos/log.h"
 #include "wos/madt.h"
 #include "wos/mem.h"
@@ -247,6 +248,23 @@ static void dump_irqres(void)
     dump_irqres_named("");
 }
 
+static void dump_kwork(void)
+{
+    kwork_stats_t st;
+    kwork_get_stats(&st);
+
+    kputs("\n-- kwork --\n");
+    kprintf_kv("kwork_capacity", KWORK_QUEUE_CAPACITY);
+    kprintf_kv("kwork_budget", KWORK_DEFAULT_BUDGET);
+    kprintf_kv("kwork_scheduled", st.scheduled);
+    kprintf_kv("kwork_executed", st.executed);
+    kprintf_kv("kwork_pending", st.pending);
+    kprintf_kv("kwork_high_watermark", st.high_watermark);
+    kprintf_kv("kwork_rejected_full", st.rejected_full);
+    kprintf_kv("kwork_rejected_invalid", st.rejected_invalid);
+    kprintf_kv("kwork_in_interrupt", irq_in_interrupt_context() ? 1 : 0);
+}
+
 static void dump_console(void)
 {
     const wos_term_t *t = console_terminal();
@@ -425,6 +443,12 @@ void kernel_main(const wos_bootinfo_t *bi)
     *(volatile uint64_t *)(uintptr_t)0xFFFFFFFF90000000ULL = 1;
 #endif
 
+    /* --- N7.5f: work queue ---
+     * Diinisialisasi SEBELUM produsen mana pun diaktifkan (timer di bawah). */
+    if (!kwork_init())
+        kpanic("inisialisasi work queue gagal");
+    klog(WOS_LOG_INFO, "work queue siap: 64 entri, budget 8 per iterasi");
+
     /* --- N7.5c: LAPIC timer ---
      * Ditempatkan setelah seluruh fault injection lama supaya uji N5-N7.3
      * tetap berjalan dengan IF=0 seperti sebelumnya. */
@@ -469,6 +493,7 @@ void kernel_main(const wos_bootinfo_t *bi)
     }
     dump_input(kb_ok, timer_ok);
     dump_irqres();
+    dump_kwork();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*
@@ -643,6 +668,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     shell_start();
     for (;;) {
         shell_task();
+        /* Worker: hanya konteks kernel normal, budget tetap 8 per iterasi.
+         * Callback berjalan tanpa memegang lock queue dan tanpa interrupt
+         * dimatikan. */
+        (void)kwork_run(KWORK_DEFAULT_BUDGET);
         __asm__ volatile("pause");
     }
 }

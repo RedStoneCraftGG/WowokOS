@@ -107,6 +107,10 @@ SCENARIO = [
     ("type", "hist"), ("key", "ret"),
     # stress: 300 karakter berturut-turut (N7.5e)
     ("type", "y" * 300), ("key", "ret"),
+    # status work queue + bukti handoff ISR -> worker (N7.5f).
+    # Dijalankan SEBELUM "irq" supaya seluruh tombol sesi ini ikut terhitung
+    # oleh statistik interrupt di bawah.
+    ("type", "work"), ("key", "ret"),
     # statistik interrupt keyboard (N7.5d/N7.5e)
     ("type", "irq"), ("key", "ret"),
 ]

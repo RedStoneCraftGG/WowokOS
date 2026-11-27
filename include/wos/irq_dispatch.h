@@ -36,6 +36,14 @@ void irq_set_platform(void (*lapic_eoi)(void), void (*pic_eoi)(void),
 
 void interrupt_dispatch(wos_regs_t *r);
 
+/*
+ * Konteks interrupt (N7.5f): bernilai 1 selama interrupt_dispatch() berjalan,
+ * yaitu selama handler perangkat dieksekusi. IF=0 saja tidak cukup untuk
+ * menyimpulkan konteks ini karena kode kernel normal juga dapat mematikan
+ * interrupt. Exception CPU tidak melewati jalur ini.
+ */
+int irq_in_interrupt_context(void);
+
 uint64_t irq_dispatch_spurious_count(void);
 uint64_t irq_dispatch_stray_count(void);
 uint32_t irq_dispatch_stray_vector(void);

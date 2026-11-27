@@ -10,6 +10,7 @@
 #include "wos/io.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
+#include "wos/kwork.h"
 #include "wos/linein.h"
 #include "wos/mem.h"
 #include "wos/shell.h"
@@ -17,7 +18,7 @@
 #include "wos/timer.h"
 
 static const char *const g_cmds[] = { "help", "echo", "clear", "cpu", "mem",
-                                      "hist", "irq",  "version", 0 };
+                                      "hist", "irq",  "work",    "version", 0 };
 
 static linein_t g_li;
 static const wos_bootinfo_t *g_bi;
@@ -99,6 +100,34 @@ static void cmd_hist(void)
         kputs(linein_history(&g_li, i));
         kputs("\n");
     }
+}
+
+/* N7.5f: status work queue + bukti handoff ISR -> worker. */
+static void cmd_work(void)
+{
+    kwork_stats_t st;
+    kwork_get_stats(&st);
+
+    kprintf_kv("kwork_capacity", KWORK_QUEUE_CAPACITY);
+    kprintf_kv("kwork_budget", KWORK_DEFAULT_BUDGET);
+    kprintf_kv("kwork_scheduled", st.scheduled);
+    kprintf_kv("kwork_executed", st.executed);
+    kprintf_kv("kwork_pending", st.pending);
+    kprintf_kv("kwork_high_watermark", st.high_watermark);
+    kprintf_kv("kwork_rejected_full", st.rejected_full);
+    kprintf_kv("kwork_rejected_invalid", st.rejected_invalid);
+    kprintf_kv("kwork_run_calls", st.run_calls);
+    kprintf_kv("kwork_context_rejected", st.context_rejected);
+    kprintf_kv("kwork_in_interrupt", irq_in_interrupt_context() ? 1 : 0);
+
+    timer_kwork_demo_t d;
+    timer_kwork_demo_get(&d);
+    kprintf_kv("kwork_demo_scheduled", d.scheduled_ok ? 1 : 0);
+    kprintf_kv("kwork_demo_sched_tick", d.scheduled_tick);
+    kprintf_kv("kwork_demo_runs", d.runs);
+    kprintf_kv("kwork_demo_in_interrupt", d.ran_in_interrupt ? 1 : 0);
+    kprintf_kv("kwork_demo_if", d.ran_if_enabled ? 1 : 0);
+    kprintf_kv("kwork_demo_run_tick", d.ran_tick);
 }
 
 static void cmd_irq(void)
@@ -190,7 +219,7 @@ static void exec_line(const char *line)
         return;
 
     if (eq(cmd, "help")) {
-        kputs("perintah: help echo clear cpu mem hist irq version\n");
+        kputs("perintah: help echo clear cpu mem hist irq work version\n");
     } else if (eq(cmd, "echo")) {
         kputs(args);
         kputs("\n");
@@ -205,6 +234,8 @@ static void exec_line(const char *line)
         cmd_hist();
     } else if (eq(cmd, "irq")) {
         cmd_irq();
+    } else if (eq(cmd, "work")) {
+        cmd_work();
     } else if (eq(cmd, "version")) {
         kputs("WowokOS Next - N7.5d keyboard IRQ1\n");
     } else {

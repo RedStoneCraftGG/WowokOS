@@ -54,7 +54,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -149,6 +149,12 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_paging.c" \
           "$ROOT/kernel/src/paging.c"
     echo "   ld  test_paging.exe"
+
+    echo "== unit test host (work queue kernel) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_kwork.exe" \
+          "$ROOT/tests/test_kwork.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_kwork.exe"
 
     echo "== unit test host (registry IRQ) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_irqres.exe" \

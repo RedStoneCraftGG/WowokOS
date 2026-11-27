@@ -19,6 +19,7 @@
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
+#include "wos/kwork.h"
 #include "wos/log.h"
 #include "wos/string.h"
 #include "wos/timer.h"
@@ -57,6 +58,43 @@ static volatile uint64_t g_ticks;
 static volatile uint64_t g_irqs;
 static volatile uint64_t g_eois;
 static volatile uint64_t g_bad_frames;
+
+/* --- N7.5f: demonstrasi produsen ISR -> work queue --- */
+
+/* Tick saat ISR menjadwalkan pekerjaan demo. Boot mencapai BOOTOK pada
+ * ~30-60 tick, jadi 300 tick memberi margin ~10x: pekerjaan tidak pernah
+ * dijadwalkan sebelum loop utama berjalan, bahkan pada host yang lambat. */
+#define WOS_KWORK_DEMO_TICK 300u
+
+static int g_demo_state; /* 0 = belum dijadwalkan, 1 = sudah dicoba sekali */
+static int g_demo_scheduled_ok;
+static uint64_t g_demo_scheduled_tick;
+static uint32_t g_demo_runs;
+static int g_demo_ran_in_isr;
+static int g_demo_ran_if;
+static uint64_t g_demo_ran_tick;
+
+/* Dijalankan worker di konteks kernel normal, bukan di ISR. */
+static void kwork_demo_callback(void *context)
+{
+    (void)context;
+    g_demo_runs++;
+    g_demo_ran_in_isr = irq_in_interrupt_context();
+    g_demo_ran_if = irq_interrupts_enabled();
+    g_demo_ran_tick = timer_ticks();
+}
+
+void timer_kwork_demo_get(timer_kwork_demo_t *out)
+{
+    if (out == 0)
+        return;
+    out->scheduled_ok = g_demo_scheduled_ok;
+    out->scheduled_tick = g_demo_scheduled_tick;
+    out->runs = g_demo_runs;
+    out->ran_in_interrupt = g_demo_ran_in_isr;
+    out->ran_if_enabled = g_demo_ran_if;
+    out->ran_tick = g_demo_ran_tick;
+}
 
 /*
  * Satu kali tunggu PIT channel 2. Port 0x61 sudah dibuka pemanggil
@@ -193,6 +231,18 @@ static void timer_irq_handler(const wos_regs_t *r)
     apic_lapic_eoi(g_apic);
     g_eois++;
     irqres_count_eoi(g_res);
+
+    /*
+     * N7.5f: demonstrasi produsen ISR. Satu pekerjaan, satu kali, pada tick
+     * tetap. Tidak ada log maupun alokasi di sini; kwork_schedule() hanya
+     * memasukkan entri ke ring buffer di bawah critical section singkat.
+     * Dijalankan setelah EOI supaya urutan EOI tidak berubah.
+     */
+    if (g_demo_state == 0 && g_ticks >= WOS_KWORK_DEMO_TICK) {
+        g_demo_state = 1;
+        g_demo_scheduled_tick = g_ticks;
+        g_demo_scheduled_ok = kwork_schedule(kwork_demo_callback, 0);
+    }
 }
 
 static void fail(timer_state_t *st, int reason)

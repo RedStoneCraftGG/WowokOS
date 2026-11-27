@@ -112,6 +112,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-irq.log") (dispatcher IRQ)"
     || { cat "$CI/test-irqres.log"; fail "unit test registry IRQ gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-irqres.log") (registry IRQ)"
 
+"$ROOT/build/test_kwork.exe" > "$CI/test-kwork.log" 2>&1 \
+    || { cat "$CI/test-kwork.log"; fail "unit test work queue gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kwork.log") (work queue)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -266,6 +270,14 @@ grep -q "irqres\[1\] owner=i8042-kbd gsi=1 vector=0x0000000000000031 handler=1 r
 grep -q "irq_route_failures = 0" "$NORM" || fail "ada kegagalan routing"
 ok "resource: timer 0x40 (lokal) + keyboard GSI 1 / vektor 0x31 routed"
 ok "timer: IF=1, EOI per interrupt, tanpa stray/spurious, PIC dan I/O APIC tetap dimask"
+
+# N7.5f: work queue siap sebelum produsen mana pun, dan kosong saat boot.
+grep -q "kwork_capacity = 64" "$NORM" || fail "kapasitas work queue bukan 64"
+grep -q "kwork_budget = 8" "$NORM" || fail "budget worker bukan 8"
+grep -q "kwork_pending = 0" "$NORM" || fail "work queue tidak kosong saat boot"
+grep -q "kwork_executed = 0" "$NORM" || fail "callback berjalan sebelum loop utama"
+grep -q "kwork_in_interrupt = 0" "$NORM" || fail "worker berjalan di konteks interrupt"
+ok "kwork: 64 entri, budget 8, kosong saat boot, tidak berjalan di konteks interrupt"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")

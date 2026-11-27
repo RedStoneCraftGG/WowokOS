@@ -105,6 +105,25 @@ uint64_t timer_uptime_us(void);
 
 void timer_dump(void);
 
+/*
+ * Demonstrasi produsen ISR -> work queue (N7.5f).
+ *
+ * ISR timer menjadwalkan SATU pekerjaan sekali, pada tick yang tetap, lalu
+ * tidak pernah lagi. Callback hanya mencatat konteks; tidak ada log maupun
+ * alokasi di dalam ISR. Dipakai untuk membuktikan bahwa callback berjalan di
+ * konteks kernel normal, bukan di dalam interrupt.
+ */
+typedef struct {
+    int scheduled_ok;       /* hasil kwork_schedule() dari ISR (0/1) */
+    uint64_t scheduled_tick; /* tick saat ISR menjadwalkan */
+    uint32_t runs;           /* berapa kali callback benar-benar berjalan */
+    int ran_in_interrupt;    /* 1 bila callback melihat konteks interrupt */
+    int ran_if_enabled;      /* RFLAGS.IF saat callback berjalan */
+    uint64_t ran_tick;       /* tick saat callback berjalan */
+} timer_kwork_demo_t;
+
+void timer_kwork_demo_get(timer_kwork_demo_t *out);
+
 /* Dipanggil dari stub assembly untuk setiap interrupt perangkat. */
 void interrupt_dispatch(wos_regs_t *r);
 

@@ -67,7 +67,7 @@ ok "caps lock menghasilkan CAPS"
 grep -q "^abcyz$" "$NORM" || fail "backspace tidak bekerja"
 ok "backspace (abcX -> abcyz)"
 
-grep -q "perintah: help echo clear cpu mem hist irq version" "$NORM" \
+grep -q "perintah: help echo clear cpu mem hist irq work version" "$NORM" \
     || fail "tab completion tidak menghasilkan help"
 ok "tab completion (he + Tab -> help)"
 
@@ -112,6 +112,23 @@ if [ "$EXPECT" = "irq" ]; then
     [ -n "$n_pushed" ] && [ "$n_pushed" -gt 0 ] || fail "tidak ada event masuk queue"
     [ "$n_qdrop" = "0" ] || fail "queue membuang $n_qdrop event"
     ok "IRQ1: $n_irq interrupt, $n_eoi EOI untuk $keys tombol; queue $n_pushed, dibuang $n_qdrop"
+
+    # --- N7.5f: bukti handoff ISR timer -> worker ---------------------------
+    grep -q "kwork_capacity = 64" "$NORM" || fail "kapasitas queue bukan 64"
+    grep -q "kwork_budget = 8" "$NORM" || fail "budget worker bukan 8"
+    grep -q "kwork_demo_scheduled = 1" "$NORM" || fail "ISR tidak menjadwalkan pekerjaan demo"
+    grep -q "kwork_demo_runs = 1" "$NORM" || fail "callback demo tidak berjalan tepat sekali"
+    grep -q "kwork_demo_in_interrupt = 0" "$NORM" || fail "callback berjalan di konteks interrupt"
+    grep -q "kwork_demo_if = 1" "$NORM" || fail "callback berjalan dengan IF=0"
+    grep -q "kwork_in_interrupt = 0" "$NORM" || fail "worker melihat konteks interrupt"
+    grep -q "kwork_pending = 0" "$NORM" || fail "pekerjaan masih tertunda setelah sesi"
+    grep -q "kwork_rejected_full = 0" "$NORM" || fail "ada pekerjaan ditolak karena penuh"
+
+    sched_tick=$(sed -n 's/^  kwork_demo_sched_tick = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    run_tick=$(sed -n 's/^  kwork_demo_run_tick = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    [ -n "$sched_tick" ] && [ -n "$run_tick" ] || fail "tick handoff tidak terbaca"
+    [ "$run_tick" -ge "$sched_tick" ] || fail "callback berjalan sebelum dijadwalkan"
+    ok "kwork: ISR menjadwalkan pada tick $sched_tick, callback berjalan pada tick $run_tick (IF=1, bukan ISR)"
 
     # --- N7.5e.1: skenario injeksi konflik registry -----------------------
     # Yang dibuktikan di sini: penolakan terjadi saat boot, lalu SETELAH itu
