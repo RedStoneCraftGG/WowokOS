@@ -90,8 +90,10 @@ int idle_step(void)
 
     /* Pemeriksaan ulang di dalam critical section: inilah yang menutup celah
      * lost wakeup. kwork_pending() juga memakai critical section sendiri
-     * (bersarang, aman). */
-    if (!idle_decide(if_was, timer_running(), kwork_pending(), 0)) {
+     * (bersarang, aman). Konteks interrupt dibaca dari penanda dispatcher,
+     * bukan diasumsikan: IF=0 saja bukan bukti konteks interrupt. */
+    if (!idle_decide(if_was, timer_running(), kwork_pending(),
+                     irq_in_interrupt_context())) {
         if (!timer_running())
             g_poll_fallback_count++;
         else if (!if_was)

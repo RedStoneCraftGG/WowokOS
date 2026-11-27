@@ -1036,12 +1036,16 @@ pola "periksa, buka interrupt, tidur" yang dapat kehilangan wakeup.
 
 ### Penghitung diagnostik
 
-| Penghitung | Arti |
-|---|---|
-| `idle_hlt_count` | berapa kali `hlt` benar-benar dieksekusi |
-| `idle_wakeup_count` | berapa kali `hlt` selesai; selalu sama dengan `hlt_count` |
-| `idle_poll_fallback_count` | iterasi tanpa HLT karena timer tidak berjalan |
-| `idle_if_invalid_count` | tidur ditolak karena IF=0 padahal timer berjalan (anomali) |
+| Penghitung | Satuan | Arti |
+|---|---|---|
+| `idle_hlt_count` | event | berapa kali `hlt` benar-benar dieksekusi |
+| `idle_wakeup_count` | event | berapa kali `hlt` selesai; selalu sama dengan `hlt_count` |
+| `idle_poll_fallback_count` | iterasi | loop tidak tidur karena timer tidak berjalan |
+| `idle_if_invalid_count` | iterasi | loop tidak tidur karena timer berjalan tetapi IF tidak memenuhi syarat (anomali) |
+
+Dua penghitung terakhir dihitung **per iterasi loop**, bukan per event: nilainya
+bertambah setiap loop memutuskan untuk tidak tidur, sehingga jauh lebih besar
+daripada jumlah tick.
 
 Perintah `idle` mencetak penghitung itu beserta keputusan saat ini
 (`idle_can_hlt`). Boot dump juga mencetak blok `-- idle --` sebelum loop
