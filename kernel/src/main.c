@@ -308,7 +308,27 @@ static void dump_task(void)
     kprintf_kv("task_rejected_no_slot", st.rejected_no_slot);
     kprintf_kv("task_rejected_alloc", st.rejected_alloc);
     kprintf_kv("task_stack_bytes", st.stack_bytes);
+    kprintf_kv("task_exited", st.exited);
+    kprintf_kv("task_reaped", st.reaped);
+    kprintf_kv("task_canary_failures", st.canary_failures);
     kprintf_kv("task_current_id", task_current_id());
+
+    wos_task_runtime_t rt;
+    task_get_runtime(&rt);
+    kprintf_kv("task_selftest_ran", rt.ran ? 1 : 0);
+    kprintf_kv("task_selftest_ok", rt.ok ? 1 : 0);
+    kprintf_kv("task_selftest_runs", rt.runs);
+    kprintf_kv("task_selftest_ctx_ok", rt.ctx_ok ? 1 : 0);
+    kprintf_kv("task_selftest_in_task_stack", rt.in_task_stack ? 1 : 0);
+    kprintf_kv("task_selftest_boot_intact", rt.boot_intact ? 1 : 0);
+    kprintf_kv("task_selftest_canary_ok", rt.canary_ok ? 1 : 0);
+    kprintf_kv("task_selftest_terminated", rt.state_terminated ? 1 : 0);
+    kprintf_kv("task_selftest_stack_at_exit", rt.stack_bytes_at_exit);
+    kprintf_kv("task_selftest_reaped", rt.reaped);
+    kprintf_kv("task_selftest_id_changed", rt.id_changed ? 1 : 0);
+    kprintf_kv("task_selftest_callee_saved", rt.callee_saved_ok ? 1 : 0);
+    kprintf_kh("task_selftest_stack_addr", rt.task_stack_addr);
+    kprintf_kh("task_selftest_boot_addr", rt.boot_stack_addr);
 }
 
 static void dump_console(void)
@@ -541,6 +561,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     } else {
         klog(WOS_LOG_WARN, "keyboard tidak tersedia; input dinonaktifkan");
     }
+    /* N7.6b.2: bukti runtime context switch — dua task benar-benar berjalan di
+     * stack-nya sendiri lalu kembali ke bootstrap. Dilewati bila IF=0. */
+    (void)task_selftest();
+
     dump_input(kb_ok, timer_ok);
     dump_irqres();
     dump_kwork();

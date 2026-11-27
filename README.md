@@ -1184,6 +1184,104 @@ int          task_get_info(wos_task_id_t id, wos_task_info_t *out);
 `task_release()` adalah primitif pengelolaan slot (membebaskan stack dan
 menandai slot `UNUSED`), bukan task exit: tidak ada perpindahan context.
 
+## N7.6b.2: context switch, entry trampoline, dan task exit
+
+Fondasi agar sebuah task benar-benar berjalan di stack-nya sendiri lalu
+berakhir dengan aman. **Belum ada scheduler**: tidak ada pemilihan task
+berikutnya, round-robin, yield, atau preemption.
+
+### Context switch
+
+`kernel/src/task_switch.S`:
+
+```asm
+task_switch:                 ; rdi = from, rsi = to
+    mov %r15, 0(%rdi) ... mov %rbp, 40(%rdi)
+    mov %rsp, 48(%rdi)
+    lea .Lresume(%rip), %rax ; rip = titik lanjut
+    mov %rax, 56(%rdi)
+    pushfq ; popq %rax
+    mov %rax, 64(%rdi)       ; rflags
+    movq $0, 72(%rdi)        ; rdi caller-saved
+
+    mov 0(%rsi), %r15 ... mov 40(%rsi), %rbp
+    mov 64(%rsi), %rax ; pushq %rax ; popfq
+    mov 72(%rsi), %rdi
+    mov 48(%rsi), %rsp
+    mov 56(%rsi), %rax
+    jmp *%rax
+.Lresume:
+    ret
+```
+
+- Hanya register callee-saved ABI yang disimpan; sisanya caller-saved.
+- RFLAGS dipulihkan **sebelum** rsp ditukar, sehingga `pushq/popfq` memakai
+  stack lama yang masih valid dan tidak menulis ke red zone context tujuan.
+- Context yang dilanjutkan kembali ke `.Lresume` lalu `ret` ke pemanggil.
+- Offset dijaga `_Static_assert` di `task.c`; struktur 80 byte tanpa padding.
+
+Context switch hanya dari normal context dengan IF=1: `task_run_once()` dan
+`task_exit()` menolak konteks interrupt dan IF=0.
+
+### Entry trampoline
+
+Initial `rip` sekarang menunjuk `task_entry_trampoline`, bukan entry function:
+
+```c
+static void task_entry_trampoline(void *context)
+{
+    task_slot_t *t = slot_by_id(task_current_id());
+    t->entry(context);      /* entry function biasa */
+    task_exit();            /* noreturn */
+}
+```
+
+Trampoline masuk lewat `jmp` dengan `rsp % 16 == 8` (state pasca-`call`), jadi
+memanggil `entry` memenuhi ABI tanpa penyesuaian. Slot `[rsp]` masih 0 tetapi
+tidak pernah di-pop; tidak ada jalur normal yang `ret` ke alamat nol.
+
+### Lifecycle
+
+```
+READY --task_run_once()--> RUNNING --entry selesai--> task_exit()
+      --> TERMINATED --task_reap() dari bootstrap--> UNUSED (generation tetap)
+```
+
+`task_exit()` menandai `TERMINATED` lalu berpindah ke bootstrap. Stack **tidak**
+dibebaskan di sana: CPU masih memakainya. `task_reap()` dipanggil dari bootstrap
+(loop utama), memvalidasi canary, membebaskan stack, dan mengembalikan slot ke
+`UNUSED` — sekali saja, karena slot yang sudah `UNUSED` tidak ditemukan lagi.
+
+### FPU/SSE/AVX
+
+Context switch **tidak** menyimpan state FPU/SIMD. Audit:
+
+- tidak ada `float`/`double` di sumber kernel;
+- build lama tidak menghasilkan satu pun instruksi `%xmm` (diperiksa dengan
+  `objdump` pada `KERNEL.ELF`);
+- build sekarang memakai `-mgeneral-regs-only`, sehingga compiler tidak dapat
+  menghasilkan instruksi x87/SSE/AVX.
+
+Konsekuensinya: task **tidak** memiliki isolasi FPU/SIMD. Task yang memakai
+FP/vektor akan merusak state context lain. Kebijakan: task tidak boleh memakai
+FP/SIMD sampai ada desain penyimpanan state terpisah.
+
+### Hasil runtime
+
+Boot menjalankan dua task 4 KiB, masing-masing: masuk trampoline, memanggil
+entry (yang memanggil helper C), lalu `task_exit()` dan di-reap bootstrap.
+
+```
+task_created = 4          task_exited = 2          task_reaped = 2
+task_selftest_runs = 2    task_selftest_ctx_ok = 1
+task_selftest_in_task_stack = 1   task_selftest_boot_intact = 1
+task_selftest_canary_ok = 1       task_selftest_terminated = 1
+task_selftest_stack_at_exit = 4112  (belum dibebaskan saat exit)
+task_selftest_id_changed = 1
+task_selftest_stack_addr = 0xffffffff88000ff8   (heap)
+task_selftest_boot_addr  = 0xffffffff800b7d00   (stack kernel)
+```
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -1254,18 +1352,23 @@ menandai slot `UNUSED`), bukan task exit: tidak ada perpindahan context.
 29. **Pointer `context` tidak divalidasi.** Queue tidak mengetahui masa hidup
     objek; pointer ke stack lokal yang sudah keluar cakupannya menjadi dangling
     dan merupakan bug pemanggil.
-30. **Task belum pernah dijalankan.** N7.6b.1 hanya menyiapkan TCB, stack, dan
-    initial context; belum ada scheduler, ready queue, atau context switch.
-    `task_current_id()` selalu 0 karena tidak ada task berstatus `RUNNING`.
-31. **Initial context belum dikonsumsi siapa pun.** Layout dan alignment sudah
-    ditetapkan, tetapi belum ada assembly yang memulihkannya; slot return
-    address masih placeholder 0 dan wajib diganti trampoline exit di N7.6b.2.
-32. **Canary bukan guard page.** Hanya mendeteksi kerusakan yang mencapai dua
+30. **Belum ada scheduler.** Task berjalan satu per satu lewat
+    `task_run_once()` dan selalu kembali ke bootstrap setelah `task_exit()`.
+    Tidak ada ready queue, round-robin, yield, atau preemption, dan
+    `task_current_id()` bernilai 0 di luar eksekusi task.
+31. **Task tidak memiliki isolasi FPU/SIMD.** Context switch hanya menyimpan
+    register general-purpose; build memakai `-mgeneral-regs-only` sehingga
+    kernel tidak menghasilkan instruksi vektor, tetapi task yang tetap memakai
+    FP/vektor akan merusak state context lain.
+32. **Hanya satu task pada satu waktu.** `task_run_once()` menolak pemanggilan
+    bersarang; menjalankan task kedua hanya mungkin setelah yang pertama
+    `TERMINATED` dan di-reap.
+33. **Canary bukan guard page.** Hanya mendeteksi kerusakan yang mencapai dua
     word di dasar alokasi; overflow yang berhenti di tengah stack tidak
     terdeteksi.
-33. **`task_release()` bukan task exit.** Hanya membebaskan slot yang tidak
+34. **`task_release()` bukan task exit.** Hanya membebaskan slot yang tidak
     sedang berjalan; tidak ada perpindahan context maupun penjadwalan ulang.
-34. **Stack task memakai heap yang sama** dengan subsistem lain (2 MiB). 32
+35. **Stack task memakai heap yang sama** dengan subsistem lain (2 MiB). 32
     task dengan stack maksimum menghabiskan 1 MiB; kombinasi lain dibatasi oleh
     sisa heap, bukan oleh `WOS_TASK_STACK_MAX`.
 

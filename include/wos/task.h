@@ -108,6 +108,10 @@ typedef struct {
     uint64_t rejected_no_slot; /* tidak ada slot tersedia (termasuk pensiun) */
     uint64_t rejected_alloc;   /* alokasi stack gagal */
 
+    uint64_t exited;           /* task_exit() yang berhasil */
+    uint64_t reaped;           /* stack yang dibebaskan bootstrap */
+    uint64_t canary_failures;  /* canary rusak saat reclamation */
+
     uint64_t stack_bytes;      /* total byte stack yang sedang teralokasi */
 } wos_task_stats_t;
 
@@ -125,11 +129,41 @@ typedef struct {
     wos_task_context_t context;
 } wos_task_info_t;
 
+/* Hasil uji runtime context switch (N7.6b.2), dicetak saat boot. */
+typedef struct {
+    int ran;          /* uji dijalankan (IF=1 dan timer aktif) */
+    int ok;           /* seluruh pemeriksaan lulus */
+    uint32_t runs;    /* jumlah task yang benar-benar dijalankan */
+
+    int ctx_ok;            /* entry menerima context pointer yang benar */
+    int in_task_stack;     /* variabel lokal entry berada di stack task */
+    int boot_intact;       /* stack bootstrap tidak berubah */
+    int canary_ok;         /* canary utuh sebelum reclamation */
+    int state_terminated;  /* task TERMINATED saat kontrol kembali */
+    int reaped;            /* jumlah stack yang dibebaskan bootstrap */
+    int id_changed;        /* slot dipakai ulang menghasilkan ID baru */
+    int callee_saved_ok;   /* r12-r15 bootstrap selamat melewati switch */
+
+    uint64_t stack_bytes_at_exit; /* stack belum dibebaskan saat exit */
+    uint64_t task_stack_addr;     /* contoh alamat di stack task */
+    uint64_t boot_stack_addr;     /* contoh alamat di stack bootstrap */
+} wos_task_runtime_t;
+
 /*
  * Inisialisasi satu kali. Panggilan berikutnya idempoten: tidak menghapus
  * task yang sudah dibuat dan tidak mereset statistik.
  */
 int task_init(void);
+
+/*
+ * Alamat masuk task baru: trampoline di build kernel, sentinel tetap di build
+ * host (trampoline tidak dikompilasi di sana). Dipakai initial context dan
+ * diperiksa oleh test.
+ */
+uintptr_t task_entry_rip(void);
+
+/* Snapshot hasil uji runtime. `out` NULL diabaikan. */
+void task_get_runtime(wos_task_runtime_t *out);
 
 /*
  * Membuat task: mengalokasikan stack dari kernel heap, menulis canary, dan
@@ -167,6 +201,46 @@ wos_task_id_t task_current_id(void);
 /* 1 bila canary stack task utuh. 0 bila task tidak dikenal atau canary rusak. */
 int task_stack_ok(wos_task_id_t id);
 
+/*
+ * Primitive context switch (N7.6b.2), lihat kernel/src/task_switch.S.
+ * Menyimpan context sekarang ke `from` dan melanjutkan `to`.
+ *
+ * INTERNAL: hanya boleh dipanggil dari normal kernel context dengan IF=1.
+ * Pemanggil publik memakai task_run_once() / task_exit() yang memeriksa
+ * konteks dan state interrupt.
+ */
+void task_switch(wos_task_context_t *from, const wos_task_context_t *to);
+
+/*
+ * Menjalankan satu task READY sampai task_exit(): menandai RUNNING, berpindah
+ * ke stack task, lalu kembali ke bootstrap ketika task selesai.
+ *
+ * Ditolak bila dipanggil dari konteks interrupt, saat IF=0, atau saat sudah
+ * berada di dalam task lain (tidak ada scheduler, jadi tidak ada pemilihan
+ * task berikutnya). Mengembalikan 1 bila task sempat berjalan.
+ */
+int task_run_once(wos_task_id_t id);
+
+/*
+ * Berakhir dari task yang sedang berjalan. Noreturn: menandai task TERMINATED,
+ * berpindah kembali ke bootstrap, dan TIDAK membebaskan stack miliknya sendiri.
+ */
+void task_exit(void) __attribute__((noreturn));
+
+/*
+ * Reclamation dari bootstrap context: membebaskan stack task TERMINATED,
+ * memvalidasi canary, dan mengembalikan slot ke UNUSED (generation tetap).
+ * Mengembalikan jumlah stack yang dibebaskan. Aman dipanggil berulang.
+ */
+int task_reap(void);
+
+/*
+ * Uji runtime konteks: membuat dua task kecil, menjalankannya sampai selesai,
+ * dan memeriksa stack, context, canary, serta reclamation. Hanya berjalan bila
+ * IF=1 (timer aktif); mengembalikan 1 bila seluruh pemeriksaan lulus.
+ */
+int task_selftest(void);
+
 /* Snapshot statistik. `out` NULL diabaikan. */
 void task_get_stats(wos_task_stats_t *out);
 
@@ -180,6 +254,10 @@ void task_test_reset(void);
 /* Menyetel generation sebuah slot agar batas atas dapat diuji tanpa iterasi
  * miliaran kali. Gagal bila slot di luar rentang atau generation > maksimum. */
 int task_test_set_generation(uint32_t slot, uint64_t generation);
+
+/* Menandai task sebagai TERMINATED tanpa context switch, supaya reclamation
+ * dapat diuji di host. */
+int task_test_mark_terminated(wos_task_id_t id);
 #endif
 
 #endif /* WOS_TASK_H */

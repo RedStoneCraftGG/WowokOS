@@ -32,6 +32,10 @@ fi
 CFLAGS_COMMON=(
     -std=c11 -O2 -g
     -ffreestanding -fno-builtin -fno-stack-protector
+    # N7.6b.2: context switch tidak menyimpan FPU/SIMD. Larang compiler
+    # menghasilkan instruksi x87/SSE/AVX sama sekali, sehingga tidak ada state
+    # vektor yang bocor antar-task.
+    -mgeneral-regs-only
     -Wall -Wextra -Wno-unused-parameter
     -I"$ROOT/include"
 )
@@ -63,7 +67,7 @@ for src in $KSRC; do
     KOBJS+=("$OBJK/$src.o")
     echo "   cc  kernel/$src.c"
 done
-for src in entry isr irq_stubs; do
+for src in entry isr irq_stubs task_switch; do
     "$CC" --target=x86_64-unknown-none -c "$ROOT/kernel/src/$src.S" -o "$OBJK/$src.o"
     KOBJS+=("$OBJK/$src.o")
     echo "   as  kernel/$src.S"

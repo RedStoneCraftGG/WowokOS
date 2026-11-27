@@ -73,6 +73,11 @@ int task_test_in_interrupt(void)
     return g_in_isr;
 }
 
+int task_test_if_enabled(void)
+{
+    return g_if;
+}
+
 #define ARENA_SIZE (4u * 1024u * 1024u)
 static uint8_t g_arena[ARENA_SIZE] __attribute__((aligned(16)));
 static size_t g_used;
@@ -575,8 +580,11 @@ static void test_initial_context(void)
     CHECK_EQ(ia.context.rbx, 0);
     CHECK_EQ(ia.context.rbp, 0);
 
-    CHECK_EQ(ia.context.rip, (uintptr_t)entry_a);
-    CHECK_EQ(ib.context.rip, (uintptr_t)entry_b);
+    /* rip menunjuk trampoline, bukan entry: entry tidak pernah di-`ret`. */
+    CHECK_EQ(ia.context.rip, task_entry_rip());
+    CHECK_EQ(ib.context.rip, task_entry_rip());
+    CHECK(ia.context.rip != (uintptr_t)entry_a);
+    CHECK(ia.context.rip != 0);
     CHECK_EQ(ia.context.rdi, (uintptr_t)&payload_a);
     CHECK_EQ(ib.context.rdi, (uintptr_t)&payload_b);
     CHECK_EQ(ia.context.rflags, WOS_TASK_RFLAGS_INIT);
@@ -595,6 +603,99 @@ static void test_initial_context(void)
     CHECK_EQ(ic.context.rflags, ia.context.rflags);
     CHECK_EQ(ic.context.r15, ia.context.r15);
     CHECK_EQ(ic.context.rbp, ia.context.rbp);
+}
+
+static void test_run_once_reject(void)
+{
+    printf("[C20/C21 penolakan context switch]\n");
+    fresh();
+
+    wos_task_id_t id = make("run");
+    CHECK(id != 0);
+
+    /* dari konteks interrupt */
+    g_in_isr = 1;
+    CHECK_EQ(task_run_once(id), 0);
+    g_in_isr = 0;
+
+    /* dengan IF=0 */
+    g_if = 0;
+    CHECK_EQ(task_run_once(id), 0);
+    g_if = 1;
+
+    /* state tidak berubah: task tetap READY */
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    /* ID tidak dikenal */
+    CHECK_EQ(task_run_once(0), 0);
+    CHECK_EQ(task_run_once(0xDEADull), 0);
+}
+
+static void test_reap(void)
+{
+    printf("[T25-T27 reclamation dari bootstrap]\n");
+    fresh();
+
+    wos_task_id_t id = make("reap");
+    CHECK(id != 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK(st.stack_bytes > 0);
+    uint32_t live = g_live_allocs;
+
+    /* Belum TERMINATED: tidak ada yang dibebaskan. */
+    CHECK_EQ(task_reap(), 0);
+    CHECK_EQ(g_live_allocs, live);
+
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ(task_stack_ok(id), 1); /* canary utuh sebelum reclamation */
+
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(g_live_allocs, live - 1); /* tepat satu free */
+
+    task_get_stats(&st);
+    CHECK_EQ(st.reaped, 1);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.terminated, 0);
+
+    /* Reap berulang tidak membebaskan dua kali. */
+    CHECK_EQ(task_get_info(id, 0), 0);
+    CHECK_EQ(task_reap(), 0);
+    CHECK_EQ(g_live_allocs, live - 1);
+
+    /* Slot dipakai ulang dengan ID baru. */
+    wos_task_id_t again = make("reap2");
+    CHECK(again != 0);
+    CHECK(again != id);
+}
+
+static void test_reap_canary_corrupt(void)
+{
+    printf("[T28 canary rusak saat reclamation]\n");
+    fresh();
+
+    wos_task_id_t id = make("corrupt");
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(id, &info), 1);
+
+    uint64_t *canary = (uint64_t *)(void *)info.stack_alloc;
+    canary[0] ^= 0xFFu;
+    CHECK_EQ(task_stack_ok(id), 0);
+
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+
+    uint32_t live = g_live_allocs;
+    CHECK_EQ(task_reap(), 1); /* tetap dibebaskan, bukan dibocorkan */
+    CHECK_EQ(g_live_allocs, live - 1);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.canary_failures, 1);
+    CHECK_EQ(st.reaped, 1);
 }
 
 static void test_if_preserved(void)
@@ -681,6 +782,9 @@ int main(void)
     test_stack_layout();
     test_canary();
     test_initial_context();
+    test_run_once_reject();
+    test_reap();
+    test_reap_canary_corrupt();
     test_if_preserved();
     test_release_rules();
 

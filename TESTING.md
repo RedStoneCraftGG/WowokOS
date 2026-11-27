@@ -1487,7 +1487,7 @@ context switch, yield, atau eksekusi.
 ### Unit test host
 
 ```
-ok  246 lulus, 0 gagal (model task)
+ok  279 lulus, 0 gagal (model task)
 ```
 
 | Uji | Isi |
@@ -1558,7 +1558,81 @@ Model task siap sebelum loop, dan belum ada task yang dibuat maupun dijalankan.
 - Yang **belum** diuji dan memang belum ada: context switch, eksekusi task,
   ready queue, `task_yield`, dan `task_exit`.
 
-## Keterbatasan yang diketahui (status N1–N7.6b.1)
+## N7.6b.2 — context switch, entry trampoline, task exit
+
+Task benar-benar berjalan di stack-nya sendiri lalu kembali ke bootstrap.
+Belum ada scheduler: satu task pada satu waktu, tanpa pemilihan berikutnya.
+
+### Unit test host
+
+```
+ok  279 lulus, 0 gagal (model task)
+```
+
+Tambahan untuk milestone ini:
+
+| Uji | Isi |
+|---|---|
+| C20 konteks ISR | `task_run_once()` ditolak saat `task_test_in_interrupt()` aktif; state tetap READY |
+| C21 IF=0 | `task_run_once()` ditolak saat IF=0; state tetap READY |
+| T25 reclamation | task TERMINATED → `task_reap()` membebaskan tepat satu kali, `stack_bytes` 0, slot UNUSED, ID lama tidak valid |
+| T26 reap berulang | `task_reap()` kedua tidak membebaskan apa pun |
+| T27 reuse setelah reap | slot dipakai ulang dengan ID baru |
+| T28 canary rusak | reclamation tetap berjalan sekali, `canary_failures` bertambah |
+
+`task_switch` di build host hanya stub: jalur yang lolos validasi tidak
+dijalankan di test, sehingga pemanggilan assembly tidak diuji di host.
+
+### Boot QEMU (runtime)
+
+```
+-- task --
+  task_created = 4          task_exited = 2           task_reaped = 2
+  task_canary_failures = 0  task_used = 0             task_stack_bytes = 0
+  task_selftest_ran = 1     task_selftest_ok = 1      task_selftest_runs = 2
+  task_selftest_ctx_ok = 1  task_selftest_in_task_stack = 1
+  task_selftest_boot_intact = 1   task_selftest_canary_ok = 1
+  task_selftest_terminated = 1    task_selftest_stack_at_exit = 4112
+  task_selftest_reaped = 2  task_selftest_id_changed = 1
+  task_selftest_callee_saved = 1
+  task_selftest_stack_addr = 0xffffffff88000ff8   (heap, stack task)
+  task_selftest_boot_addr  = 0xffffffff800b7cf8   (stack kernel)
+```
+
+Dua task 4 KiB dijalankan berurutan; masing-masing masuk trampoline, memanggil
+entry (yang memanggil helper C), lalu `task_exit()` dan di-reap bootstrap.
+
+### Pemenuhan acceptance criteria
+
+| ID | Status | Bukti |
+|---|---|---|
+| C01 callee-saved | PASS | magic r12–r15 di bootstrap selamat melewati dua switch (`callee_saved = 1`) |
+| C02 rsp context lama | PASS | switch menyimpan `%rsp` ke `from`; bootstrap melanjutkan eksekusi setelah `task_run_once` |
+| C03 context tujuan | PASS | task berjalan dengan rip/rsp/rdi dari context-nya |
+| C04 kembali ke titik tepat | PASS | `task_run_once` kembali setelah `task_exit`, dua kali berturut-turut |
+| C05 alignment ABI | PASS (struktural) | host test: `rsp % 16 == 8`; runtime: task berjalan normal. Tidak ada probe alignment langsung di runtime |
+| C06 stack bootstrap utuh | PASS | `boot_intact = 1` (variabel lokal bootstrap tidak berubah) |
+| C07 stack sendiri | PASS | `in_task_stack = 1`, alamat di heap vs stack kernel |
+| C08 context pointer | PASS | `ctx_ok = 1` |
+| C09 panggil fungsi C | PASS | `task_probe_helper()` dipanggil dari entry |
+| C10 entry return → exit | PASS | `terminated = 1`, kontrol kembali ke bootstrap |
+| C11 tidak ret ke 0 | PASS | entry tidak pernah di-`ret`; rip = trampoline |
+| C12 bukan stack bootstrap | PASS | lihat C07 |
+| C13 TERMINATED | PASS | `task_selftest_terminated = 1` |
+| C14 kembali ke bootstrap | PASS | `task_run_once` melanjutkan |
+| C15 stack belum dibebaskan saat exit | PASS | `stack_at_exit = 4112` (masih teralokasi) |
+| C16 cleanup dari bootstrap | PASS | `task_reap()` hanya berjalan saat `task_current_id() == 0` |
+| C17 dibebaskan sekali | PASS | `reaped = 2` untuk dua task; host test memverifikasi satu free per task |
+| C18 slot reusable, ID baru | PASS | `id_changed = 1` |
+| C19 canary rusak aman | PASS (host) | T28: tetap dibebaskan sekali, dihitung di `canary_failures` |
+| C20 tolak dari ISR | PASS (host) | jalur penolakan diuji; tidak dapat dipicu dari ISR sungguhan di QEMU |
+| C21 tolak IF=0 | PASS (host) | idem |
+| C22 task_exit dari bootstrap | PASS (inspeksi) | `task_current_id() == 0` → `kpanic`; tidak diuji runtime (akan menghentikan boot) |
+| C23 tanpa double free | PASS | slot menjadi UNUSED sebelum free; host test reap berulang |
+| C24 work queue tidak berubah | PASS | CI: handoff kwork tetap pada tick 300 |
+| C25 idle loop tetap berfungsi | PASS | CI: HLT/wakeup seimbang pada sesi QMP |
+
+## Keterbatasan yang diketahui (status N1–N7.6b.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

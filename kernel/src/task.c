@@ -19,22 +19,27 @@
 extern uint64_t task_test_irq_save(void);
 extern void task_test_irq_restore(uint64_t flags);
 extern int task_test_in_interrupt(void);
+extern int task_test_if_enabled(void);
 extern void *task_test_alloc(uint64_t size);
 extern void task_test_free(void *ptr);
 
 #define TASK_SAVE() task_test_irq_save()
 #define TASK_RESTORE(f) task_test_irq_restore(f)
 #define TASK_IN_ISR() task_test_in_interrupt()
+#define TASK_IF_ENABLED() task_test_if_enabled()
 #define TASK_ALLOC(n) task_test_alloc(n)
 #define TASK_FREE(p) task_test_free(p)
 #else
 #include "wos/io.h"
+#include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/kmem.h"
+#include "wos/panic.h"
 
 #define TASK_SAVE() irq_save()
 #define TASK_RESTORE(f) irq_restore(f)
 #define TASK_IN_ISR() irq_in_interrupt_context()
+#define TASK_IF_ENABLED() irq_interrupts_enabled()
 #define TASK_ALLOC(n) kmalloc(n)
 #define TASK_FREE(p) kfree(p)
 #endif
@@ -88,6 +93,36 @@ static uint64_t g_rejected_no_slot;
 static uint64_t g_rejected_alloc;
 static uint64_t g_stack_bytes;
 
+/* --- context switch (N7.6b.2) --- */
+static wos_task_context_t g_bootstrap_ctx; /* context permanen bootstrap */
+static int g_in_task;                      /* 1 saat menjalankan task */
+static uint64_t g_exited;
+static uint64_t g_reaped;
+static uint64_t g_canary_failures;
+static wos_task_runtime_t g_runtime;
+
+#ifndef WOS_HOST_TEST
+static void task_entry_trampoline(void *context);
+#endif
+
+uintptr_t task_entry_rip(void)
+{
+#ifndef WOS_HOST_TEST
+    return (uintptr_t)task_entry_trampoline;
+#else
+    /* Trampoline tidak dikompilasi di host; sentinel non-nol supaya initial
+     * context tetap deterministik dan tidak pernah 0. */
+    return (uintptr_t)0x1000;
+#endif
+}
+
+void task_get_runtime(wos_task_runtime_t *out)
+{
+    if (out == 0)
+        return;
+    *out = g_runtime;
+}
+
 static void count_reject(uint64_t *counter)
 {
     uint64_t flags = TASK_SAVE();
@@ -138,11 +173,13 @@ static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *
     t->ctx.rbx = 0;
     t->ctx.rbp = 0;
     t->ctx.rsp = (uint64_t)(uintptr_t)(t->stack_top - 8);
-    t->ctx.rip = (uint64_t)(uintptr_t)entry;
+    /* Masuk lewat trampoline: entry function tidak pernah di-`ret`.
+     * Slot [rsp] tetap 0 dan tidak pernah di-pop; trampoline noreturn. */
+    t->ctx.rip = task_entry_rip();
     t->ctx.rflags = WOS_TASK_RFLAGS_INIT;
     t->ctx.rdi = (uint64_t)(uintptr_t)context;
 
-    *(uint64_t *)(uintptr_t)(t->stack_top - 8) = 0; /* return address placeholder */
+    *(uint64_t *)(uintptr_t)(t->stack_top - 8) = 0;
 }
 
 int task_init(void)
@@ -320,15 +357,18 @@ wos_task_id_t task_current_id(void)
     return 0;
 }
 
-int task_stack_ok(wos_task_id_t id)
+static int slot_canary_ok(const task_slot_t *t)
 {
-    const task_slot_t *t = slot_by_id(id);
     if (t == 0 || t->stack_alloc == 0)
         return 0;
-
     /* Hanya membaca dua word di dalam alokasi (canary), tidak melewatinya. */
     const uint64_t *canary = (const uint64_t *)(const void *)t->stack_alloc;
     return canary[0] == t->canary && canary[1] == t->canary;
+}
+
+int task_stack_ok(wos_task_id_t id)
+{
+    return slot_canary_ok(slot_by_id(id));
 }
 
 void task_get_stats(wos_task_stats_t *out)
@@ -367,6 +407,9 @@ void task_get_stats(wos_task_stats_t *out)
     out->rejected_invalid = g_rejected_invalid;
     out->rejected_no_slot = g_rejected_no_slot;
     out->rejected_alloc = g_rejected_alloc;
+    out->exited = g_exited;
+    out->reaped = g_reaped;
+    out->canary_failures = g_canary_failures;
     out->stack_bytes = g_stack_bytes;
     TASK_RESTORE(flags);
 }
@@ -398,7 +441,283 @@ int task_get_info(wos_task_id_t id, wos_task_info_t *out)
     return 1;
 }
 
+int task_reap(void)
+{
+    if (TASK_IN_ISR())
+        return 0;
+    /* Hanya bootstrap: saat sebuah task berjalan, stack-nya masih dipakai. */
+    if (task_current_id() != 0)
+        return 0;
+
+    uint8_t *to_free[WOS_TASK_MAX];
+    int nfree = 0;
+
+    uint64_t flags = TASK_SAVE();
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        task_slot_t *t = &g_tasks[i];
+        if (t->state != WOS_TASK_TERMINATED)
+            continue;
+
+        if (!slot_canary_ok(t))
+            g_canary_failures++;
+
+        uint8_t *alloc = t->stack_alloc;
+        uint64_t total = t->stack_alloc_size;
+        uint64_t generation = t->generation;
+        int retired = t->retired || (generation >= TASK_GENERATION_MAX);
+
+        /* Slot kembali UNUSED: reclamation berikutnya tidak akan menemukannya
+         * lagi, jadi tidak ada double free. */
+        memset(t, 0, sizeof(*t));
+        t->generation = generation;
+        t->retired = retired;
+        t->state = WOS_TASK_UNUSED;
+
+        if (g_stack_bytes >= total)
+            g_stack_bytes -= total;
+        else
+            g_stack_bytes = 0;
+        g_reaped++;
+
+        if (alloc != 0 && nfree < WOS_TASK_MAX)
+            to_free[nfree++] = alloc;
+    }
+    TASK_RESTORE(flags);
+
+    /* Heap dibebaskan di luar critical section. */
+    for (int i = 0; i < nfree; i++)
+        TASK_FREE(to_free[i]);
+
+    return nfree;
+}
+
+#ifndef WOS_HOST_TEST
+/* Trampoline masuk task. Dipanggil lewat jmp dari task_switch dengan
+ * rsp % 16 == 8 (state pasca-call) dan rdi = context task. */
+static void task_entry_trampoline(void *context)
+{
+    wos_task_id_t id = task_current_id();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->entry == 0)
+        kpanic("trampoline task tanpa task aktif");
+
+    t->entry(context);
+    task_exit();
+}
+
+void task_exit(void)
+{
+    wos_task_id_t id = task_current_id();
+    if (id == 0 || TASK_IN_ISR() || !irq_interrupts_enabled())
+        kpanic("task_exit dari konteks tidak valid");
+
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0)
+        kpanic("task_exit tanpa slot valid");
+
+    uint64_t flags = TASK_SAVE();
+    t->state = WOS_TASK_TERMINATED;
+    g_exited++;
+    TASK_RESTORE(flags);
+
+    /* Stack TIDAK dibebaskan di sini: CPU masih memakainya. Bootstrap yang
+     * melakukan reclamation setelah perpindahan selesai. */
+    task_switch(&t->ctx, &g_bootstrap_ctx);
+
+    kpanic("task_exit kembali dari context switch");
+    __builtin_unreachable();
+}
+
+int task_run_once(wos_task_id_t id)
+{
+    if (TASK_IN_ISR() || !TASK_IF_ENABLED())
+        return 0;
+    if (g_in_task)
+        return 0; /* tidak ada task bersarang: scheduler belum ada */
+
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state != WOS_TASK_READY) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    t->state = WOS_TASK_RUNNING;
+    g_in_task = 1;
+    TASK_RESTORE(flags);
+
+    task_switch(&g_bootstrap_ctx, &t->ctx);
+
+    /* Kembali ke sini setelah task memanggil task_exit(). */
+    g_in_task = 0;
+    return 1;
+}
+
+/* --- uji runtime: task benar-benar berjalan di stack sendiri --- */
+
+typedef struct {
+    const void *expected;
+    uintptr_t stack_mark;
+    int ctx_ok;
+    int calls;
+    int helper_ok;
+} task_probe_t;
+
+__attribute__((noinline)) static int task_probe_helper(int v)
+{
+    return v * 2;
+}
+
+static void task_probe_entry(void *context)
+{
+    task_probe_t *p = (task_probe_t *)context;
+    volatile uint64_t local = 0;
+
+    p->stack_mark = (uintptr_t)&local;
+    p->ctx_ok = (context == p->expected) ? 1 : 0;
+    p->calls++;
+    p->helper_ok = (task_probe_helper(21) == 42) ? 1 : 0;
+}
+
+int task_selftest(void)
+{
+    memset(&g_runtime, 0, sizeof(g_runtime));
+
+    if (TASK_IN_ISR() || !irq_interrupts_enabled())
+        return 0;
+    if (task_current_id() != 0)
+        return 0;
+
+    g_runtime.ran = 1;
+
+    volatile uint64_t boot_local = 0xC0FFEE;
+    g_runtime.boot_stack_addr = (uint64_t)(uintptr_t)&boot_local;
+
+    int all_ok = 1;
+
+    /* C01: nilai callee-saved bootstrap harus selamat melewati context switch.
+     * Task memakai register yang sama dengan nilai berbeda; bila switch tidak
+     * memulihkannya, nilai di bawah berubah. */
+    register uint64_t cs12 __asm__("r12") = 0x1212121212121212ull;
+    register uint64_t cs13 __asm__("r13") = 0x1313131313131313ull;
+    register uint64_t cs14 __asm__("r14") = 0x1414141414141414ull;
+    register uint64_t cs15 __asm__("r15") = 0x1515151515151515ull;
+    __asm__ volatile("" : "+r"(cs12), "+r"(cs13), "+r"(cs14), "+r"(cs15));
+
+    for (int round = 0; round < 2; round++) {
+        task_probe_t probe;
+        memset(&probe, 0, sizeof(probe));
+        probe.expected = &probe;
+
+        wos_task_id_t id = task_create("selftest", task_probe_entry, &probe,
+                                       WOS_TASK_STACK_MIN);
+        if (id == 0) {
+            all_ok = 0;
+            break;
+        }
+
+        wos_task_info_t info;
+        if (!task_get_info(id, &info)) {
+            all_ok = 0;
+            break;
+        }
+
+        if (!task_run_once(id)) {
+            all_ok = 0;
+            break;
+        }
+        g_runtime.runs++;
+
+        /* Kontrol kembali di bootstrap. */
+        wos_task_stats_t st;
+        task_get_stats(&st);
+        g_runtime.stack_bytes_at_exit = st.stack_bytes;
+
+        wos_task_info_t after;
+        int have_after = task_get_info(id, &after);
+        g_runtime.state_terminated =
+            (have_after && after.state == WOS_TASK_TERMINATED) ? 1 : 0;
+        g_runtime.canary_ok = task_stack_ok(id) ? 1 : 0;
+        g_runtime.ctx_ok = probe.ctx_ok;
+        g_runtime.task_stack_addr = (uint64_t)probe.stack_mark;
+        g_runtime.in_task_stack =
+            (probe.stack_mark >=
+                 (uintptr_t)info.stack_alloc + WOS_TASK_CANARY_BYTES &&
+             probe.stack_mark < (uintptr_t)info.stack_top)
+                ? 1
+                : 0;
+        g_runtime.boot_intact =
+            (boot_local == 0xC0FFEE &&
+             probe.stack_mark != g_runtime.boot_stack_addr)
+                ? 1
+                : 0;
+
+        if (probe.calls != 1 || probe.ctx_ok != 1 || probe.helper_ok != 1 ||
+            g_runtime.state_terminated != 1 || g_runtime.canary_ok != 1 ||
+            g_runtime.in_task_stack != 1 || g_runtime.boot_intact != 1 ||
+            g_runtime.stack_bytes_at_exit <
+                (uint64_t)WOS_TASK_CANARY_BYTES + WOS_TASK_STACK_MIN)
+            all_ok = 0;
+
+        int freed = task_reap();
+        if (freed != 1)
+            all_ok = 0;
+        g_runtime.reaped += freed;
+
+        /* Slot dapat dipakai ulang, tetapi ID lama tidak boleh hidup lagi. */
+        wos_task_id_t again = task_create("selftest", task_probe_entry, &probe,
+                                          WOS_TASK_STACK_MIN);
+        if (again == 0 || again == id) {
+            all_ok = 0;
+        } else {
+            g_runtime.id_changed = 1;
+            if (!task_release(again))
+                all_ok = 0;
+        }
+    }
+
+    __asm__ volatile("" : "+r"(cs12), "+r"(cs13), "+r"(cs14), "+r"(cs15));
+    int callee_ok = (cs12 == 0x1212121212121212ull &&
+                     cs13 == 0x1313131313131313ull &&
+                     cs14 == 0x1414141414141414ull &&
+                     cs15 == 0x1515151515151515ull)
+                        ? 1
+                        : 0;
+    g_runtime.callee_saved_ok = callee_ok;
+    if (!callee_ok)
+        all_ok = 0;
+
+    g_runtime.ok = all_ok;
+    return all_ok;
+}
+#endif /* !WOS_HOST_TEST */
+
 #ifdef WOS_HOST_TEST
+/* Host tidak menjalankan assembly. Stub ini hanya agar jalur penolakan
+ * task_run_once() dapat diuji; pemanggilan yang lolos validasi tidak boleh
+ * terjadi di test. */
+void task_switch(wos_task_context_t *from, const wos_task_context_t *to)
+{
+    (void)from;
+    (void)to;
+}
+
+int task_run_once(wos_task_id_t id)
+{
+    if (TASK_IN_ISR() || !TASK_IF_ENABLED())
+        return 0;
+    if (g_in_task)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state != WOS_TASK_READY) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    TASK_RESTORE(flags);
+    return 1;
+}
+
 /* Mendekatkan generation sebuah slot ke batas atas tanpa iterasi miliaran
  * kali. Hanya untuk host test. */
 int task_test_set_generation(uint32_t slot, uint64_t generation)
@@ -406,6 +725,15 @@ int task_test_set_generation(uint32_t slot, uint64_t generation)
     if (slot >= WOS_TASK_MAX || generation > TASK_GENERATION_MAX)
         return 0;
     g_tasks[slot].generation = generation;
+    return 1;
+}
+
+int task_test_mark_terminated(wos_task_id_t id)
+{
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state == WOS_TASK_UNUSED)
+        return 0;
+    t->state = WOS_TASK_TERMINATED;
     return 1;
 }
 
@@ -418,5 +746,11 @@ void task_test_reset(void)
     g_rejected_no_slot = 0;
     g_rejected_alloc = 0;
     g_stack_bytes = 0;
+    g_exited = 0;
+    g_reaped = 0;
+    g_canary_failures = 0;
+    g_in_task = 0;
+    memset(&g_bootstrap_ctx, 0, sizeof(g_bootstrap_ctx));
+    memset(&g_runtime, 0, sizeof(g_runtime));
 }
 #endif
