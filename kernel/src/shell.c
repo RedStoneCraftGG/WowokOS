@@ -7,7 +7,9 @@
 #include "wos/console.h"
 #include "wos/cpu.h"
 #include "wos/input.h"
+#include "wos/idle.h"
 #include "wos/io.h"
+#include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
 #include "wos/kwork.h"
@@ -18,7 +20,8 @@
 #include "wos/timer.h"
 
 static const char *const g_cmds[] = { "help", "echo", "clear", "cpu", "mem",
-                                      "hist", "irq",  "work",    "version", 0 };
+                                      "hist", "irq",  "work",    "idle",
+                                      "version", 0 };
 
 static linein_t g_li;
 static const wos_bootinfo_t *g_bi;
@@ -100,6 +103,29 @@ static void cmd_hist(void)
         kputs(linein_history(&g_li, i));
         kputs("\n");
     }
+}
+
+/* N7.6a: status idle loop dan keputusan HLT. */
+static void cmd_idle(void)
+{
+    idle_stats_t st;
+    idle_get_stats(&st);
+
+    int if_on = irq_interrupts_enabled() ? 1 : 0;
+    int timer_on = timer_running() ? 1 : 0;
+    int pending = kwork_pending() ? 1 : 0;
+    int in_isr = irq_in_interrupt_context() ? 1 : 0;
+
+    kprintf_kv("idle_hlt_count", st.hlt_count);
+    kprintf_kv("idle_wakeup_count", st.wakeup_count);
+    kprintf_kv("idle_poll_fallback_count", st.poll_fallback_count);
+    kprintf_kv("idle_if_invalid_count", st.if_invalid_count);
+    kprintf_kv("idle_tick", timer_ticks());
+    kprintf_kv("idle_if_enabled", if_on);
+    kprintf_kv("idle_timer_running", timer_on);
+    kprintf_kv("idle_work_pending", pending);
+    kprintf_kv("idle_in_interrupt", in_isr);
+    kprintf_kv("idle_can_hlt", idle_decide(if_on, timer_on, pending, in_isr));
 }
 
 /* N7.5f: status work queue + bukti handoff ISR -> worker. */
@@ -219,7 +245,7 @@ static void exec_line(const char *line)
         return;
 
     if (eq(cmd, "help")) {
-        kputs("perintah: help echo clear cpu mem hist irq work version\n");
+        kputs("perintah: help echo clear cpu mem hist irq work idle version\n");
     } else if (eq(cmd, "echo")) {
         kputs(args);
         kputs("\n");
@@ -236,6 +262,8 @@ static void exec_line(const char *line)
         cmd_irq();
     } else if (eq(cmd, "work")) {
         cmd_work();
+    } else if (eq(cmd, "idle")) {
+        cmd_idle();
     } else if (eq(cmd, "version")) {
         kputs("WowokOS Next - N7.5d keyboard IRQ1\n");
     } else {

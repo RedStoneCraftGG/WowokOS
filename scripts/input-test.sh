@@ -32,6 +32,10 @@ CONFLICT_CFLAGS=""
 if [ "${WOS_INPUT_FAULT_CONFLICT:-0}" = "1" ]; then
     CONFLICT_CFLAGS="-DWOS_FAULT_IRQ_CONFLICT"
 fi
+# N7.6a: sesi dengan timer gagal (IF=0) untuk membuktikan tidak ada HLT.
+if [ "${WOS_INPUT_FAULT_TCAL:-0}" = "1" ]; then
+    CONFLICT_CFLAGS="$CONFLICT_CFLAGS -DWOS_FAULT_TIMER_CALIB"
+fi
 WOS_NO_TEST_EXIT=1 WOS_SKIP_TESTS=1 \
     WOS_EXTRA_KERNEL_CFLAGS="${WOS_EXTRA_KERNEL_CFLAGS:-} $CONFLICT_CFLAGS" \
     bash "$ROOT/build.sh" > "$RUN/build.log" 2>&1 \
@@ -67,7 +71,7 @@ ok "caps lock menghasilkan CAPS"
 grep -q "^abcyz$" "$NORM" || fail "backspace tidak bekerja"
 ok "backspace (abcX -> abcyz)"
 
-grep -q "perintah: help echo clear cpu mem hist irq work version" "$NORM" \
+grep -q "perintah: help echo clear cpu mem hist irq work idle version" "$NORM" \
     || fail "tab completion tidak menghasilkan help"
 ok "tab completion (he + Tab -> help)"
 
@@ -130,6 +134,22 @@ if [ "$EXPECT" = "irq" ]; then
     [ "$run_tick" -ge "$sched_tick" ] || fail "callback berjalan sebelum dijadwalkan"
     ok "kwork: ISR menjadwalkan pada tick $sched_tick, callback berjalan pada tick $run_tick (IF=1, bukan ISR)"
 
+    # --- N7.6a: idle loop benar-benar menidurkan CPU -----------------------
+    grep -q "idle_timer_running = 1" "$NORM" || fail "timer tidak berjalan saat idle"
+    grep -q "idle_if_enabled = 1" "$NORM" || fail "IF tidak aktif saat idle"
+    grep -q "idle_in_interrupt = 0" "$NORM" || fail "perintah idle berjalan di konteks interrupt"
+    grep -q "idle_can_hlt = 1" "$NORM" || fail "idle menyatakan tidak boleh HLT"
+    grep -q "idle_if_invalid_count = 0" "$NORM" || fail "ada permintaan tidur dengan IF=0"
+
+    n_hlt=$(sed -n 's/^  idle_hlt_count = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    n_wake=$(sed -n 's/^  idle_wakeup_count = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    n_tick=$(sed -n 's/^  idle_tick = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+    [ -n "$n_hlt" ] && [ -n "$n_wake" ] && [ -n "$n_tick" ] || fail "penghitung idle tidak terbaca"
+    [ "$n_hlt" -gt 0 ] || fail "CPU tidak pernah HLT (busy-wait)"
+    [ "$n_wake" = "$n_hlt" ] || fail "HLT=$n_hlt tetapi wakeup=$n_wake"
+    [ "$n_hlt" -ge $((n_tick / 4)) ] || fail "HLT terlalu jarang: $n_hlt untuk $n_tick tick"
+    ok "idle: $n_hlt HLT / $n_wake wakeup untuk $n_tick tick (tidak busy-wait)"
+
     # --- N7.5e.1: skenario injeksi konflik registry -----------------------
     # Yang dibuktikan di sini: penolakan terjadi saat boot, lalu SETELAH itu
     # keyboard masih menghasilkan interrupt nyata (dump `irq` di akhir sesi).
@@ -159,7 +179,20 @@ else
     # Fallback: IRQ1 gagal, input tetap polling dan tetap berfungsi.
     grep -q "mode = polling (IRQ1 nonaktif" "$NORM" || fail "fallback bukan polling"
     grep -q "input_mode = polling" "$NORM" || fail "mode runtime bukan polling"
+
     ok "fallback: mode polling, keyboard tetap berfungsi"
+
+    if [ "${WOS_INPUT_FAULT_TCAL:-0}" = "1" ]; then
+        # Timer gagal: IF=0, jadi HLT dilarang dan loop memakai fallback.
+        grep -q "idle_timer_running = 0" "$NORM" || fail "timer dilaporkan berjalan"
+        grep -q "idle_if_enabled = 0" "$NORM" || fail "IF dilaporkan aktif"
+        grep -q "idle_can_hlt = 0" "$NORM" || fail "idle mengizinkan HLT tanpa wake-up"
+        grep -q "idle_hlt_count = 0" "$NORM" || fail "HLT dieksekusi meski IF=0"
+        grep -q "idle_if_invalid_count = 0" "$NORM" || fail "penolakan IF tercatat sebagai anomali"
+        n_fb=$(sed -n 's/^  idle_poll_fallback_count = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+        [ -n "$n_fb" ] && [ "$n_fb" -gt 0 ] || fail "loop tidak mencatat fallback polling"
+        ok "fallback tcal: tanpa HLT, $n_fb iterasi fallback, keyboard tetap berfungsi"
+    fi
 fi
 
 echo

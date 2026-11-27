@@ -1379,7 +1379,107 @@ Reset antar-test memakai `kwork_test_reset()` yang hanya ada di build host.
 Seluruh suite host lain dan CI tidak berubah. Boot normal, `tcal`, dan sesi QMP
 tetap lulus dengan angka yang sama seperti N7.5f.
 
-## Keterbatasan yang diketahui (status N1–N7.5f.1)
+## N7.6a — loop idle dan HLT
+
+### Unit test host
+
+```
+ok  34 lulus, 0 gagal (loop idle)
+```
+
+| Uji | Isi |
+|---|---|
+| tabel keputusan | 16 kombinasi `if_enabled × timer × pending × in_interrupt`; HLT hanya bila keempatnya mengizinkan |
+| syarat tunggal | IF=0, timer mati, pekerjaan tertunda, dan konteks interrupt masing-masing melarang HLT |
+| statistik | `idle_get_stats(NULL)` aman; `idle_init()` mengosongkan penghitung |
+
+HLT bersifat privileged, jadi eksekusinya tidak diuji di host — diverifikasi di
+QEMU (lihat bawah).
+
+### CI
+
+15 suite host (total 2310 assert), seluruh matriks boot dan fault injection
+lulus, plus dua sesi QMP keyboard: sesi normal (dengan HLT) dan sesi `tcal`
+(tanpa timer, tanpa HLT).
+
+### Boot normal
+
+```
+-- idle --
+  idle_if_enabled = 1
+  idle_timer_running = 1
+  idle_work_pending = 0
+  idle_in_interrupt = 0
+  idle_can_hlt = 1
+  idle_hlt_count = 0
+  idle_wakeup_count = 0
+  idle_poll_fallback_count = 0
+  idle_if_invalid_count = 0
+```
+
+Syarat HLT terpenuhi, dan belum ada HLT sebelum loop utama berjalan.
+
+### Sesi QMP dengan HLT (timer + keyboard)
+
+```
+  idle_hlt_count = 2342
+  idle_wakeup_count = 2342
+  idle_poll_fallback_count = 0
+  idle_if_invalid_count = 0
+  idle_tick = 2281
+  idle_can_hlt = 1
+  input_irq_count = 1084      input_irq_eoi = 1084
+  input_queue_pushed = 1080   input_queue_dropped = 0
+```
+
+CPU tidur ~2342 kali untuk 2281 tick dan bangun tepat sebanyak itu. Keyboard
+tetap menghasilkan 1084 interrupt selama sesi, jadi IRQ1 membangunkan CPU dari
+HLT; `idle_if_invalid_count = 0` menunjukkan tidak ada percobaan tidur dengan
+IF=0.
+
+### Sesi QMP tanpa timer (`tcal`)
+
+```
+  idle_timer_running = 0      idle_if_enabled = 0
+  idle_can_hlt = 0            idle_hlt_count = 0
+  idle_poll_fallback_count = 27996384
+  idle_if_invalid_count = 0
+  input_mode = polling
+```
+
+Timer gagal → IF=0 → HLT tidak pernah dieksekusi; loop memakai fallback
+`pause` dan keyboard tetap berfungsi lewat polling.
+
+### Pemenuhan acceptance criteria
+
+| ID | Bukti |
+|---|---|
+| A01 tidak busy-wait | `idle_hlt_count = 2342` pada sesi QMP |
+| A02 HLT hanya saat IF=1 | `idle_step()` memeriksa IF di critical section; `if_invalid = 0` |
+| A03 timer membangunkan | `hlt_count ≈ tick`, `wakeup_count == hlt_count` |
+| A04 keyboard membangunkan | 1084 IRQ1 diterima saat CPU tidur; input tetap responsif |
+| A05 pending mencegah tidur | tabel keputusan (host) + `idle_work_pending` dicetak sebelum HLT |
+| A06 tidak ada lost wakeup | `cli → periksa → sti; hlt` (lihat README); handoff kwork tetap pada tick 300 |
+| A07 fallback polling | sesi `tcal`: `input_mode = polling`, 539 tombol terkirim, input berfungsi |
+| A08 tanpa wake-up tidak HLT | sesi `tcal`: `hlt_count = 0`, `can_hlt = 0` |
+| A09 callback di konteks normal | `kwork_demo_in_interrupt = 0`, `kwork_demo_if = 1` |
+| A10 EOI timer | 51 tick / 51 interrupt / 51 EOI pada build trace; `timer_eoi_matches = 1` |
+| A11 EOI keyboard | 1084 IRQ / 1084 EOI |
+| A12 registry IRQ | `irqres[0]`/`irqres[1]` tidak berubah |
+| A13 IF dipertahankan | `irq_save`/`irq_restore` di `idle_step`; `idle_if_invalid_count = 0` |
+| A14 regresi | seluruh suite host dan matriks CI lulus |
+
+### Catatan N7.6a
+
+- Satu-satunya `hlt` di kernel ada di `idle_step()`. `sti` di sana adalah
+  bagian dari pasangan `sti; hlt`, bukan pembukaan interrupt secara buta.
+- `idle_wakeup_count` selalu sama dengan `idle_hlt_count` karena setiap HLT
+  berakhir dengan interrupt; kesamaan itu sendiri adalah bukti CPU benar-benar
+  bangun, bukan hang.
+- Jumlah HLT dapat melebihi jumlah tick: setelah bangun karena keyboard, loop
+  dapat tidur lagi sebelum tick berikutnya.
+
+## Keterbatasan yang diketahui (status N1–N7.6a)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

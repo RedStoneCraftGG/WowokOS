@@ -418,6 +418,11 @@ uint64_t timer_ticks(void)
     return g_ticks;
 }
 
+int timer_running(void)
+{
+    return g_t.ready ? 1 : 0;
+}
+
 uint64_t timer_uptime_us(void)
 {
     return timer_ticks_to_us(g_ticks, WOS_TIMER_TARGET_HZ);

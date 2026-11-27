@@ -18,6 +18,7 @@
 #include "wos/idt.h"
 #include "wos/kmem.h"
 #include "wos/input.h"
+#include "wos/idle.h"
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
@@ -265,6 +266,28 @@ static void dump_kwork(void)
     kprintf_kv("kwork_in_interrupt", irq_in_interrupt_context() ? 1 : 0);
 }
 
+static void dump_idle(void)
+{
+    idle_stats_t st;
+    idle_get_stats(&st);
+
+    int if_on = irq_interrupts_enabled() ? 1 : 0;
+    int timer_on = timer_running() ? 1 : 0;
+    int pending = kwork_pending() ? 1 : 0;
+    int in_isr = irq_in_interrupt_context() ? 1 : 0;
+
+    kputs("\n-- idle --\n");
+    kprintf_kv("idle_if_enabled", if_on);
+    kprintf_kv("idle_timer_running", timer_on);
+    kprintf_kv("idle_work_pending", pending);
+    kprintf_kv("idle_in_interrupt", in_isr);
+    kprintf_kv("idle_can_hlt", idle_decide(if_on, timer_on, pending, in_isr));
+    kprintf_kv("idle_hlt_count", st.hlt_count);
+    kprintf_kv("idle_wakeup_count", st.wakeup_count);
+    kprintf_kv("idle_poll_fallback_count", st.poll_fallback_count);
+    kprintf_kv("idle_if_invalid_count", st.if_invalid_count);
+}
+
 static void dump_console(void)
 {
     const wos_term_t *t = console_terminal();
@@ -494,6 +517,7 @@ void kernel_main(const wos_bootinfo_t *bi)
     dump_input(kb_ok, timer_ok);
     dump_irqres();
     dump_kwork();
+    dump_idle();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*
@@ -663,8 +687,13 @@ void kernel_main(const wos_bootinfo_t *bi)
     __asm__ volatile("outb %0, %1" ::"a"((uint8_t)0x10), "Nd"((uint16_t)0x501));
 #endif
 
-    /* Mode interaktif. Tidak ada hlt di sini: dengan IF=0, hlt hanya bisa
-     * dibangunkan interrupt yang memang belum aktif. */
+    /* Mode interaktif.
+     *
+     * Urutan per iterasi: input (polling bila IRQ1 tidak aktif) -> work queue
+     * -> idle. HLT hanya dieksekusi idle_step() bila IF aktif, timer berjalan,
+     * dan tidak ada pekerjaan tertunda; kalau tidak, loop tetap berputar
+     * dengan `pause`. */
+    idle_init();
     shell_start();
     for (;;) {
         shell_task();
@@ -672,6 +701,7 @@ void kernel_main(const wos_bootinfo_t *bi)
          * Callback berjalan tanpa memegang lock queue dan tanpa interrupt
          * dimatikan. */
         (void)kwork_run(KWORK_DEFAULT_BUDGET);
-        __asm__ volatile("pause");
+        if (!idle_step())
+            __asm__ volatile("pause");
     }
 }

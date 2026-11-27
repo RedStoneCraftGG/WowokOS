@@ -103,6 +103,10 @@ void timer_shutdown(void);
 uint64_t timer_ticks(void);
 uint64_t timer_uptime_us(void);
 
+/* 1 bila timer LAPIC berjalan dan karenanya interrupt periodik aktif. Dipakai
+ * loop idle sebagai syarat sumber wake-up sebelum HLT (N7.6a). */
+int timer_running(void);
+
 void timer_dump(void);
 
 /*

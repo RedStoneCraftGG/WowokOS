@@ -111,6 +111,8 @@ SCENARIO = [
     # Dijalankan SEBELUM "irq" supaya seluruh tombol sesi ini ikut terhitung
     # oleh statistik interrupt di bawah.
     ("type", "work"), ("key", "ret"),
+    # status idle loop + HLT (N7.6a)
+    ("type", "idle"), ("key", "ret"),
     # statistik interrupt keyboard (N7.5d/N7.5e)
     ("type", "irq"), ("key", "ret"),
 ]

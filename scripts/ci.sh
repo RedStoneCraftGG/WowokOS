@@ -116,6 +116,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-irqres.log") (registry IRQ)"
     || { cat "$CI/test-kwork.log"; fail "unit test work queue gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kwork.log") (work queue)"
 
+"$ROOT/build/test_idle.exe" > "$CI/test-idle.log" 2>&1 \
+    || { cat "$CI/test-idle.log"; fail "unit test idle gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-idle.log") (loop idle)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -279,6 +283,15 @@ grep -q "kwork_executed = 0" "$NORM" || fail "callback berjalan sebelum loop uta
 grep -q "kwork_in_interrupt = 0" "$NORM" || fail "worker berjalan di konteks interrupt"
 ok "kwork: 64 entri, budget 8, kosong saat boot, tidak berjalan di konteks interrupt"
 
+# N7.6a: syarat HLT dievaluasi saat boot; loop belum berjalan sehingga
+# penghitung masih nol.
+grep -q "idle_if_enabled = 1" "$NORM" || fail "IF tidak aktif saat boot"
+grep -q "idle_timer_running = 1" "$NORM" || fail "timer tidak berjalan saat boot"
+grep -q "idle_can_hlt = 1" "$NORM" || fail "idle menolak HLT padahal syarat terpenuhi"
+grep -q "idle_hlt_count = 0" "$NORM" || fail "HLT terjadi sebelum loop utama"
+grep -q "idle_if_invalid_count = 0" "$NORM" || fail "ada permintaan tidur dengan IF=0"
+ok "idle: syarat HLT terpenuhi saat boot, belum ada HLT sebelum loop"
+
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")
@@ -438,6 +451,8 @@ grep -q "timer_ready = 0" "$CNORM" || fail "tcal: timer tetap berjalan"
 grep -q "timer_failed = 1" "$CNORM" || fail "tcal: kegagalan tidak dilaporkan"
 grep -q "timer_failure = 2" "$CNORM" || fail "tcal: alasan bukan kegagalan PIT"
 grep -q "timer_if = 0" "$CNORM" || fail "tcal: IF tetap dibuka"
+grep -q "idle_can_hlt = 0" "$CNORM" || fail "tcal: idle mengizinkan HLT tanpa sumber wake-up"
+grep -q "idle_timer_running = 0" "$CNORM" || fail "tcal: timer dilaporkan berjalan"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"
 grep -q '^BOOTOK$' "$CNORM" || fail "tcal: BOOTOK tidak muncul"
 ok "tcal: timer mati, IF=0, PIC dimask, kernel tetap BOOTOK"
@@ -498,6 +513,15 @@ bash "$ROOT/scripts/input-test.sh" > "$CI/input.log" 2>&1 \
     || { tail -25 "$CI/input.log"; fail "uji input keyboard gagal"; }
 n_ok=$(grep -c '^  ok  ' "$CI/input.log")
 ok "input: $n_ok assert lulus (karakter, modifier, backspace, enter, tab, riwayat, buffer penuh)"
+
+# ---------------------------------------------------------------- #
+# N7.6a: timer gagal berarti IF=0 dan tidak ada sumber wake-up. Loop harus
+# tetap memakai fallback polling dan TIDAK boleh mengeksekusi HLT.
+step "idle: timer gagal -> tanpa HLT, keyboard tetap polling (QMP)"
+WOS_INPUT_FAULT_TCAL=1 WOS_INPUT_EXPECT=poll \
+    bash "$ROOT/scripts/input-test.sh" > "$CI/input-tcal.log" 2>&1 \
+    || { tail -30 "$CI/input-tcal.log"; fail "sesi keyboard tanpa timer gagal"; }
+ok "$(grep -E '^  ok  ' "$CI/input-tcal.log" | tail -1 | sed 's/^  ok  //')"
 
 # ---------------------------------------------------------------- #
 step "IRQ1 gagal aktif -> fallback polling"

@@ -235,7 +235,9 @@ Perintah: `help`, `echo`, `clear`, `cpu`, `mem`, `hist`, `version`.
 
 **Tidak ada `sti` di N6.** IRQ1 tidak diaktifkan karena interrupt subsystem
 dan jalur EOI baru ada di N7. Karena `hlt` dengan IF=0 tidak akan pernah
-bangun, loop idle memakai `pause` + polling, bukan `hlt`.
+bangun, loop idle saat itu memakai `pause` + polling, bukan `hlt`. (Sejak
+N7.6a loop idle memakai `HLT` bila seluruh syarat wake-up terpenuhi — lihat
+bagian N7.6a.)
 
 ## N7.1: physical memory manager
 
@@ -996,6 +998,55 @@ Jumlah critical section pada `kwork_run()` dengan queue kosong: **3 → 1**
 (entry, pemeriksaan kosong, clear `worker_active` menjadi satu pemeriksaan).
 Diuji eksplisit lewat penghitung shim (`g_test_saves == 1`).
 
+## N7.6a: loop idle dan HLT
+
+Loop idle berhenti melakukan busy-wait. Urutan per iterasi tetap: input
+(polling bila IRQ1 tidak aktif) → work queue budget 8 → idle.
+
+### Syarat HLT
+
+| Syarat | Alasan |
+|---|---|
+| `IF=1` | `hlt` dengan IF=0 tidak akan pernah bangun |
+| timer LAPIC berjalan | satu-satunya sumber wake-up periodik |
+| tidak ada pekerjaan tertunda | pekerjaan harus diproses sebelum tidur |
+| bukan konteks interrupt | callback/worker tidak boleh berjalan dari ISR |
+
+Bila salah satu tidak terpenuhi, `idle_step()` mengembalikan 0 dan loop
+memakai `pause` seperti sebelumnya. Timer gagal berarti IF=0, sehingga HLT
+tidak pernah dieksekusi.
+
+### Check-and-sleep
+
+```c
+uint64_t flags = irq_save();          /* cli, simpan RFLAGS */
+if (!idle_decide(if_was, timer_running(), kwork_pending(), 0)) {
+    irq_restore(flags);               /* tidak tidur, IF dipulihkan */
+    return 0;
+}
+__asm__ volatile("sti; hlt" ::: "memory");
+irq_restore(flags);                   /* flags.IF = 1 */
+```
+
+`cli` menutup celah bagi ISR untuk mengubah state antara pemeriksaan dan
+tidur. `sti; hlt` dieksekusi berurutan tanpa instruksi di antaranya: STI punya
+jendela bayangan satu instruksi, jadi interrupt yang datang tepat setelahnya
+belum dilayani saat HLT berjalan dan langsung membangkitkan CPU. Tidak ada
+pola "periksa, buka interrupt, tidur" yang dapat kehilangan wakeup.
+
+### Penghitung diagnostik
+
+| Penghitung | Arti |
+|---|---|
+| `idle_hlt_count` | berapa kali `hlt` benar-benar dieksekusi |
+| `idle_wakeup_count` | berapa kali `hlt` selesai; selalu sama dengan `hlt_count` |
+| `idle_poll_fallback_count` | iterasi tanpa HLT karena timer tidak berjalan |
+| `idle_if_invalid_count` | tidur ditolak karena IF=0 padahal timer berjalan (anomali) |
+
+Perintah `idle` mencetak penghitung itu beserta keputusan saat ini
+(`idle_can_hlt`). Boot dump juga mencetak blok `-- idle --` sebelum loop
+dimulai, sehingga terlihat apakah syarat HLT terpenuhi di platform tersebut.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
@@ -1055,9 +1106,10 @@ Diuji eksplisit lewat penghitung shim (`g_test_saves == 1`).
     dipanggil dari loop idle, jadi jendela bisa memanjang bila kernel sibuk dan
     ambang efektif ikut turun. Pada laju ketik terukur (46–200 IRQ/s) margin
     masih ≥10× terhadap ambang 2000.
-26. **Worker memeriksa queue setiap iterasi loop.** Dengan queue kosong itu
-    berarti satu critical section pendek per iterasi; `kwork_run_calls` tumbuh
-    sangat cepat (~1,8 juta/detik di QEMU) dan bukan ukuran beban kerja.
+26. **Worker diperiksa sekali per bangun dari HLT** (sebelumnya: setiap
+    iterasi busy-loop). Dengan queue kosong itu satu critical section pendek
+    per wakeup (~100/detik saat timer 100 Hz), jadi `kwork_run_calls` kini
+    tumbuh ~100/detik, bukan jutaan; angkanya tetap bukan ukuran beban kerja.
 27. **Budget membatasi jumlah callback, bukan durasi.** Callback yang lambat
     menunda callback berikutnya dan seluruh iterasi loop; tidak ada preemption.
 28. **Tidak ada prioritas, coalescing, atau cancellation.** Satu entri = satu
