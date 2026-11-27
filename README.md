@@ -926,8 +926,12 @@ int      kwork_pending(void);
 void     kwork_get_stats(kwork_stats_t *stats);
 ```
 
-- `kwork_init()` mengosongkan queue dan statistik; harus dipanggil sebelum
-  produsen mana pun aktif. Menolak bila worker sedang berjalan.
+- `kwork_init()` adalah inisialisasi **satu kali**. Panggilan pertama
+  mengosongkan queue dan statistik. Panggilan berikutnya idempoten: sukses,
+  tetapi tidak menghapus entri yang menunggu, tidak mereset statistik, dan
+  tidak mengganggu worker yang sedang berjalan — pekerjaan yang sudah diterima
+  tidak boleh hilang diam-diam. `kwork_init()` bukan mekanisme reset; host test
+  memakai `kwork_test_reset()` yang tidak ada di build kernel.
 - `kwork_schedule()` aman dari ISR maupun konteks kernel. Menolak callback
   NULL, queue yang belum diinisialisasi, dan queue penuh — tanpa mengubah
   entri yang ada dan tanpa alokasi.
@@ -979,6 +983,18 @@ kwork_demo_in_interrupt = 0   kwork_demo_if = 1
 
 `in_interrupt = 0` dan `IF = 1` membuktikan callback berjalan di konteks kernel
 normal, bukan di dalam ISR.
+
+### Pengerasan N7.5f.1
+
+| Temuan | Perbaikan |
+|---|---|
+| Shim host test hanya menghitung save/restore, tidak mensimulasikan IF | shim sekarang menyimpan IF, memaksa 0, dan memulihkan dari flags seperti `popfq`; diuji untuk IF awal 1, IF awal 0, dan save/restore bersarang |
+| Worker mengambil tiga critical section saat queue kosong | jalur kosong (dan budget 0) hanya mengambil **satu** critical section, tanpa membalik `worker_active`; `run_calls` tetap dihitung untuk setiap pemanggilan |
+| `kwork_init()` ulang dapat menghapus pekerjaan yang sudah diterima | inisialisasi satu kali; panggilan ulang idempoten dan tidak menyentuh queue, statistik, maupun worker yang aktif |
+
+Jumlah critical section pada `kwork_run()` dengan queue kosong: **3 → 1**
+(entry, pemeriksaan kosong, clear `worker_active` menjadi satu pemeriksaan).
+Diuji eksplisit lewat penghitung shim (`g_test_saves == 1`).
 
 ## Deviasi dan batasan yang perlu diketahui
 

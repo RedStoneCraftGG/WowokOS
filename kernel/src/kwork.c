@@ -56,12 +56,36 @@ static uint64_t g_run_calls;
 static uint64_t g_context_rejected;
 static uint32_t g_high_watermark;
 
+#ifdef WOS_HOST_TEST
+/* Reset penuh untuk host test. Di build kernel fungsi ini tidak ada. */
+void kwork_test_reset(void)
+{
+    memset(g_queue, 0, sizeof(g_queue));
+    g_head = 0;
+    g_tail = 0;
+    g_count = 0;
+    g_scheduled = 0;
+    g_executed = 0;
+    g_rejected_full = 0;
+    g_rejected_invalid = 0;
+    g_run_calls = 0;
+    g_context_rejected = 0;
+    g_high_watermark = 0;
+    g_worker_active = 0;
+    g_ready = 0;
+}
+#endif
+
 int kwork_init(void)
 {
     uint64_t flags = KWORK_SAVE();
-    if (g_worker_active) {
+
+    /* Inisialisasi satu kali. Panggilan ulang tidak boleh mengosongkan queue
+     * atau mereset statistik: pekerjaan yang sudah diterima tidak boleh
+     * hilang diam-diam. */
+    if (g_ready) {
         KWORK_RESTORE(flags);
-        return 0;
+        return 1;
     }
 
     memset(g_queue, 0, sizeof(g_queue));
@@ -75,6 +99,7 @@ int kwork_init(void)
     g_run_calls = 0;
     g_context_rejected = 0;
     g_high_watermark = 0;
+    g_worker_active = 0;
     g_ready = 1;
 
     KWORK_RESTORE(flags);
@@ -133,8 +158,22 @@ uint32_t kwork_run(uint32_t budget)
         KWORK_RESTORE(flags);
         return 0;
     }
-    g_worker_active = 1;
+
+    /* Dihitung untuk SETIAP pemanggilan API, termasuk saat queue kosong. */
     g_run_calls++;
+
+    /*
+     * Jalur kosong (dan budget 0): satu critical section saja. Worker tidak
+     * diaktifkan karena tidak ada yang akan dijalankan — worker dipanggil
+     * setiap iterasi loop, jadi membalik state di sini hanya menambah
+     * cli/popfq tanpa manfaat.
+     */
+    if (g_count == 0 || budget == 0) {
+        KWORK_RESTORE(flags);
+        return 0;
+    }
+
+    g_worker_active = 1;
     KWORK_RESTORE(flags);
 
     uint32_t done = 0;

@@ -1244,7 +1244,7 @@ normal, callback tidak pernah dijalankan di dalam critical section.
 ### Unit test host
 
 ```
-ok  306 lulus, 0 gagal (work queue)
+ok  380 lulus, 0 gagal (work queue)
 ```
 
 | Uji | Isi |
@@ -1268,7 +1268,7 @@ ok  306 lulus, 0 gagal (work queue)
 
 ### CI
 
-Seluruh matriks lulus: 14 suite host (total 2202 assert), boot positif,
+Seluruh matriks lulus: 14 suite host (total 2276 assert), boot positif,
 `-cpu max`, headless, BootInfo rusak, `ud/gp/pf/vmm-unmap/nx-exec/ro-write`,
 `no-ps2`, timer trace, `tcal`, `after-timer`, `apic-none`, `apic-mmio`,
 `pat-nonuc`, input QMP, fallback IRQ1, konflik, sesi QMP konflik, rebuild.
@@ -1323,7 +1323,63 @@ Timer tetap melayani 100 Hz dan EOI tetap seimbang; sesi yang sama mencatat
 - `scheduled` menghitung entri yang diterima; percobaan yang ditolak tercatat
   di `rejected_full`/`rejected_invalid`.
 
-## Keterbatasan yang diketahui (status N1–N7.5f)
+## N7.5f.1 — pengerasan work queue
+
+Tiga temuan review N7.5f, tanpa perubahan arsitektur.
+
+### A. Shim IF pada host test
+
+Shim lama hanya menghitung pemanggilan; flags-nya sintetis. Sekarang:
+
+```
+save:    flags = IF saat ini; IF = 0; depth++
+restore: IF = flags & 1;      depth--
+```
+
+`kwork_test_if_enabled()` mengembalikan IF simulasi, sehingga `kwork_run()`
+benar-benar melihat keadaan IF. Yang diuji:
+
+- IF awal 1 → setelah setiap jalur (schedule sukses, queue penuh, callback
+  NULL, queue kosong, worker berjalan) kembali 1;
+- IF awal 0 → tetap 0, dan `kwork_run()` ditolak tanpa mengubah state;
+- save/restore bersarang: `save(IF=1) → save(IF=0) → restore → IF=0 →
+  restore → IF=1`, kedalaman maksimum 2, tanpa underflow;
+- setiap pemanggilan berakhir dengan `depth == 0` dan jumlah save == restore.
+
+### B. Jalur kosong
+
+| Kondisi | Sebelum | Sesudah |
+|---|---|---|
+| `kwork_run()` queue kosong | 3 critical section | **1** |
+| `kwork_run(0)` queue berisi | 3 | **1** (tidak mengambil entri) |
+| `kwork_run()` queue berisi | 1 + N + 1 | 1 + N + 1 (tidak berubah) |
+
+`worker_active` tidak lagi dibalik ketika tidak ada pekerjaan. `run_calls` tetap
+menghitung setiap pemanggilan API, termasuk saat queue kosong.
+
+### C. `kwork_init()` satu kali
+
+Panggilan pertama menginisialisasi; panggilan berikutnya mengembalikan 1 tanpa
+menyentuh queue, statistik, atau worker. Diuji:
+
+- 2 pekerjaan dijadwalkan → snapshot → `kwork_init()` → pending dan statistik
+  tidak berubah → kedua pekerjaan tetap dieksekusi tepat sekali, berurutan;
+- `kwork_init()` saat queue kosong tidak mereset `executed`/`scheduled`;
+- `kwork_init()` dari dalam callback mengembalikan 1 dan tidak mengganggu
+  pekerjaan berikutnya.
+
+Reset antar-test memakai `kwork_test_reset()` yang hanya ada di build host.
+
+### Hasil
+
+```
+380 lulus, 0 gagal (work queue)     ← +74 assert
+```
+
+Seluruh suite host lain dan CI tidak berubah. Boot normal, `tcal`, dan sesi QMP
+tetap lulus dengan angka yang sama seperti N7.5f.
+
+## Keterbatasan yang diketahui (status N1–N7.5f.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

@@ -36,10 +36,20 @@ typedef struct {
 } kwork_stats_t;
 
 /*
- * Mengosongkan queue dan statistik. Harus dipanggil sebelum produsen mana pun
- * diaktifkan. Mengembalikan 0 bila dipanggil saat worker sedang aktif.
+ * Inisialisasi satu kali. Panggilan pertama mengosongkan queue dan statistik
+ * lalu menandai subsistem siap. Panggilan berikutnya bersifat idempoten:
+ * mengembalikan 1 tanpa menghapus entri yang masih menunggu, tanpa mereset
+ * statistik, dan tanpa mengganggu worker yang sedang berjalan.
+ *
+ * Pekerjaan yang sudah diterima tidak boleh hilang diam-diam, jadi
+ * kwork_init() TIDAK boleh dipakai sebagai reset.
  */
 int kwork_init(void);
+
+#ifdef WOS_HOST_TEST
+/* Reset penuh untuk host test. Tidak ada di build kernel. */
+void kwork_test_reset(void);
+#endif
 
 /*
  * Menjadwalkan satu pekerjaan. Aman dipanggil dari ISR maupun konteks kernel.

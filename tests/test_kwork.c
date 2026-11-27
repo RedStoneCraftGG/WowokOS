@@ -43,24 +43,39 @@ static int g_fail;
 /* ---------------- shim irq_save/irq_restore + konteks ---------------- */
 
 static int g_test_in_isr;
-static int g_test_if_enabled = 1;
-static uint64_t g_test_seq;
-static uint64_t g_test_last_saved;
-static uint64_t g_test_last_restored;
+
+/*
+ * Simulasi RFLAGS.IF yang sebenarnya: save menyimpan kondisi saat ini lalu
+ * memaksa IF=0, restore memulihkan IF dari flags yang disimpan. Dengan ini
+ * pengujian membuktikan PERUBAHAN state, bukan hanya jumlah pemanggilan.
+ */
+static int g_test_if = 1;
+static int g_test_depth;     /* kedalaman critical section bersarang */
+static int g_test_max_depth;
+static int g_test_underflow; /* restore tanpa save */
 static uint32_t g_test_saves;
 static uint32_t g_test_restores;
 
 uint64_t kwork_test_irq_save(void)
 {
+    uint64_t flags = (uint64_t)(g_test_if & 1);
     g_test_saves++;
-    g_test_last_saved = 0x1000u + g_test_seq++;
-    return g_test_last_saved;
+    g_test_if = 0;
+    g_test_depth++;
+    if (g_test_depth > g_test_max_depth)
+        g_test_max_depth = g_test_depth;
+    return flags;
 }
 
 void kwork_test_irq_restore(uint64_t flags)
 {
     g_test_restores++;
-    g_test_last_restored = flags;
+    if (g_test_depth <= 0)
+        g_test_underflow++;
+    else
+        g_test_depth--;
+    /* Sama seperti popfq: IF mengikuti nilai yang disimpan, bukan selalu 1. */
+    g_test_if = (int)(flags & 1u);
 }
 
 int kwork_test_in_interrupt(void)
@@ -70,24 +85,33 @@ int kwork_test_in_interrupt(void)
 
 int kwork_test_if_enabled(void)
 {
-    return g_test_if_enabled;
+    return g_test_if;
 }
 
 static void test_env_reset(void)
 {
     g_test_in_isr = 0;
-    g_test_if_enabled = 1;
-    g_test_seq = 0;
-    g_test_last_saved = 0;
-    g_test_last_restored = 0;
+    g_test_if = 1;
+    g_test_depth = 0;
+    g_test_max_depth = 0;
+    g_test_underflow = 0;
     g_test_saves = 0;
     g_test_restores = 0;
 }
 
-/* Setiap critical section harus menutup dengan nilai yang ia simpan sendiri. */
+/* Semua critical section tertutup dan tidak ada restore berlebih. */
 static int sections_balanced(void)
 {
-    return g_test_saves == g_test_restores && g_test_last_saved == g_test_last_restored;
+    return g_test_saves == g_test_restores && g_test_depth == 0 && g_test_underflow == 0;
+}
+
+/* Reset penuh state queue: HANYA tersedia untuk host test (bukan API kernel).
+ * Diperlukan karena kwork_init() sekarang inisialisasi satu kali. */
+static void fresh(void)
+{
+    test_env_reset();
+    kwork_test_reset();
+    kwork_init();
 }
 
 /* ---------------------------- helpers -------------------------------- */
@@ -201,8 +225,7 @@ static void test_init(void)
 static void test_basic_enqueue(void)
 {
     printf("[WK02 enqueue dasar]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)11), 1);
@@ -219,8 +242,7 @@ static void test_basic_enqueue(void)
 static void test_null_callback(void)
 {
     printf("[WK06 callback NULL ditolak]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
 
     CHECK_EQ(kwork_schedule(0, (void *)(intptr_t)1), 0);
     CHECK_EQ(kwork_pending(), 0);
@@ -235,8 +257,7 @@ static void test_null_callback(void)
 static void test_fifo(void)
 {
     printf("[WK03 FIFO]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)1), 1);
@@ -253,8 +274,7 @@ static void test_fifo(void)
 static void test_capacity(void)
 {
     printf("[WK04 kapasitas penuh]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     int ok = 0;
@@ -273,8 +293,7 @@ static void test_capacity(void)
 static void test_overflow(void)
 {
     printf("[WK05 overflow 64+1]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     for (int i = 0; i < KWORK_QUEUE_CAPACITY; i++)
@@ -308,8 +327,7 @@ static void test_overflow(void)
 static void test_budget(void)
 {
     printf("[WK07 budget 0/1/8/lebih]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     for (int i = 0; i < 5; i++)
@@ -333,8 +351,7 @@ static void test_budget(void)
 static void test_reentrant_schedule(void)
 {
     printf("[WK08 callback menjadwalkan kerja baru]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     CHECK_EQ(kwork_schedule(cb_a, 0), 1);
@@ -358,8 +375,7 @@ static void test_reentrant_schedule(void)
 static void test_recursive_run(void)
 {
     printf("[worker rekursif ditolak]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     g_nested_result = 99;
@@ -393,8 +409,7 @@ static void test_recursive_run(void)
 static void test_context_rejected(void)
 {
     printf("[WK09 konteks interrupt ditolak]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)1), 1);
@@ -406,9 +421,9 @@ static void test_context_rejected(void)
     CHECK_EQ(kwork_pending(), 1);
 
     /* IF=0 juga ditolak walau bukan konteks interrupt */
-    g_test_if_enabled = 0;
+    g_test_if = 0;
     CHECK_EQ(kwork_run(8), 0);
-    g_test_if_enabled = 1;
+    g_test_if = 1;
     CHECK_EQ(g_trace_n, 0);
 
     kwork_stats_t st;
@@ -423,34 +438,208 @@ static void test_context_rejected(void)
 
 static void test_if_preservation(void)
 {
-    printf("[WK10 critical section memulihkan flag]\n");
-    test_env_reset();
-    kwork_init();
+    printf("[WK10 IF dipertahankan pada semua jalur]\n");
+    fresh();
 
+    /* --- shim itu sendiri: nested save/restore mengikuti urutan --- */
+    test_env_reset();
+    uint64_t outer = kwork_test_irq_save(); /* IF 1 -> 0 */
+    CHECK_EQ(outer, 1);
+    CHECK_EQ(g_test_if, 0);
+    uint64_t inner = kwork_test_irq_save(); /* IF 0 -> 0 */
+    CHECK_EQ(inner, 0);
+    CHECK_EQ(g_test_if, 0);
+    CHECK_EQ(g_test_max_depth, 2);
+    kwork_test_irq_restore(inner);
+    CHECK_EQ(g_test_if, 0); /* dalam masih IF=0 */
+    kwork_test_irq_restore(outer);
+    CHECK_EQ(g_test_if, 1); /* kembali ke kondisi awal */
+    CHECK_EQ(g_test_depth, 0);
+
+    /* --- IF awal 1: semua jalur keluar harus kembali 1 --- */
     test_env_reset();
     CHECK_EQ(kwork_schedule(cb_record, 0), 1);
+    CHECK_EQ(g_test_if, 1);
     CHECK_EQ(sections_balanced(), 1);
-    CHECK(g_test_saves > 0);
+    CHECK_EQ(g_test_max_depth, 1);
 
     test_env_reset();
     (void)kwork_pending();
+    CHECK_EQ(g_test_if, 1);
     CHECK_EQ(sections_balanced(), 1);
 
     test_env_reset();
     kwork_stats_t st;
     kwork_get_stats(&st);
+    CHECK_EQ(g_test_if, 1);
     CHECK_EQ(sections_balanced(), 1);
 
+    /* callback invalid */
     test_env_reset();
-    (void)kwork_run(8);
+    CHECK_EQ(kwork_schedule(0, 0), 0);
+    CHECK_EQ(g_test_if, 1);
     CHECK_EQ(sections_balanced(), 1);
+
+    /* queue penuh */
+    fresh();
+    for (int i = 0; i < KWORK_QUEUE_CAPACITY; i++)
+        (void)kwork_schedule(cb_record, 0);
+    test_env_reset();
+    CHECK_EQ(kwork_schedule(cb_record, 0), 0);
+    CHECK_EQ(g_test_if, 1);
+    CHECK_EQ(sections_balanced(), 1);
+
+    /* queue kosong */
+    fresh();
+    test_env_reset();
+    CHECK_EQ(kwork_run(8), 0);
+    CHECK_EQ(g_test_if, 1);
+    CHECK_EQ(sections_balanced(), 1);
+
+    /* worker dengan pekerjaan */
+    fresh();
+    (void)kwork_schedule(cb_record, 0);
+    test_env_reset();
+    CHECK_EQ(kwork_run(8), 1);
+    CHECK_EQ(g_test_if, 1);
+    CHECK_EQ(sections_balanced(), 1);
+
+    /* --- IF awal 0: tetap 0 setelah setiap jalur --- */
+    fresh();
+    test_env_reset();
+    g_test_if = 0;
+
+    CHECK_EQ(kwork_schedule(cb_record, 0), 1);
+    CHECK_EQ(g_test_if, 0);
+    CHECK_EQ(sections_balanced(), 1);
+
+    CHECK_EQ(kwork_pending(), 1);
+    CHECK_EQ(g_test_if, 0);
+
+    kwork_get_stats(&st);
+    CHECK_EQ(g_test_if, 0);
+
+    /* run ditolak saat IF=0, dan IF tidak boleh berubah */
+    CHECK_EQ(kwork_run(8), 0);
+    CHECK_EQ(g_test_if, 0);
+    CHECK_EQ(sections_balanced(), 1);
+
+    /* pekerjaan tetap utuh; setelah IF dipulihkan, worker menjalankannya */
+    g_test_if = 1;
+    CHECK_EQ(kwork_run(8), 1);
+    CHECK_EQ(g_test_if, 1);
+}
+
+static void test_empty_path_sections(void)
+{
+    printf("[jalur kosong: satu critical section]\n");
+    fresh();
+    trace_reset();
+    test_env_reset();
+
+    CHECK_EQ(kwork_run(8), 0);
+    /* Satu-satunya critical section: pemeriksaan queue. Tidak ada
+     * cli/popfq tambahan untuk mengaktifkan lalu menonaktifkan worker. */
+    CHECK_EQ(g_test_saves, 1);
+    CHECK_EQ(g_test_restores, 1);
+    CHECK_EQ(g_test_if, 1);
+    CHECK_EQ(g_test_max_depth, 1);
+
+    kwork_stats_t st;
+    kwork_get_stats(&st);
+    CHECK_EQ(st.run_calls, 1); /* tetap dihitung walau queue kosong */
+    CHECK_EQ(st.executed, 0);
+
+    /* worker_active tidak tertinggal aktif: pekerjaan berikutnya tetap jalan */
+    CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)42), 1);
+    CHECK_EQ(kwork_run(8), 1);
+    CHECK_EQ(g_trace_n, 1);
+    CHECK_EQ(g_trace[0], 42);
+    CHECK_EQ(g_test_if, 1);
+
+    /* budget 0 dengan queue berisi: juga satu critical section, tanpa
+     * mengaktifkan worker dan tanpa mengambil entri. */
+    fresh();
+    trace_reset();
+    (void)kwork_schedule(cb_record, (void *)(intptr_t)7);
+    test_env_reset();
+    CHECK_EQ(kwork_run(0), 0);
+    CHECK_EQ(g_test_saves, 1);
+    CHECK_EQ(kwork_pending(), 1);
+    CHECK_EQ(g_trace_n, 0);
+    CHECK_EQ(g_test_if, 1);
+}
+
+static void test_init_idempotent(void)
+{
+    printf("[kwork_init idempoten: pekerjaan tidak dihapus]\n");
+    fresh();
+    trace_reset();
+
+    CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)1), 1);
+    CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)2), 1);
+
+    kwork_stats_t before;
+    kwork_get_stats(&before);
+
+    /* Panggilan ulang tidak boleh mengosongkan queue atau mereset statistik. */
+    CHECK_EQ(kwork_init(), 1);
+    CHECK_EQ(kwork_pending(), 1);
+
+    kwork_stats_t after;
+    kwork_get_stats(&after);
+    CHECK_EQ(after.pending, before.pending);
+    CHECK_EQ(after.scheduled, before.scheduled);
+    CHECK_EQ(after.high_watermark, before.high_watermark);
+
+    /* Kedua pekerjaan awal tetap dieksekusi tepat sekali, berurutan. */
+    CHECK_EQ(kwork_run(8), 2);
+    CHECK_EQ(g_trace_n, 2);
+    CHECK_EQ(g_trace[0], 1);
+    CHECK_EQ(g_trace[1], 2);
+
+    kwork_get_stats(&after);
+    CHECK_EQ(after.executed, 2);
+    CHECK_EQ(after.pending, 0);
+
+    /* Panggilan ulang saat queue kosong juga tidak mereset statistik. */
+    CHECK_EQ(kwork_init(), 1);
+    kwork_get_stats(&after);
+    CHECK_EQ(after.executed, 2);
+    CHECK_EQ(after.scheduled, 2);
+}
+
+static int g_init_in_cb_result = 99;
+
+static void cb_call_init(void *ctx)
+{
+    (void)ctx;
+    g_init_in_cb_result = kwork_init();
+    trace_push(5);
+}
+
+static void test_init_during_worker(void)
+{
+    printf("[kwork_init saat worker aktif]\n");
+    fresh();
+    trace_reset();
+    g_init_in_cb_result = 99;
+
+    CHECK_EQ(kwork_schedule(cb_call_init, 0), 1);
+    CHECK_EQ(kwork_schedule(cb_record, (void *)(intptr_t)6), 1);
+
+    CHECK_EQ(kwork_run(8), 2);
+    CHECK_EQ(g_init_in_cb_result, 1); /* idempoten, sukses, tanpa reset */
+    CHECK_EQ(g_trace_n, 2);
+    CHECK_EQ(g_trace[0], 5);
+    CHECK_EQ(g_trace[1], 6);
+    CHECK_EQ(kwork_pending(), 0);
 }
 
 static void test_stats_consistency(void)
 {
     printf("[WK11 snapshot konsisten saat callback berjalan]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     g_snapshot_consistent = 0;
 
     for (int i = 0; i < 3; i++)
@@ -470,8 +659,7 @@ static void test_stats_consistency(void)
 static void test_high_watermark(void)
 {
     printf("[WK14 high watermark]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
 
     kwork_stats_t st;
     kwork_get_stats(&st);
@@ -500,8 +688,7 @@ static void test_high_watermark(void)
 static void test_burst(void)
 {
     printf("[WK15 burst melebihi kapasitas]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     const int burst = 100;
@@ -544,8 +731,7 @@ static void test_burst(void)
 static void test_sustained(void)
 {
     printf("[WK16 beban berkelanjutan]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     /* Kapasitas layanan >= laju produksi: queue harus terkuras. */
@@ -572,8 +758,9 @@ static void test_sustained(void)
     CHECK_EQ(st.rejected_full, 0);
     CHECK(max_pending <= KWORK_QUEUE_CAPACITY);
 
-    /* Beban yang sengaja overload: kelebihan harus tercatat, bukan hilang. */
-    kwork_init();
+    /* Beban yang sengaja overload: kelebihan harus tercatat, bukan hilang.
+     * State direset lewat mekanisme host-test, bukan lewat kwork_init(). */
+    fresh();
     int acc = 0;
     for (int i = 0; i < 200; i++)
         acc += kwork_schedule(cb_record, 0);
@@ -588,8 +775,7 @@ static void test_sustained(void)
 static void test_budget_limits_self_scheduling(void)
 {
     printf("[budget membatasi kerja yang menjadwalkan diri]\n");
-    test_env_reset();
-    kwork_init();
+    fresh();
     trace_reset();
 
     g_self_schedule_left = 100;
@@ -646,6 +832,9 @@ int main(void)
     test_recursive_run();
     test_context_rejected();
     test_if_preservation();
+    test_empty_path_sections();
+    test_init_idempotent();
+    test_init_during_worker();
     test_stats_consistency();
     test_high_watermark();
     test_burst();
