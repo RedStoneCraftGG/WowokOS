@@ -435,13 +435,19 @@ void kernel_main(const wos_bootinfo_t *bi)
         klog(WOS_LOG_WARN, "timer LAPIC tidak siap; interrupt global tetap nonaktif");
     timer_dump();
 
-    /* N7.5e.1: buktikan critical section sampling storm tidak mengubah IF —
-     * baik saat IF=1 (timer jalan) maupun saat IF=0 (timer gagal). */
+    /* N7.5e.2: buktikan critical section sampling storm benar-benar dieksekusi
+     * pada IF=1 dan IF=0, bukan sekadar "poll bisa dipanggil". */
     {
-        int lock_ok = irqres_lock_selftest(timer_ticks());
-        kprintf_kv("irqres_lock_ok", lock_ok ? 1 : 0);
-        if (!lock_ok)
-            kpanic("critical section irqres mengubah RFLAGS.IF");
+        irqres_lock_report_t lk;
+        irqres_lock_selftest(timer_ticks(), &lk);
+        kprintf_kv("irqres_lock_if1_tested", lk.if1_tested ? 1 : 0);
+        kprintf_kv("irqres_lock_if1_ok", lk.if1_ok ? 1 : 0);
+        kprintf_kv("irqres_lock_if0_tested", lk.if0_tested ? 1 : 0);
+        kprintf_kv("irqres_lock_if0_ok", lk.if0_ok ? 1 : 0);
+        kprintf_kv("irqres_lock_cs_runs", (uint64_t)lk.cs_runs);
+        kprintf_kv("irqres_lock_ok", lk.ok ? 1 : 0);
+        if (!lk.ok)
+            kpanic("critical section irqres tidak terbukti atau mengubah IF");
     }
 
 #ifdef WOS_FAULT_AFTER_TIMER

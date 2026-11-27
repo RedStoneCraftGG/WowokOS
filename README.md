@@ -872,6 +872,30 @@ mask redirection entry -> matikan IRQ1 di i8042 -> irq_attach(NULL)
 `irqres_lock_selftest()` dijalankan setelah timer: keadaan IF semula 0 tetap 0,
 keadaan semula 1 kembali 1, dan `irqres_poll()` tidak pernah membuka interrupt.
 
+### Pengerasan N7.5e.2
+
+Self-test N7.5e.1 membungkus `irqres_poll()` dengan `cli`, sehingga poll selalu
+berjalan pada IF=0 dan dapat keluar lewat early return — `irqres_lock_ok = 1`
+karena itu belum membuktikan apa pun. Perbaikannya:
+
+- **Jendela dipaksa deterministik.** Satu panggilan baseline menetapkan
+  `g_last_poll == now`, lalu panggilan uji memakai selisih tepat satu jendela
+  (100 tick). Early return tidak mungkin terjadi.
+- **Eksekusi critical section dibuktikan penghitung** `g_poll_windows` yang
+  bertambah di dalam bagian kritis, bukan sekadar "fungsi bisa dipanggil".
+  Biayanya satu increment per jendela (maksimal 1/detik) dan bukan di ISR.
+- **Dua kasus terpisah.** IF=1 diuji hanya bila pemanggil memang berjalan
+  dengan IF=1 (tidak ada `sti` baru); IF=0 selalu diuji. Hasilnya dilaporkan
+  per kasus (`irqres_lock_if1_tested/ok`, `irqres_lock_if0_tested/ok`,
+  `irqres_lock_cs_runs`).
+- **Sentinel waktu diperbaiki.** `g_last_poll == 0` dulu berarti "belum pernah
+  sampling", padahal tick 0 adalah waktu yang sah saat timer mati; akibatnya
+  `poll()` tidak pernah masuk critical section di boot `tcal`. Sekarang
+  penandanya `g_poll_started` yang terpisah dari nilai waktu.
+
+Hasil: boot normal `cs_runs = 2` (IF=1 lalu IF=0), boot `tcal` `cs_runs = 1`
+(IF=0 saja, `if1_tested = 0`).
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

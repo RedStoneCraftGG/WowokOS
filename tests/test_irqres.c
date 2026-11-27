@@ -376,6 +376,36 @@ static void test_route_failures(void)
     CHECK_EQ(irqres_route_failures(), 0);
 }
 
+static void test_poll_window_counter(void)
+{
+    printf("[critical section hanya saat jendela terpenuhi]\n");
+    setup();
+
+    irqres_t *r = 0;
+    irqres_request_t q = req("i8042-kbd", 1, 0x31);
+    CHECK_EQ(irqres_claim(&q, &r), 1);
+
+    uint64_t w0 = irqres_poll_windows();
+
+    /* Baseline: hanya menetapkan jangkar waktu, belum masuk critical section. */
+    CHECK_EQ(irqres_poll(1000), 0);
+    CHECK_EQ(irqres_poll_windows(), w0);
+
+    /* Di bawah satu jendela: early return, critical section TIDAK dieksekusi. */
+    CHECK_EQ(irqres_poll(1099), 0);
+    CHECK_EQ(irqres_poll_windows(), w0);
+
+    /* Tepat satu jendela: critical section dieksekusi, window dikosongkan. */
+    r->window_irqs = 7;
+    CHECK_EQ(irqres_poll(1100), 0);
+    CHECK_EQ(irqres_poll_windows(), w0 + 1);
+    CHECK_EQ(r->window_irqs, 0);
+
+    /* Jendela berikutnya menambah tepat satu. */
+    CHECK_EQ(irqres_poll(1200), 0);
+    CHECK_EQ(irqres_poll_windows(), w0 + 2);
+}
+
 static void test_storm_poll(void)
 {
     printf("[deteksi storm]\n");
@@ -426,6 +456,7 @@ int main(void)
     test_accounting();
     test_counter_saturation();
     test_route_failures();
+    test_poll_window_counter();
     test_storm_poll();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

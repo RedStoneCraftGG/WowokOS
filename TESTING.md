@@ -1154,7 +1154,89 @@ Titik kegagalan timer yang memakai rollback: `apic_lapic_enable`, `apic_set_tpr`
 mencetak `irqres_lock_ok = 1` pada kedua kondisi (IF=1 saat timer hidup, IF=0
 saat kalibrasi gagal). Tidak ada `sti` buta.
 
-## Keterbatasan yang diketahui (status N1–N7.5e.1)
+## N7.5e.2 — self-test critical section
+
+Self-test N7.5e.1 membungkus `irqres_poll()` dengan `cli`, sehingga poll selalu
+berjalan pada IF=0 dan bisa keluar lewat early return. `irqres_lock_ok = 1`
+karena itu tidak membuktikan eksekusi critical section. N7.5e.2 menggantinya.
+
+### Mekanisme
+
+| Langkah | Bukti |
+|---|---|
+| baseline `irqres_poll(now)` | `g_last_poll == now`, apa pun nilai sebelumnya |
+| uji `irqres_poll(now + 100)` | selisih tepat satu jendela → early return tidak mungkin |
+| `g_poll_windows++` di dalam bagian kritis | `cs_runs` bertambah tepat 1 per panggilan uji |
+| `probe->window_irqs = 1` sebelum uji IF=0 | setelah poll bernilai 0 → baca-lalu-nolkan benar-benar jalan |
+| cek `RFLAGS.IF` setelah kembali | IF=1 tetap 1, IF=0 tetap 0, kondisi awal dipulihkan |
+
+`g_poll_windows` hanya bertambah saat jendela benar-benar dievaluasi, jadi
+early return tidak dapat menghasilkan status sukses palsu. Biayanya satu
+increment per jendela (maksimal 1/detik), bukan di ISR.
+
+### Unit test host
+
+```
+ok  142 lulus, 0 gagal (registry IRQ)   ← +11 assert
+```
+
+Kasus baru `test_poll_window_counter`:
+
+- baseline tidak menambah penghitung;
+- `now + 99` (di bawah jendela) tidak menambah penghitung → early return;
+- `now + 100` menambah tepat satu dan mengosongkan `window_irqs` (7 → 0);
+- jendela berikutnya menambah tepat satu lagi.
+
+### Boot normal
+
+```
+  timer_if = 1
+  irqres_lock_if1_tested = 1
+  irqres_lock_if1_ok = 1
+  irqres_lock_if0_tested = 1
+  irqres_lock_if0_ok = 1
+  irqres_lock_cs_runs = 2
+  irqres_lock_ok = 1
+BOOTOK
+```
+
+### Boot `tcal` (IF=0)
+
+```
+  timer_ready = 0
+  timer_if = 0
+  irqres_lock_if1_tested = 0
+  irqres_lock_if1_ok = 0
+  irqres_lock_if0_tested = 1
+  irqres_lock_if0_ok = 1
+  irqres_lock_cs_runs = 1
+  irqres_lock_ok = 1
+BOOTOK
+```
+
+Kasus IF=1 tidak dijalankan karena kernel memang berjalan dengan IF=0 setelah
+kalibrasi gagal; tidak ada `sti` yang ditambahkan untuk memaksanya. Registry
+tetap kosong (tidak ada `irqres[` di log) — rollback timer N7.5e.1 tetap
+bekerja.
+
+### Catatan N7.5e.2
+
+- **Bug yang ditemukan self-test baru**: `g_last_poll == 0` dipakai sebagai
+  penanda "belum pernah sampling", padahal tick 0 adalah waktu yang sah saat
+  timer tidak pernah berjalan. Di boot `tcal` poll karena itu selalu dianggap
+  panggilan pertama dan tidak pernah masuk critical section
+  (`cs_runs = 0`, `irqres_lock_ok = 0` → panic). Penanda sekarang
+  `g_poll_started`, terpisah dari nilai waktu.
+- **Race pada dump diagnostik** (ditemukan CI saat N7.5e.2, bukan regresi
+  ISR): `input_irq_count` dan `input_irq_eoi` dibaca terpisah, sehingga satu
+  IRQ1 yang masuk di antara keduanya membuat laporan tampak kehilangan EOI
+  (`IRQ=1063 tetapi EOI=1064`). Perintah `irq` sekarang mengambil satu
+  snapshot di dalam `irq_save`/`irq_restore`; handler dan urutan EOI tidak
+  berubah.
+- Ambang storm, algoritma deteksi, struktur registry, API klaim, dispatcher,
+  EOI, routing, dan urutan aktivasi IRQ1 tidak berubah.
+
+## Keterbatasan yang diketahui (status N1–N7.5e.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

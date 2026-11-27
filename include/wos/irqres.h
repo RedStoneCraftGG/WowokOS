@@ -110,13 +110,31 @@ uint64_t irqres_route_failures(void);
  */
 int irqres_poll(uint64_t now_ticks);
 
+/* Jumlah critical section sampling yang benar-benar dieksekusi. Bertambah
+ * hanya bila interval jendela terpenuhi; early return tidak menambahnya. */
+uint64_t irqres_poll_windows(void);
+
 #ifndef WOS_HOST_TEST
 /*
- * Memverifikasi bahwa critical section di irqres_poll() tidak mengubah IF:
- * keadaan semula 0 tetap 0, keadaan semula 1 kembali 1.
+ * Hasil self-test critical section. `if1_tested`/`if0_tested` mencatat kasus
+ * mana yang benar-benar dijalankan (kasus IF=1 hanya dapat diuji bila
+ * pemanggil sudah berjalan dengan IF=1).
+ */
+typedef struct {
+    int if1_tested;
+    int if1_ok;
+    int if0_tested;
+    int if0_ok;
+    int cs_runs; /* jumlah critical section yang dieksekusi uji ini */
+    int ok;      /* gabungan kasus yang dijalankan */
+} irqres_lock_report_t;
+
+/*
+ * Membuktikan bahwa critical section di irqres_poll() benar-benar dieksekusi
+ * pada IF=1 dan IF=0, dan bahwa keadaan IF semula dipulihkan.
  * Hanya tersedia di build kernel (irq_save/irq_restore bersifat privileged).
  */
-int irqres_lock_selftest(uint64_t now_ticks);
+int irqres_lock_selftest(uint64_t now_ticks, irqres_lock_report_t *out);
 #endif
 
 int irqres_find_vector(uint32_t vector, irqres_t **out);

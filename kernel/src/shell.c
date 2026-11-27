@@ -7,6 +7,7 @@
 #include "wos/console.h"
 #include "wos/cpu.h"
 #include "wos/input.h"
+#include "wos/io.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
 #include "wos/linein.h"
@@ -109,10 +110,21 @@ static void cmd_irq(void)
     kputs(input_mode() == WOS_INPUT_MODE_IRQ ? "interrupt" : "polling");
     kputs("\n");
     kprintf_kh("input_irq_vector", (uint64_t)input_irq_vector());
-    kprintf_kv("input_irq_count", input_irq_count());
-    kprintf_kv("input_irq_eoi", input_irq_eoi_count());
-    kprintf_kv("input_irq_matches",
-               (input_irq_count() == input_irq_eoi_count()) ? 1 : 0);
+
+    /*
+     * Snapshot konsisten: tanpa ini, satu IRQ1 yang masuk di antara dua
+     * pembacaan membuat count dan eoi berbeda satu dan laporan tampak
+     * seperti kehilangan EOI. Yang dijaga hanya pembacaan diagnostik;
+     * handler dan urutan EOI tidak berubah.
+     */
+    uint64_t snap_flags = irq_save();
+    uint64_t n_irq = input_irq_count();
+    uint64_t n_eoi = input_irq_eoi_count();
+    irq_restore(snap_flags);
+
+    kprintf_kv("input_irq_count", n_irq);
+    kprintf_kv("input_irq_eoi", n_eoi);
+    kprintf_kv("input_irq_matches", (n_irq == n_eoi) ? 1 : 0);
     kprintf_kv("input_mouse_dropped", input_irq_mouse_dropped());
     kprintf_kv("input_overrun", input_irq_overrun());
     kprintf_kv("input_queue_pushed", input_received());

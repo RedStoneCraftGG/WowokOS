@@ -28,6 +28,14 @@ static irqres_ioapic_t g_ioapics[4];
 static int g_ioapic_count;
 static uint64_t g_route_failures;
 static uint64_t g_last_poll;
+/* Sentinel terpisah dari nilai waktu: tick 0 adalah waktu yang sah (timer
+ * yang tidak pernah berjalan), jadi g_last_poll == 0 tidak boleh dipakai
+ * sebagai penanda "belum pernah sampling". */
+static int g_poll_started;
+/* Jumlah critical section sampling yang benar-benar dieksekusi. Dipakai
+ * self-test untuk membuktikan bahwa poll() tidak keluar lewat early return.
+ * Satu increment per jendela (maksimal sekali per detik), bukan di ISR. */
+static uint64_t g_poll_windows;
 
 void irqres_reset(void)
 {
@@ -36,6 +44,13 @@ void irqres_reset(void)
     g_ioapic_count = 0;
     g_route_failures = 0;
     g_last_poll = 0;
+    g_poll_started = 0;
+    g_poll_windows = 0;
+}
+
+uint64_t irqres_poll_windows(void)
+{
+    return g_poll_windows;
 }
 
 int irqres_set_ioapics(const irqres_ioapic_t *list, int count)
@@ -258,7 +273,8 @@ uint64_t irqres_route_failures(void)
 
 int irqres_poll(uint64_t now_ticks)
 {
-    if (g_last_poll == 0) {
+    if (!g_poll_started) {
+        g_poll_started = 1;
         g_last_poll = now_ticks;
         return 0;
     }
@@ -274,6 +290,7 @@ int irqres_poll(uint64_t now_ticks)
      * sumber; ISR tetap hanya melakukan increment.
      */
     uint64_t flags = IRQRES_IRQ_SAVE();
+    g_poll_windows++; /* bukti bahwa bagian ini benar-benar dieksekusi */
     for (int i = 0; i < WOS_IRQRES_MAX; i++) {
         irqres_t *r = &g_slots[i];
         if (!r->used)
@@ -291,22 +308,72 @@ int irqres_poll(uint64_t now_ticks)
 }
 
 #ifndef WOS_HOST_TEST
-int irqres_lock_selftest(uint64_t now_ticks)
+int irqres_lock_selftest(uint64_t now_ticks, irqres_lock_report_t *out)
 {
-    int ok = 1;
-    int was_enabled = irq_interrupts_enabled();
+    irqres_lock_report_t rep;
+    memset(&rep, 0, sizeof(rep));
 
-    uint64_t flags = IRQRES_IRQ_SAVE();
-    if (irq_interrupts_enabled())
-        ok = 0; /* irq_save wajib mematikan interrupt */
+    const int was_enabled = irq_interrupts_enabled();
+
+    /* Sumber pertama yang terdaftar dipakai untuk memeriksa efek samping
+     * baca-lalu-nolkan. Registry boleh kosong (mis. setelah rollback timer);
+     * dalam hal itu eksekusi critical section dibuktikan penghitung jendela. */
+    irqres_t *probe = 0;
+    for (int i = 0; i < WOS_IRQRES_MAX; i++) {
+        if (g_slots[i].used) {
+            probe = &g_slots[i];
+            break;
+        }
+    }
+
+    /*
+     * Baseline: setelah panggilan ini g_last_poll == now_ticks, apa pun nilai
+     * sebelumnya. Panggilan berikutnya dengan selisih tepat satu jendela
+     * karena itu PASTI melewati pemeriksaan interval — tidak ada early return
+     * yang bisa membuat hasil uji menjadi sukses palsu.
+     */
     (void)irqres_poll(now_ticks);
-    if (irq_interrupts_enabled())
-        ok = 0; /* poll tidak boleh membuka interrupt */
-    IRQRES_IRQ_RESTORE(flags);
+    uint64_t t = now_ticks;
 
-    /* Keadaan semula 0 tetap 0, keadaan semula 1 kembali 1. */
-    if (irq_interrupts_enabled() != was_enabled)
-        ok = 0;
-    return ok;
+    /* --- Kasus 1: IF=1 sebelum pemanggilan --- */
+    if (was_enabled) {
+        rep.if1_tested = 1;
+        uint64_t w0 = g_poll_windows;
+        (void)irqres_poll(t + WOS_IRQRES_STORM_WINDOW_TICKS);
+        uint64_t ran = g_poll_windows - w0;
+        rep.cs_runs += (int)ran;
+        /* Tepat satu critical section, dan IF tetap 1 setelahnya. */
+        rep.if1_ok = (ran == 1) && irq_interrupts_enabled();
+        t += WOS_IRQRES_STORM_WINDOW_TICKS;
+    }
+
+    /* --- Kasus 2: IF=0 sebelum pemanggilan --- */
+    {
+        rep.if0_tested = 1;
+        uint64_t flags = IRQRES_IRQ_SAVE(); /* IF=0, simpan keadaan semula */
+        if (probe != 0)
+            probe->window_irqs = 1; /* nilai yang harus dikosongkan poll */
+        uint64_t w0 = g_poll_windows;
+        (void)irqres_poll(t + WOS_IRQRES_STORM_WINDOW_TICKS);
+        uint64_t ran = g_poll_windows - w0;
+
+        int cs_ok = (ran == 1);
+        int clear_ok = (probe == 0) || (probe->window_irqs == 0);
+        int if_ok = !irq_interrupts_enabled();
+        IRQRES_IRQ_RESTORE(flags);
+
+        rep.cs_runs += (int)ran;
+        rep.if0_ok = cs_ok && clear_ok && if_ok &&
+                     (irq_interrupts_enabled() == was_enabled);
+    }
+
+    /* Kembalikan jangkar waktu sampling ke waktu sebenarnya, supaya poll
+     * berikutnya tidak melihat selisih yang dibuat oleh uji ini. */
+    g_last_poll = now_ticks;
+
+    rep.ok = rep.if0_ok && (rep.if1_tested ? rep.if1_ok : 1);
+    if (out != 0)
+        *out = rep;
+    return rep.ok;
 }
 #endif
