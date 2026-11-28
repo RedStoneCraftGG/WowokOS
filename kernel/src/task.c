@@ -841,7 +841,16 @@ int task_run_once(wos_task_id_t id)
     }
     /* rq_pop() sudah menandai RUNNING; jalur langsung (self-test) menandai di
      * sini. Task yang sudah RUNNING tidak dijalankan dua kali karena
-     * g_in_task menjaga satu eksekusi pada satu waktu. */
+     * g_in_task menjaga satu eksekusi pada satu waktu.
+     *
+     * Task yang dijalankan TIDAK boleh tertinggal di ready queue: jalur
+     * langsung (tanpa rq_pop) harus melepasnya di sini, kalau tidak task akan
+     * berstatus RUNNING sekaligus antre dan task_yield() akan ditolak karena
+     * dianggap duplikat. */
+    if (t->queued) {
+        rq_remove(id);
+        t->queued = 0;
+    }
     t->state = WOS_TASK_RUNNING;
     g_in_task = 1;
     TASK_RESTORE(flags);
@@ -893,6 +902,83 @@ static void task_probe_entry(void *context)
     p->if_enabled = irq_interrupts_enabled() ? 1 : 0;
     p->calls++;
     p->helper_ok = (task_probe_helper(21) == 42) ? 1 : 0;
+}
+
+/* --- F03: task yang dijalankan lewat run_once dapat memanggil task_yield()
+ * dan benar-benar berpindah, lalu dilanjutkan oleh dispatcher --- */
+
+typedef struct {
+    int calls;
+    int yield_ok;
+    int resumed;
+} task_yield_probe_t;
+
+static void task_yield_probe_entry(void *context)
+{
+    task_yield_probe_t *p = (task_yield_probe_t *)context;
+
+    p->calls++;
+    if (p->calls == 1) {
+        p->yield_ok = task_yield();
+        p->resumed = 1; /* dieksekusi setelah dijadwalkan kembali */
+    }
+}
+
+static void task_companion_entry(void *context)
+{
+    int *calls = (int *)context;
+    (*calls)++;
+}
+
+static int task_selftest_yield(void)
+{
+    task_yield_probe_t probe;
+    int companion_calls = 0;
+    int ok = 1;
+
+    memset(&probe, 0, sizeof(probe));
+
+    wos_task_id_t a = task_create("y-probe", task_yield_probe_entry, &probe,
+                                  WOS_TASK_STACK_MIN);
+    wos_task_id_t b = task_create("y-comp", task_companion_entry,
+                                  &companion_calls, WOS_TASK_STACK_MIN);
+    if (a == 0 || b == 0)
+        return 0;
+
+    /* Slice pertama dimulai lewat jalur langsung (self-test): task harus
+     * dilepas dari queue, lalu yield harus benar-benar berpindah. */
+    if (!task_run_once(a))
+        ok = 0;
+
+    wos_task_info_t info;
+    if (!task_get_info(a, &info) || info.state != WOS_TASK_READY)
+        ok = 0;
+    /* yield_ok baru terisi ketika task dilanjutkan; di titik ini cukup
+     * dipastikan task kembali READY dan benar-benar mengantre lagi. */
+    if (probe.calls != 1)
+        ok = 0;
+    if (task_ready_count() != 2) /* companion + probe yang mengantre lagi */
+        ok = 0;
+    if (task_check_invariants() != 0)
+        ok = 0;
+
+    /* Bootstrap menguras queue: companion lalu probe (melanjutkan yield). */
+    if (!task_dispatch())
+        ok = 0;
+    if (!task_dispatch())
+        ok = 0;
+
+    /* Entry tidak dijalankan ulang: eksekusi melanjutkan tepat setelah
+     * task_yield(), jadi calls tetap 1 dan resumed menandai lanjutannya. */
+    if (companion_calls != 1 || probe.calls != 1 || probe.resumed != 1 ||
+        probe.yield_ok != 1)
+        ok = 0;
+    if (task_ready_count() != 0)
+        ok = 0;
+    if (task_check_invariants() != 0)
+        ok = 0;
+
+    return ok;
 }
 
 int task_selftest(void)
@@ -1010,6 +1096,11 @@ int task_selftest(void)
     if (!callee_ok)
         all_ok = 0;
 
+    /* F03: yield dari task yang dimulai lewat run_once. */
+    g_runtime.yield_test_ok = task_selftest_yield() ? 1 : 0;
+    if (!g_runtime.yield_test_ok)
+        all_ok = 0;
+
     g_runtime.switches = g_switches;
     g_runtime.switch_violations = g_switch_violations;
 
@@ -1037,10 +1128,18 @@ int task_run_once(wos_task_id_t id)
 
     uint64_t flags = TASK_SAVE();
     task_slot_t *t = slot_by_id(id);
-    if (t == 0 || t->state != WOS_TASK_READY) {
+    if (t == 0 ||
+        (t->state != WOS_TASK_READY && t->state != WOS_TASK_RUNNING)) {
         TASK_RESTORE(flags);
         return 0;
     }
+    /* Bookkeeping sama dengan build kernel; host tidak melakukan switch. */
+    if (t->queued) {
+        rq_remove(id);
+        t->queued = 0;
+    }
+    t->state = WOS_TASK_RUNNING;
+    g_in_task = 1;
     TASK_RESTORE(flags);
     return 1;
 }

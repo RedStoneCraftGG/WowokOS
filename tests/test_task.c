@@ -971,6 +971,92 @@ static void test_lifecycle_stress(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+static void test_run_once_dequeues(void)
+{
+    printf("[F01/F02/F05/F06 run_once melepas task dari queue]\n");
+    fresh();
+
+    wos_task_id_t a = make("ro-a");
+    CHECK(a != 0);
+    CHECK_EQ(task_ready_count(), 1);
+
+    /* Jalur langsung (self-test): task harus keluar dari queue. */
+    CHECK_EQ(task_run_once(a), 1);
+    CHECK_EQ(task_ready_count(), 0);      /* F01 */
+    CHECK_EQ(task_check_invariants(), 0); /* F02: tidak ada RUNNING di queue */
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+
+    /* Selesai: TERMINATED tidak boleh antre, lalu direap tepat sekali. */
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(task_reap(), 1); /* F05 */
+    CHECK_EQ(task_reap(), 0);
+    CHECK_EQ(task_ready_count(), 0); /* F06 */
+
+    /* F08: slot dipakai ulang, ID lama tetap tidak valid. */
+    CHECK_EQ(task_get_info(a, 0), 0);
+    wos_task_id_t b = make("ro-b");
+    CHECK(b != 0);
+    CHECK(b != a);
+    CHECK_EQ(task_ready_count(), 1);
+    CHECK_EQ(task_test_queue_pop(), b);
+}
+
+static void test_run_once_fifo(void)
+{
+    printf("[F04 FIFO tetap terjaga]\n");
+    fresh();
+
+    wos_task_id_t a = make("f-a");
+    wos_task_id_t b = make("f-b");
+    wos_task_id_t c = make("f-c");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK(c != 0);
+    CHECK_EQ(task_ready_count(), 3);
+
+    /* Mengeluarkan A dari tengah-antrean tidak boleh mengubah urutan B, C. */
+    CHECK_EQ(task_run_once(a), 1);
+    CHECK_EQ(task_ready_count(), 2);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), c);
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    task_test_end_run();
+}
+
+static void test_dispatch_path(void)
+{
+    printf("[F07 jalur dispatch normal tetap bekerja]\n");
+    fresh();
+
+    wos_task_id_t a = make("d-a");
+    wos_task_id_t b = make("d-b");
+    CHECK(a != 0);
+    CHECK(b != 0);
+
+    /* rq_pop menandai RUNNING dan mengeluarkan dari queue. */
+    CHECK_EQ(task_test_queue_pop(), a);
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+    CHECK_EQ(task_ready_count(), 1);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* yield: kembali ke belakang FIFO di belakang B. */
+    CHECK_EQ(task_test_begin_run(a), 1);
+    CHECK_EQ(task_yield(), 1);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    task_test_end_run();
+}
+
 static void test_run_once_reject(void)
 {
     printf("[C20/C21 penolakan context switch]\n");
@@ -1160,6 +1246,9 @@ int main(void)
     test_exit_positions();
     test_boundaries();
     test_lifecycle_stress();
+    test_run_once_dequeues();
+    test_run_once_fifo();
+    test_dispatch_path();
     test_run_once_reject();
     test_reap();
     test_reap_canary_corrupt();

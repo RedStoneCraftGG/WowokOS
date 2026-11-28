@@ -147,6 +147,7 @@ typedef struct {
     int reaped;            /* jumlah stack yang dibebaskan bootstrap */
     int id_changed;        /* slot dipakai ulang menghasilkan ID baru */
     int callee_saved_ok;   /* r12-r15 bootstrap selamat melewati switch */
+    int yield_test_ok;     /* F03: yield dari task yang dimulai run_once */
 
     int task_if_enabled;      /* IF di dalam task (harus 1) */
     int bootstrap_if_after;   /* IF setelah kembali ke bootstrap (harus 1) */

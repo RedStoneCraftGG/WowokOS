@@ -417,6 +417,7 @@ static void dump_task(void)
     kprintf_kv("task_selftest_reaped", rt.reaped);
     kprintf_kv("task_selftest_id_changed", rt.id_changed ? 1 : 0);
     kprintf_kv("task_selftest_callee_saved", rt.callee_saved_ok ? 1 : 0);
+    kprintf_kv("task_selftest_yield_ok", rt.yield_test_ok ? 1 : 0);
     kprintf_kv("task_selftest_task_if", rt.task_if_enabled ? 1 : 0);
     kprintf_kv("task_selftest_boot_if", rt.bootstrap_if_after ? 1 : 0);
     kprintf_kv("task_switch_count", st.switches);

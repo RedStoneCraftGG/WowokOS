@@ -1438,6 +1438,31 @@ Hanya dari bootstrap (`task_current_id() == 0`). Canary divalidasi sebelum
 di `canary_failures`. Slot menjadi `UNUSED` sebelum `free`, sehingga reap
 berulang tidak membebaskan dua kali.
 
+### Pengerasan N7.6b.4.1
+
+`task_run_once()` dipakai dua jalur: dispatcher (task sudah dikeluarkan
+`rq_pop()`) dan self-test (task masih di queue karena `task_create()`
+langsung meng-enqueue). Jalur kedua meninggalkan task berstatus `RUNNING`
+sekaligus antre, dan setelah `task_exit()` menjadi `TERMINATED` di queue
+sampai di-reap; `task_yield()` dari task seperti itu juga ditolak karena
+`rq_push()` menganggapnya duplikat.
+
+Perbaikan dilakukan di `task_run_once()` — bukan di self-test — karena
+primitive itu harus konsisten untuk pemanggil mana pun:
+
+```c
+if (t->queued) {          /* jalur langsung tanpa rq_pop */
+    rq_remove(id);
+    t->queued = 0;
+}
+t->state = WOS_TASK_RUNNING;
+```
+
+Pada jalur dispatcher blok ini tidak berefek (`queued` sudah 0). Self-test
+kini juga membuktikan yield dari task yang dimulai lewat `run_once()`:
+slice pertama berakhir di `task_yield()`, task kembali `READY` dan antre,
+lalu dispatcher melanjutkannya tepat setelah yield sampai `task_exit()`.
+
 ### Hasil stress test
 
 - 40 siklus × 8 task = 320 pembuatan/penghapusan, dua putaran yield + satu

@@ -1487,7 +1487,7 @@ context switch, yield, atau eksekusi.
 ### Unit test host
 
 ```
-ok  5168 lulus, 0 gagal (model task)
+ok  5208 lulus, 0 gagal (model task)
 ```
 
 | Uji | Isi |
@@ -1566,7 +1566,7 @@ Belum ada scheduler: satu task pada satu waktu, tanpa pemilihan berikutnya.
 ### Unit test host
 
 ```
-ok  5168 lulus, 0 gagal (model task)
+ok  5208 lulus, 0 gagal (model task)
 ```
 
 Tambahan untuk milestone ini:
@@ -1687,7 +1687,7 @@ Task tidak pernah berpindah langsung ke task lain.
 ### Unit test host
 
 ```
-ok  5168 lulus, 0 gagal (model task)
+ok  5208 lulus, 0 gagal (model task)
 ```
 
 Tambahan untuk milestone ini:
@@ -1774,7 +1774,7 @@ yang dicetak manual: setiap task mencetak dari dalam dirinya lalu memanggil
 ### Unit test host
 
 ```
-ok  5168 lulus, 0 gagal (model task)
+ok  5208 lulus, 0 gagal (model task)
 ```
 
 Lonjakan jumlah assertion berasal dari stress test: 40 siklus × 8 task × 3
@@ -1834,7 +1834,49 @@ menyentuh task) tetapi melanggar invariant, sehingga transisinya dibuat atomik.
 - Tidak ada perubahan pada allocator kernel; hanya shim host yang kini memakai
   free list agar siklus create/reap berulang realistis.
 
-## Keterbatasan yang diketahui (status N1–N7.6b.4)
+## N7.6b.4.1 — perbaikan invariant self-test
+
+### Unit test host
+
+```
+ok  5208 lulus, 0 gagal (model task)
+```
+
+| Uji baru | Isi |
+|---|---|
+| F01/F02 | `task_run_once()` mengeluarkan task dari queue; invariant checker 0 setelah RUNNING dan setelah TERMINATED |
+| F04 | mengeluarkan task dari antrean tidak mengubah urutan FIFO task lain |
+| F05/F06 | reap tepat sekali, queue kosong setelah selesai |
+| F07 | jalur dispatch normal (`rq_pop` → RUNNING → yield → belakang FIFO) tetap bekerja |
+| F08 | slot dipakai ulang, ID lama tetap tidak valid |
+
+### Boot QEMU
+
+```
+task_created = 9     task_exited = 7      task_reaped = 7
+task_queued = 0      task_invariants = 0  task_switch_count = 34
+task_selftest_ok = 1 task_selftest_yield_ok = 1
+```
+
+`task_selftest_yield_ok = 1` membuktikan task yang dimulai lewat
+`task_run_once()` benar-benar berpindah di `task_yield()` (kembali `READY`
+dan antre), lalu dilanjutkan dispatcher tepat setelah yield sampai
+`task_exit()`.
+
+### Pemenuhan F01–F08
+
+| ID | Status | Bukti |
+|---|---|---|
+| F01 tidak antre saat dijalankan | PASS | host: `ready_count == 0` setelah run_once; runtime: task READY setelah yield |
+| F02 invariant bersih | PASS | `task_check_invariants() == 0` di host dan `task_invariants = 0` saat boot |
+| F03 yield dari task run_once | PASS | `task_selftest_yield_ok = 1` (switch nyata, dilanjutkan dispatch) |
+| F04 FIFO task lain | PASS | `test_run_once_fifo`: pop B lalu C setelah A keluar |
+| F05 reap sekali | PASS | `task_reap()` = 1 lalu 0 |
+| F06 queue kosong | PASS | `ready_count == 0`; boot `task_queued = 0` |
+| F07 dispatch normal | PASS | `test_dispatch_path`; demo A1 B1 C1 A2 B2 C2 A3 B3 C3 |
+| F08 slot reuse | PASS | ID baru berbeda; `task_get_info(id lama)` = 0 |
+
+## Keterbatasan yang diketahui (status N1–N7.6b.4.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

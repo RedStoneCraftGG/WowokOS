@@ -308,9 +308,9 @@ grep -q "task_stack_bytes = 0" "$NORM" || fail "stack task teralokasi pada boot"
 grep -q "task_current_id = 0" "$NORM" || fail "bootstrap dilaporkan sebagai task"
 
 # N7.6b.2: context switch nyata saat boot (dua task dijalankan lalu di-reap).
-grep -q "task_created = 7" "$NORM" || fail "jumlah task dibuat bukan 7"
-grep -q "task_exited = 5" "$NORM" || fail "task_exit tidak tercatat lima kali"
-grep -q "task_reaped = 5" "$NORM" || fail "reclamation tidak berjalan lima kali"
+grep -q "task_created = 9" "$NORM" || fail "jumlah task dibuat bukan 9"
+grep -q "task_exited = 7" "$NORM" || fail "task_exit tidak tercatat tujuh kali"
+grep -q "task_reaped = 7" "$NORM" || fail "reclamation tidak berjalan tujuh kali"
 grep -q "task_canary_failures = 0" "$NORM" || fail "ada canary rusak"
 grep -q "task_selftest_ran = 1" "$NORM" || fail "uji runtime tidak berjalan"
 grep -q "task_selftest_ok = 1" "$NORM" || fail "uji runtime gagal"
@@ -323,11 +323,12 @@ grep -q "task_selftest_terminated = 1" "$NORM" || fail "task tidak TERMINATED"
 grep -q "task_selftest_id_changed = 1" "$NORM" || fail "ID lama hidup kembali setelah reuse"
 grep -q "task_selftest_reaped = 2" "$NORM" || fail "jumlah reclamation salah"
 grep -q "task_selftest_callee_saved = 1" "$NORM" || fail "register callee-saved tidak selamat"
+grep -q "task_selftest_yield_ok = 1" "$NORM" || fail "yield dari task yang dimulai run_once gagal"
 
 # N7.6b.2.1: interrupt safety dan alignment runtime.
 grep -q "task_selftest_task_if = 1" "$NORM" || fail "IF tidak aktif di dalam task"
 grep -q "task_selftest_boot_if = 1" "$NORM" || fail "IF tidak pulih di bootstrap"
-grep -q "task_switch_count = 28" "$NORM" || fail "jumlah context switch bukan 28"
+grep -q "task_switch_count = 34" "$NORM" || fail "jumlah context switch bukan 34"
 grep -q "task_switch_violations = 0" "$NORM" || fail "interrupt masuk di tengah context switch"
 # rsp di pintu masuk trampoline dan saat entry memanggil fungsi C harus %16==8.
 grep -qE "task_switch_trampoline_rsp = 0x[0-9a-f]*8$" "$NORM" \
@@ -339,7 +340,7 @@ ok "task: 2 task berjalan di stack sendiri, kembali ke bootstrap, stack di-reap"
 # N7.6b.3: scheduler round-robin. Urutan eksekusi harus berasal dari task yang
 # benar-benar berjalan, bukan dari log yang dicetak manual.
 grep -q "task_queued = 0" "$NORM" || fail "ready queue tidak kosong setelah demo"
-grep -q "task_yields = 9" "$NORM" || fail "jumlah yield bukan 9"
+grep -q "task_yields = 10" "$NORM" || fail "jumlah yield bukan 10 (9 demo + 1 self-test)"
 grep -q "task_invariants = 0" "$NORM" || fail "invariant lifecycle/queue dilanggar"
 grep -q "task_demo_ok = 1" "$NORM" || fail "demo scheduler gagal"
 grep -q "task_demo_slices = 12" "$NORM" || fail "jumlah slice demo bukan 12"
