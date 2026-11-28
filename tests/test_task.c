@@ -78,6 +78,29 @@ int task_test_if_enabled(void)
     return g_if;
 }
 
+/* kwork.c ikut di-link karena task.c memanggil kwork_in_callback(); shim-nya
+ * memakai simulasi IF yang sama supaya critical section bersarang tetap
+ * konsisten. */
+uint64_t kwork_test_irq_save(void)
+{
+    return task_test_irq_save();
+}
+
+void kwork_test_irq_restore(uint64_t flags)
+{
+    task_test_irq_restore(flags);
+}
+
+int kwork_test_in_interrupt(void)
+{
+    return g_in_isr;
+}
+
+int kwork_test_if_enabled(void)
+{
+    return g_if;
+}
+
 #define ARENA_SIZE (4u * 1024u * 1024u)
 
 /*

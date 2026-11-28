@@ -212,6 +212,13 @@ uint32_t kwork_run(uint32_t budget)
     return done;
 }
 
+int kwork_in_callback(void)
+{
+    /* g_worker_active diset sebelum loop callback dan dibersihkan setelahnya;
+     * hanya ada satu worker (single-core, tanpa preemption). */
+    return g_worker_active ? 1 : 0;
+}
+
 int kwork_pending(void)
 {
     uint64_t flags = KWORK_SAVE();

@@ -12,6 +12,7 @@
  */
 #include "wos/task.h"
 
+#include "wos/kwork.h"
 #include "wos/string.h"
 
 #ifdef WOS_HOST_TEST
@@ -753,13 +754,16 @@ int task_yield(void)
     return 1;
 }
 
-#ifndef WOS_HOST_TEST
 int task_dispatch(void)
 {
     if (TASK_IN_ISR() || !TASK_IF_ENABLED())
         return 0;
     if (g_in_task)
         return 0; /* dispatch hanya dari bootstrap */
+    /* Callback work queue bukan bootstrap: menolak di sini berarti tidak ada
+     * dequeue, tidak ada perubahan state, dan tidak ada context switch. */
+    if (kwork_in_callback())
+        return 0;
 
     uint64_t flags = TASK_SAVE();
     wos_task_id_t id = rq_pop();
@@ -780,6 +784,7 @@ int task_dispatch(void)
     return ran;
 }
 
+#ifndef WOS_HOST_TEST
 /* Trampoline masuk task. Dipanggil lewat jmp dari task_switch dengan
  * rsp % 16 == 8 (state pasca-call) dan rdi = context task. */
 void task_entry_trampoline_body(void *context)
@@ -831,6 +836,10 @@ int task_run_once(wos_task_id_t id)
         return 0;
     if (g_in_task)
         return 0; /* tidak ada task bersarang: scheduler belum ada */
+    /* Callback work queue tidak boleh menjalankan task: tolak sebelum state
+     * atau queue disentuh. */
+    if (kwork_in_callback())
+        return 0;
 
     uint64_t flags = TASK_SAVE();
     task_slot_t *t = slot_by_id(id);
@@ -1124,6 +1133,8 @@ int task_run_once(wos_task_id_t id)
     if (TASK_IN_ISR() || !TASK_IF_ENABLED())
         return 0;
     if (g_in_task)
+        return 0;
+    if (kwork_in_callback())
         return 0;
 
     uint64_t flags = TASK_SAVE();

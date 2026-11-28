@@ -1876,7 +1876,33 @@ dan antre), lalu dilanjutkan dispatcher tepat setelah yield sampai
 | F07 dispatch normal | PASS | `test_dispatch_path`; demo A1 B1 C1 A2 B2 C2 A3 B3 C3 |
 | F08 slot reuse | PASS | ID baru berbeda; `task_get_info(id lama)` = 0 |
 
-## Keterbatasan yang diketahui (status N1–N7.6b.4.1)
+## N7.6c.2 — guard callback work queue
+
+### Unit test host
+
+```
+ok  49 lulus, 0 gagal (guard callback)
+```
+
+Test ini me-link `task.c` + `kwork.c` sekaligus, jadi `kwork_in_callback()`
+yang diuji adalah implementasi sebenarnya dan callback dijalankan oleh
+`kwork_run()` yang sebenarnya.
+
+| Uji | Isi |
+|---|---|
+| G01 accessor | 0 di luar callback, 1 di dalam, 0 lagi setelah `kwork_run()` selesai |
+| G02/G03 dispatch ditolak | `task_dispatch()` dari callback = 0; queue, state task, dan `switches` tidak berubah |
+| G02/G03 run_once ditolak | `task_run_once(id)` dari callback = 0; task tetap READY dan tetap antre |
+| G04 create diizinkan | callback membuat task; task masuk queue dan dijalankan dispatch normal |
+| G05 callback biasa | dua callback tanpa operasi task tetap berjalan normal |
+
+### Perubahan perilaku
+
+`task_dispatch()` sekarang tersedia di build host (sebelumnya kernel-only)
+supaya guard dapat diuji; ia hanya memanggil `task_run_once()` yang tetap
+build-specific.
+
+## Keterbatasan yang diketahui (status N1–N7.6c.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

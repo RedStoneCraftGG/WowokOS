@@ -79,6 +79,18 @@ uint32_t kwork_run(uint32_t budget);
 /* Snapshot konsisten: 1 bila ada pekerjaan tertunda. */
 int kwork_pending(void);
 
+/*
+ * 1 bila pemanggil sedang berada di dalam worker work queue, yaitu ketika
+ * kwork_run() menjalankan callback (termasuk jeda antar-callback di dalam
+ * worker). 0 di luar itu, termasuk saat queue kosong dan saat callback sudah
+ * selesai.
+ *
+ * Tidak mengubah state worker. Dipakai modul task untuk menolak
+ * task_dispatch()/task_run_once() dari callback: callback boleh
+ * task_create(), tetapi tidak boleh menjalankan task.
+ */
+int kwork_in_callback(void);
+
 /* Snapshot konsisten seluruh statistik. `stats` NULL diabaikan. */
 void kwork_get_stats(kwork_stats_t *stats);
 

@@ -157,8 +157,16 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     echo "== unit test host (model task) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task.exe" \
           "$ROOT/tests/test_task.c" \
-          "$ROOT/kernel/src/task.c"
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task.exe"
+
+    echo "== unit test host (guard callback task) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task_guard.exe" \
+          "$ROOT/tests/test_task_guard.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_task_guard.exe"
 
     echo "== unit test host (loop idle) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_idle.exe" \

@@ -1472,6 +1472,40 @@ lalu dispatcher melanjutkannya tepat setelah yield sampai `task_exit()`.
   kebocoran heap.
 - Setelah stress: `used = 0`, `queued = 0`, `created = reaped = 320`.
 
+## N7.6c.2: kontrak callback work queue dan scheduler
+
+Callback work queue berjalan di normal context (IF=1, bukan ISR, bukan task),
+tetapi **bukan** bootstrap: ia berjalan di tengah `kwork_run()`. Karena itu
+kontraknya dibatasi dan sekarang ditegakkan, bukan hanya didokumentasikan.
+
+| Operasi | Dari callback | Alasan |
+|---|---|---|
+| `task_create()` | **boleh** | task baru masuk ready queue normal dan dijalankan dispatch berikutnya |
+| `task_dispatch()` | ditolak | akan menjalankan task di tengah worker |
+| `task_run_once()` | ditolak | idem, termasuk melewati ready queue |
+| `task_yield()` | ditolak | `g_in_task == 0`, callback bukan task |
+| `task_exit()` | panic | `task_current_id() == 0`, bukan task RUNNING |
+| `task_reap()` | tidak ditegakkan khusus | saat callback berjalan tidak ada task TERMINATED (dispatch sudah mereapnya di jalur exit), jadi pemanggilan tidak berefek |
+
+Penegakannya:
+
+```c
+/* kwork.c */
+int kwork_in_callback(void) { return g_worker_active ? 1 : 0; }
+
+/* task.c — task_dispatch() dan task_run_once() */
+if (kwork_in_callback())
+    return 0;
+```
+
+Guard diperiksa **sebelum** dequeue, perubahan state, atau context switch,
+sehingga penolakan tidak meninggalkan efek samping apa pun. Setelah
+`kwork_run()` selesai, accessor kembali 0 dan dispatch normal bekerja seperti
+biasa.
+
+Kepemilikan tetap: shell/input, work queue, dispatch, reclamation, dan
+idle/HLT semuanya dijalankan bootstrap.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

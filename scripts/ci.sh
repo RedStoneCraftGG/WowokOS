@@ -124,6 +124,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-idle.log") (loop idle)"
     || { cat "$CI/test-task.log"; fail "unit test model task gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task.log") (model task)"
 
+"$ROOT/build/test_task_guard.exe" > "$CI/test-task-guard.log" 2>&1 \
+    || { cat "$CI/test-task-guard.log"; fail "unit test guard callback gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task-guard.log") (guard callback)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
