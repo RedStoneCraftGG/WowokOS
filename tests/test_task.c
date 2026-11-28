@@ -605,6 +605,161 @@ static void test_initial_context(void)
     CHECK_EQ(ic.context.rbp, ia.context.rbp);
 }
 
+static void test_ready_queue(void)
+{
+    printf("[S01/S02 FIFO dan queue kosong]\n");
+    fresh();
+
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_test_queue_pop(), 0); /* kosong: tanpa panic */
+
+    wos_task_id_t a = make("q-a");
+    wos_task_id_t b = make("q-b");
+    wos_task_id_t c = make("q-c");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK(c != 0);
+    CHECK_EQ(task_ready_count(), 3);
+
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), c);
+    CHECK_EQ(task_test_queue_pop(), 0);
+    CHECK_EQ(task_ready_count(), 0);
+}
+
+static void test_queue_capacity(void)
+{
+    printf("[S03 queue penuh]\n");
+    fresh();
+
+    for (int i = 0; i < WOS_TASK_MAX; i++)
+        CHECK(make("full") != 0);
+    CHECK_EQ(task_ready_count(), WOS_TASK_MAX);
+
+    /* Slot ke-33 ditolak; queue tidak berubah. */
+    CHECK_EQ(make("over"), 0);
+    CHECK_EQ(task_ready_count(), WOS_TASK_MAX);
+}
+
+static void test_queue_dedup(void)
+{
+    printf("[S04 tidak ada duplikat saat yield]\n");
+    fresh();
+
+    wos_task_id_t a = make("dup-a");
+    wos_task_id_t b = make("dup-b");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK_EQ(task_ready_count(), 2);
+
+    CHECK_EQ(task_test_begin_run(a), 1); /* A keluar dari queue */
+    CHECK_EQ(task_ready_count(), 1);
+
+    CHECK_EQ(task_yield(), 1); /* A masuk belakang sekali saja */
+    CHECK_EQ(task_ready_count(), 2);
+
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_queue_pop(), 0);
+    task_test_end_run();
+}
+
+static void test_queue_terminated(void)
+{
+    printf("[S05 task TERMINATED tidak dijadwalkan]\n");
+    fresh();
+
+    wos_task_id_t a = make("dead");
+    CHECK(a != 0);
+    CHECK_EQ(task_ready_count(), 1);
+
+    /* Hook menandai TERMINATED tanpa melepas queue: entri menjadi basi. */
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_test_queue_pop(), 0); /* dilewati, tidak dijalankan */
+    CHECK_EQ(task_ready_count(), 0);
+}
+
+static void test_queue_reuse(void)
+{
+    printf("[S06 slot reuse tidak merusak queue]\n");
+    fresh();
+
+    wos_task_id_t a = make("reuse-a");
+    CHECK(a != 0);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_begin_run(a), 1);
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(task_ready_count(), 0);
+
+    wos_task_id_t b = make("reuse-b");
+    CHECK(b != 0);
+    CHECK(b != a);
+    CHECK_EQ(task_ready_count(), 1);
+    CHECK_EQ(task_test_queue_pop(), b);
+}
+
+static void test_yield_rules(void)
+{
+    printf("[S10/S11/S12 aturan yield]\n");
+    fresh();
+
+    wos_task_id_t a = make("y-a");
+    CHECK(a != 0);
+    CHECK_EQ(task_test_begin_run(a), 1);
+
+    /* S10: tidak ada task READY lain -> no-op sukses, tanpa switch */
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_yield(), 1);
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+    CHECK_EQ(task_ready_count(), 0);
+
+    /* S11: IF=0 ditolak */
+    g_if = 0;
+    CHECK_EQ(task_yield(), 0);
+    g_if = 1;
+
+    /* S12: dari ISR ditolak */
+    g_in_isr = 1;
+    CHECK_EQ(task_yield(), 0);
+    g_in_isr = 0;
+
+    /* dari bootstrap (bukan task) ditolak */
+    task_test_end_run();
+    CHECK_EQ(task_yield(), 0);
+}
+
+static void test_yield_order(void)
+{
+    printf("[S07/S08 round-robin FIFO]\n");
+    fresh();
+
+    wos_task_id_t a = make("r-a");
+    wos_task_id_t b = make("r-b");
+    wos_task_id_t c = make("r-c");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK(c != 0);
+    CHECK_EQ(task_ready_count(), 3);
+
+    CHECK_EQ(task_test_begin_run(a), 1); /* queue: b, c */
+    CHECK_EQ(task_yield(), 1);           /* queue: b, c, a */
+    CHECK_EQ(task_test_queue_pop(), b);
+
+    CHECK_EQ(task_test_begin_run(b), 1); /* queue: c, a */
+    CHECK_EQ(task_yield(), 1);           /* queue: c, a, b */
+    CHECK_EQ(task_test_queue_pop(), c);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), 0);
+
+    task_test_end_run();
+}
+
 static void test_run_once_reject(void)
 {
     printf("[C20/C21 penolakan context switch]\n");
@@ -782,6 +937,13 @@ int main(void)
     test_stack_layout();
     test_canary();
     test_initial_context();
+    test_ready_queue();
+    test_queue_capacity();
+    test_queue_dedup();
+    test_queue_terminated();
+    test_queue_reuse();
+    test_yield_rules();
+    test_yield_order();
     test_run_once_reject();
     test_reap();
     test_reap_canary_corrupt();

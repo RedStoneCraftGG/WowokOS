@@ -308,9 +308,9 @@ grep -q "task_stack_bytes = 0" "$NORM" || fail "stack task teralokasi pada boot"
 grep -q "task_current_id = 0" "$NORM" || fail "bootstrap dilaporkan sebagai task"
 
 # N7.6b.2: context switch nyata saat boot (dua task dijalankan lalu di-reap).
-grep -q "task_created = 4" "$NORM" || fail "jumlah task dibuat bukan 4"
-grep -q "task_exited = 2" "$NORM" || fail "task_exit tidak tercatat dua kali"
-grep -q "task_reaped = 2" "$NORM" || fail "reclamation tidak berjalan dua kali"
+grep -q "task_created = 7" "$NORM" || fail "jumlah task dibuat bukan 7"
+grep -q "task_exited = 5" "$NORM" || fail "task_exit tidak tercatat lima kali"
+grep -q "task_reaped = 5" "$NORM" || fail "reclamation tidak berjalan lima kali"
 grep -q "task_canary_failures = 0" "$NORM" || fail "ada canary rusak"
 grep -q "task_selftest_ran = 1" "$NORM" || fail "uji runtime tidak berjalan"
 grep -q "task_selftest_ok = 1" "$NORM" || fail "uji runtime gagal"
@@ -327,7 +327,7 @@ grep -q "task_selftest_callee_saved = 1" "$NORM" || fail "register callee-saved 
 # N7.6b.2.1: interrupt safety dan alignment runtime.
 grep -q "task_selftest_task_if = 1" "$NORM" || fail "IF tidak aktif di dalam task"
 grep -q "task_selftest_boot_if = 1" "$NORM" || fail "IF tidak pulih di bootstrap"
-grep -q "task_switch_count = 4" "$NORM" || fail "jumlah context switch bukan 4"
+grep -q "task_switch_count = 28" "$NORM" || fail "jumlah context switch bukan 28"
 grep -q "task_switch_violations = 0" "$NORM" || fail "interrupt masuk di tengah context switch"
 # rsp di pintu masuk trampoline dan saat entry memanggil fungsi C harus %16==8.
 grep -qE "task_switch_trampoline_rsp = 0x[0-9a-f]*8$" "$NORM" \
@@ -335,6 +335,22 @@ grep -qE "task_switch_trampoline_rsp = 0x[0-9a-f]*8$" "$NORM" \
 grep -qE "task_switch_entry_rsp = 0x[0-9a-f]*8$" "$NORM" \
     || fail "alignment panggilan entry bukan 8 mod 16"
 ok "task: 2 task berjalan di stack sendiri, kembali ke bootstrap, stack di-reap"
+
+# N7.6b.3: scheduler round-robin. Urutan eksekusi harus berasal dari task yang
+# benar-benar berjalan, bukan dari log yang dicetak manual.
+grep -q "task_queued = 0" "$NORM" || fail "ready queue tidak kosong setelah demo"
+grep -q "task_yields = 9" "$NORM" || fail "jumlah yield bukan 9"
+grep -q "task_demo_ok = 1" "$NORM" || fail "demo scheduler gagal"
+grep -q "task_demo_slices = 12" "$NORM" || fail "jumlah slice demo bukan 12"
+grep -q "task_demo_ran_a = 3" "$NORM" || fail "task A tidak berjalan 3 iterasi"
+grep -q "task_demo_ran_b = 3" "$NORM" || fail "task B tidak berjalan 3 iterasi"
+grep -q "task_demo_ran_c = 3" "$NORM" || fail "task C tidak berjalan 3 iterasi"
+grep -q "task_demo_callee_saved = 1" "$NORM" || fail "callee-saved rusak setelah banyak yield"
+
+seq=$(grep -o '\[task\] [ABC][0-9]' "$NORM" | tr '\n' '|')
+expected='[task] A1|[task] B1|[task] C1|[task] A2|[task] B2|[task] C2|[task] A3|[task] B3|[task] C3|'
+[ "$seq" = "$expected" ] || fail "urutan round-robin salah: $seq"
+ok "scheduler: 3 task bergantian A1 B1 C1 A2 B2 C2 A3 B3 C3, 9 yield, semua di-reap"
 
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
@@ -498,6 +514,8 @@ grep -q "timer_if = 0" "$CNORM" || fail "tcal: IF tetap dibuka"
 grep -q "idle_can_hlt = 0" "$CNORM" || fail "tcal: idle mengizinkan HLT tanpa sumber wake-up"
 grep -q "idle_timer_running = 0" "$CNORM" || fail "tcal: timer dilaporkan berjalan"
 grep -q "task_selftest_ran = 0" "$CNORM" || fail "tcal: uji task berjalan tanpa IF=1"
+grep -q "task_demo_ok = 0" "$CNORM" || fail "tcal: demo scheduler berjalan tanpa IF=1"
+grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"
 grep -q '^BOOTOK$' "$CNORM" || fail "tcal: BOOTOK tidak muncul"
 ok "tcal: timer mati, IF=0, PIC dimask, kernel tetap BOOTOK"

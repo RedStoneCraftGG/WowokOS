@@ -70,6 +70,8 @@ typedef struct {
     uint64_t generation;
     /* Slot pensiun permanen: generation sudah maksimum saat dilepas. */
     int retired;
+    /* 1 bila ID task ini sedang berada di ready queue (cegah duplikat). */
+    int queued;
     wos_task_id_t id;
 
     char name[WOS_TASK_NAME_MAX];
@@ -102,6 +104,23 @@ static uint64_t g_reaped;
 static uint64_t g_canary_failures;
 static uint32_t g_switches;
 static uint32_t g_switch_violations;
+
+/*
+ * Ready queue: ring buffer ID task, FIFO, kapasitas WOS_TASK_MAX.
+ *
+ * INVARIAN:
+ *   - hanya task berstatus READY yang boleh berada di queue;
+ *   - satu task paling banyak satu kali (dijaga flag slot->queued);
+ *   - RUNNING, TERMINATED, dan UNUSED tidak pernah di-enqueue;
+ *   - entri yang state-nya berubah (mis. dilepas saat menunggu) dilewati saat
+ *     pop dan tidak pernah menjalankan task lama — validasi memakai ID penuh
+ *     termasuk generation.
+ */
+static wos_task_id_t g_rq[WOS_TASK_MAX];
+static uint32_t g_rq_head;
+static uint32_t g_rq_tail;
+static uint32_t g_rq_count;
+static uint64_t g_yields;
 static wos_task_runtime_t g_runtime;
 
 #ifndef WOS_HOST_TEST
@@ -164,6 +183,79 @@ static task_slot_t *slot_by_id(wos_task_id_t id)
     return t;
 }
 
+/* --- ready queue (dipanggil dengan critical section dipegang pemanggil) --- */
+
+static int rq_push(wos_task_id_t id)
+{
+    if (id == 0 || g_rq_count >= WOS_TASK_MAX)
+        return 0;
+
+    uint32_t slot = (uint32_t)(id & 0xFFu);
+    if (slot >= WOS_TASK_MAX)
+        return 0;
+
+    task_slot_t *t = &g_tasks[slot];
+    if (t->id != id || t->queued)
+        return 0; /* ID basi atau duplikat */
+
+    g_rq[g_rq_tail] = id;
+    g_rq_tail = (g_rq_tail + 1u) % WOS_TASK_MAX;
+    g_rq_count++;
+    t->queued = 1;
+    return 1;
+}
+
+static void rq_remove(wos_task_id_t id)
+{
+    if (g_rq_count == 0)
+        return;
+
+    uint32_t n = g_rq_count;
+    uint32_t w = g_rq_head;
+    uint32_t kept = 0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        wos_task_id_t cur = g_rq[(g_rq_head + i) % WOS_TASK_MAX];
+        if (cur == id)
+            continue;
+        g_rq[w] = cur;
+        w = (w + 1u) % WOS_TASK_MAX;
+        kept++;
+    }
+    g_rq_count = kept;
+    g_rq_tail = w;
+}
+
+/* Mengambil task READY berikutnya. Entri basi dilewati, bukan dijalankan. */
+static wos_task_id_t rq_pop(void)
+{
+    while (g_rq_count > 0) {
+        wos_task_id_t id = g_rq[g_rq_head];
+        g_rq_head = (g_rq_head + 1u) % WOS_TASK_MAX;
+        g_rq_count--;
+
+        uint32_t slot = (uint32_t)(id & 0xFFu);
+        if (slot >= WOS_TASK_MAX)
+            continue;
+
+        task_slot_t *t = &g_tasks[slot];
+        if (t->id == id)
+            t->queued = 0;
+        if (t->id != id || t->state != WOS_TASK_READY)
+            continue;
+
+        return id;
+    }
+    return 0;
+}
+
+static void rq_reset(void)
+{
+    g_rq_head = 0;
+    g_rq_tail = 0;
+    g_rq_count = 0;
+}
+
 /*
  * Initial context deterministik. Setiap field diisi eksplisit; tidak ada
  * register yang dibiarkan bergantung pada nilai sebelumnya.
@@ -205,6 +297,8 @@ int task_init(void)
     }
 
     memset(g_tasks, 0, sizeof(g_tasks));
+    rq_reset();
+    g_yields = 0;
     g_created = 0;
     g_rejected_invalid = 0;
     g_rejected_no_slot = 0;
@@ -311,8 +405,20 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
 
     build_initial_context(t, entry, context);
 
+    /* Masuk ready queue sebelum dipublikasikan sebagai READY. Bila queue penuh
+     * (tidak mungkin dengan 32 slot, tetapi tetap dijaga), seluruh pembuatan
+     * dibatalkan supaya tidak ada task READY yang tak pernah dijadwalkan. */
+    if (!rq_push(t->id)) {
+        memset(t, 0, sizeof(*t));
+        t->generation = generation;
+        TASK_RESTORE(flags);
+        TASK_FREE(alloc);
+        count_reject(&g_rejected_no_slot);
+        return 0;
+    }
+
     /* Publikasi paling akhir: state berubah dari UNUSED ke READY hanya setelah
-     * seluruh field dan canary siap. */
+     * seluruh field, canary, dan entri queue siap. */
     t->state = WOS_TASK_READY;
     g_created++;
     g_stack_bytes += total;
@@ -342,6 +448,8 @@ int task_release(wos_task_id_t id)
      * pernah dapat menjadi valid kembali. */
     uint64_t generation = t->generation;
     int retired = t->retired || (generation >= TASK_GENERATION_MAX);
+    if (t->queued)
+        rq_remove(id); /* jangan tinggalkan entri basi di ready queue */
     memset(t, 0, sizeof(*t));
     t->generation = generation;
     t->retired = retired;
@@ -418,6 +526,10 @@ void task_get_stats(wos_task_stats_t *out)
     out->rejected_invalid = g_rejected_invalid;
     out->rejected_no_slot = g_rejected_no_slot;
     out->rejected_alloc = g_rejected_alloc;
+    out->queued = g_rq_count;
+    out->yields = g_yields;
+    out->switches = g_switches;
+    out->switch_violations = g_switch_violations;
     out->exited = g_exited;
     out->reaped = g_reaped;
     out->canary_failures = g_canary_failures;
@@ -471,6 +583,10 @@ int task_reap(void)
 
         if (!slot_canary_ok(t))
             g_canary_failures++;
+        if (t->queued) {
+            rq_remove(t->id);
+            t->queued = 0;
+        }
 
         uint8_t *alloc = t->stack_alloc;
         uint64_t total = t->stack_alloc_size;
@@ -502,7 +618,86 @@ int task_reap(void)
     return nfree;
 }
 
+uint32_t task_ready_count(void)
+{
+    uint64_t flags = TASK_SAVE();
+    uint32_t n = g_rq_count;
+    TASK_RESTORE(flags);
+    return n;
+}
+
+int task_yield(void)
+{
+    /* Context switch hanya dari normal context dengan IF=1. */
+    if (TASK_IN_ISR() || !TASK_IF_ENABLED())
+        return 0;
+    if (!g_in_task)
+        return 0;
+
+    wos_task_id_t id = task_current_id();
+    if (id == 0)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state != WOS_TASK_RUNNING) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+
+    /* Tidak ada task READY lain: no-op yang aman, tanpa switch. */
+    if (g_rq_count == 0) {
+        TASK_RESTORE(flags);
+        return 1;
+    }
+
+    /* Pindah ke belakang FIFO. rq_push menolak duplikat lewat flag queued,
+     * jadi task tidak mungkin masuk queue dua kali. */
+    t->state = WOS_TASK_READY;
+    if (!rq_push(id)) {
+        t->state = WOS_TASK_RUNNING;
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    g_yields++;
+    TASK_RESTORE(flags);
+
 #ifndef WOS_HOST_TEST
+    /* Kembali ke bootstrap; bootstrap yang memilih task berikutnya. */
+    g_switches++;
+    task_switch(&t->ctx, &g_bootstrap_ctx);
+    /* Dijadwalkan lagi: lanjut tepat setelah task_yield(). */
+#endif
+    return 1;
+}
+
+#ifndef WOS_HOST_TEST
+int task_dispatch(void)
+{
+    if (TASK_IN_ISR() || !TASK_IF_ENABLED())
+        return 0;
+    if (g_in_task)
+        return 0; /* dispatch hanya dari bootstrap */
+
+    uint64_t flags = TASK_SAVE();
+    wos_task_id_t id = rq_pop();
+    TASK_RESTORE(flags);
+    if (id == 0)
+        return 0; /* tidak ada task READY: kontrol tetap di bootstrap */
+
+    int ran = task_run_once(id);
+
+    /* Task berakhir: reap sekarang, masih di bootstrap context. */
+    flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    int terminated = (t != 0 && t->state == WOS_TASK_TERMINATED) ? 1 : 0;
+    TASK_RESTORE(flags);
+    if (terminated)
+        task_reap();
+
+    return ran;
+}
+
 /* Trampoline masuk task. Dipanggil lewat jmp dari task_switch dengan
  * rsp % 16 == 8 (state pasca-call) dan rdi = context task. */
 void task_entry_trampoline_body(void *context)
@@ -774,6 +969,44 @@ int task_test_set_generation(uint32_t slot, uint64_t generation)
     return 1;
 }
 
+/* Menjadikan task RUNNING dan menandai seolah sedang dieksekusi, supaya
+ * task_yield() dan ready queue dapat diuji di host tanpa context switch. */
+int task_test_begin_run(wos_task_id_t id)
+{
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state != WOS_TASK_READY) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    if (t->queued) {
+        rq_remove(id);
+        t->queued = 0;
+    }
+    t->state = WOS_TASK_RUNNING;
+    g_in_task = 1;
+    TASK_RESTORE(flags);
+    return 1;
+}
+
+void task_test_end_run(void)
+{
+    g_in_task = 0;
+}
+
+wos_task_id_t task_test_queue_pop(void)
+{
+    uint64_t flags = TASK_SAVE();
+    wos_task_id_t id = rq_pop();
+    TASK_RESTORE(flags);
+    return id;
+}
+
+uint32_t task_test_queue_count(void)
+{
+    return task_ready_count();
+}
+
 int task_test_mark_terminated(wos_task_id_t id)
 {
     task_slot_t *t = slot_by_id(id);
@@ -786,6 +1019,8 @@ int task_test_mark_terminated(wos_task_id_t id)
 void task_test_reset(void)
 {
     memset(g_tasks, 0, sizeof(g_tasks));
+    rq_reset();
+    g_yields = 0;
     g_ready = 0;
     g_created = 0;
     g_rejected_invalid = 0;

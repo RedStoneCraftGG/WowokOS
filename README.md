@@ -1304,12 +1304,85 @@ task_selftest_boot_addr  = 0xffffffff800b7d00   (stack kernel)
 
 | Uji | Bukti runtime |
 |---|---|
-| V01 tidak ada interrupt di tengah switch | `task_switch_guard` dinaikkan setelah `cli` dan diturunkan sebelum `sti`; ISR membacanya. Boot normal: `task_switch_violations = 0` untuk 4 switch |
+| V01 tidak ada interrupt di tengah switch | `task_switch_guard` dinaikkan setelah `cli` dan diturunkan sebelum `sti`; ISR membacanya. Boot normal: `task_switch_violations = 0` untuk 28 switch (4 self-test + 24 demo scheduler) |
 | detektor V01 benar-benar bekerja | build `-DWOS_FAULT_SWITCH_WINDOW` sengaja membuka jendela IF=1 → `violations > 0` |
 | V02 interrupt aktif setelah switch | `task_selftest_task_if = 1`, `task_selftest_boot_if = 1` |
 | V03 alignment di pintu trampoline | `task_switch_trampoline_rsp = 0x…28` (%16 == 8) |
 | V04 alignment saat entry memanggil C | `task_switch_entry_rsp = 0x…e8` (%16 == 8) |
 | V06 exit dari bootstrap ditolak | build `-DWOS_FAULT_TASK_EXIT_BOOT` → panic `task_exit dari konteks tidak valid`, exit 65, tanpa BOOTOK |
+
+## N7.6b.3: scheduler cooperative round-robin
+
+Task kini benar-benar bergantian. Bootstrap tetap menjadi satu-satunya titik
+koordinasi: task tidak pernah berpindah langsung ke task lain.
+
+### Ready queue
+
+Ring buffer statis berisi ID task, kapasitas 32, FIFO.
+
+| Invariant | Penjaga |
+|---|---|
+| hanya task READY yang berada di queue | `rq_push` dipanggil saat create/yield; `rq_pop` memvalidasi state |
+| satu task paling banyak satu entri | flag `slot->queued` |
+| RUNNING/TERMINATED/UNUSED tidak pernah masuk | transisi state di `task_yield`/`task_exit`/`task_release` |
+| entri basi tidak menjalankan task lama | `rq_pop` membandingkan ID penuh (termasuk generation) dan melewati entri yang tidak cocok |
+| queue penuh aman | `rq_push` mengembalikan 0; pembuatan task dibatalkan seluruhnya |
+| queue kosong tanpa panic | `rq_pop` mengembalikan 0, bootstrap tetap berjalan |
+
+`task_release()` menghapus ID dari queue sebelum membebaskan slot, sehingga
+tidak ada entri basi yang tertinggal.
+
+### `task_yield()`
+
+Hanya sah dari task RUNNING, bukan ISR, dan hanya saat IF=1. Task dipindah ke
+**belakang** queue, lalu berpindah ke bootstrap. Bila tidak ada task READY
+lain, yield menjadi no-op yang aman (tanpa context switch).
+
+### Dispatch
+
+`task_dispatch()` hanya berjalan di bootstrap:
+
+1. ambil satu task READY (FIFO),
+2. tandai RUNNING, switch ke task,
+3. task berjalan sampai `task_yield()` atau `task_exit()`,
+4. kontrol kembali ke bootstrap; bila task TERMINATED, langsung di-reap.
+
+Loop kernel menjalankan **satu slice per iterasi**:
+
+```c
+shell_task();
+kwork_run(8);
+if (!task_dispatch()) {          /* ada task? jalankan satu slice */
+    if (!idle_step()) pause;     /* tidak ada task: idle/HLT seperti N7.6a */
+}
+```
+
+Dengan begitu work queue dan input tetap mendapat giliran di antara slice, dan
+HLT hanya dipakai ketika benar-benar tidak ada task siap.
+
+### Demo runtime
+
+Boot menjalankan tiga task, masing-masing tiga iterasi dengan `task_yield()`.
+Baris berikut berasal dari task yang benar-benar dieksekusi:
+
+```
+[task] A1
+[task] B1
+[task] C1
+[task] A2
+[task] B2
+[task] C2
+[task] A3
+[task] B3
+[task] C3
+```
+
+```
+task_demo_ok = 1        task_demo_slices = 12     task_yields = 9
+task_demo_ran_a = 3     task_demo_ran_b = 3       task_demo_ran_c = 3
+task_demo_callee_saved = 1     task_queued = 0
+task_created = 7        task_exited = 5           task_reaped = 5
+```
 
 ## Deviasi dan batasan yang perlu diketahui
 
@@ -1381,23 +1454,24 @@ task_selftest_boot_addr  = 0xffffffff800b7d00   (stack kernel)
 29. **Pointer `context` tidak divalidasi.** Queue tidak mengetahui masa hidup
     objek; pointer ke stack lokal yang sudah keluar cakupannya menjadi dangling
     dan merupakan bug pemanggil.
-30. **Belum ada scheduler.** Task berjalan satu per satu lewat
-    `task_run_once()` dan selalu kembali ke bootstrap setelah `task_exit()`.
-    Tidak ada ready queue, round-robin, yield, atau preemption, dan
-    `task_current_id()` bernilai 0 di luar eksekusi task.
-31. **Task tidak memiliki isolasi FPU/SIMD.** Context switch hanya menyimpan
+30. **Scheduler cooperative, bukan preemptive.** Tidak ada time slicing,
+    prioritas, atau preemption: task hanya berpindah saat memanggil
+    `task_yield()` atau berakhir. Satu slice berjalan sampai yield/exit, jadi
+    task yang tidak pernah yield akan memblokir task lain.
+31. **Satu slice per iterasi loop.** Task tidak berjalan bersamaan; bootstrap
+    menjalankan satu task pada satu waktu dan kembali ke loop di antara slice.
+32. **Task tidak memiliki isolasi FPU/SIMD.** Context switch hanya menyimpan
     register general-purpose; build memakai `-mgeneral-regs-only` sehingga
     kernel tidak menghasilkan instruksi vektor, tetapi task yang tetap memakai
     FP/vektor akan merusak state context lain.
-32. **Hanya satu task pada satu waktu.** `task_run_once()` menolak pemanggilan
-    bersarang; menjalankan task kedua hanya mungkin setelah yang pertama
-    `TERMINATED` dan di-reap.
-33. **Canary bukan guard page.** Hanya mendeteksi kerusakan yang mencapai dua
+33. **Tidak ada task bersarang.** `task_run_once()` menolak pemanggilan dari
+    dalam task; dispatch hanya berjalan di bootstrap.
+34. **Canary bukan guard page.** Hanya mendeteksi kerusakan yang mencapai dua
     word di dasar alokasi; overflow yang berhenti di tengah stack tidak
     terdeteksi.
-34. **`task_release()` bukan task exit.** Hanya membebaskan slot yang tidak
+35. **`task_release()` bukan task exit.** Hanya membebaskan slot yang tidak
     sedang berjalan; tidak ada perpindahan context maupun penjadwalan ulang.
-35. **Stack task memakai heap yang sama** dengan subsistem lain (2 MiB). 32
+36. **Stack task memakai heap yang sama** dengan subsistem lain (2 MiB). 32
     task dengan stack maksimum menghabiskan 1 MiB; kombinasi lain dibatasi oleh
     sisa heap, bukan oleh `WOS_TASK_STACK_MAX`.
 

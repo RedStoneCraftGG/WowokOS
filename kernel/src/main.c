@@ -289,6 +289,87 @@ static void dump_idle(void)
     kprintf_kv("idle_if_invalid_count", st.if_invalid_count);
 }
 
+/* --- N7.6b.3: demo round-robin tiga task --- */
+
+typedef struct {
+    char label;
+    int iterations;
+    int ran;
+} task_demo_ctx_t;
+
+static void task_demo_entry(void *arg)
+{
+    task_demo_ctx_t *c = (task_demo_ctx_t *)arg;
+
+    for (int i = 0; i < c->iterations; i++) {
+        kputs("[task] ");
+        kputc(c->label);
+        kputdec((uint64_t)(i + 1));
+        kputs("\n");
+        c->ran++;
+        (void)task_yield();
+    }
+}
+
+static int g_demo_ok;
+static int g_demo_callee_ok;
+static int g_demo_slices;
+static int g_demo_ran_a;
+static int g_demo_ran_b;
+static int g_demo_ran_c;
+
+static void task_demo(void)
+{
+    /* Tanpa IF=1 tidak ada context switch yang sah; jangan tinggalkan task
+     * READY yang tak akan pernah dijadwalkan (mis. build tcal). */
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_demo_ok = 0;
+        return;
+    }
+
+    task_demo_ctx_t a = { 'A', 3, 0 };
+    task_demo_ctx_t b = { 'B', 3, 0 };
+    task_demo_ctx_t c = { 'C', 3, 0 };
+
+    wos_task_id_t ia = task_create("demo-a", task_demo_entry, &a, WOS_TASK_STACK_MIN);
+    wos_task_id_t ib = task_create("demo-b", task_demo_entry, &b, WOS_TASK_STACK_MIN);
+    wos_task_id_t ic = task_create("demo-c", task_demo_entry, &c, WOS_TASK_STACK_MIN);
+    if (ia == 0 || ib == 0 || ic == 0) {
+        g_demo_ok = 0;
+        return;
+    }
+
+    /* S13: nilai callee-saved bootstrap harus selamat melewati banyak yield. */
+    register uint64_t d12 __asm__("r12") = 0x1212121212121212ull;
+    register uint64_t d13 __asm__("r13") = 0x1313131313131313ull;
+    register uint64_t d14 __asm__("r14") = 0x1414141414141414ull;
+    register uint64_t d15 __asm__("r15") = 0x1515151515151515ull;
+    __asm__ volatile("" : "+r"(d12), "+r"(d13), "+r"(d14), "+r"(d15));
+
+    /* Bootstrap menjalankan satu slice per panggilan sampai queue kosong. */
+    int slices = 0;
+    while (task_dispatch() && slices < 64)
+        slices++;
+
+    __asm__ volatile("" : "+r"(d12), "+r"(d13), "+r"(d14), "+r"(d15));
+    g_demo_callee_ok = (d12 == 0x1212121212121212ull &&
+                        d13 == 0x1313131313131313ull &&
+                        d14 == 0x1414141414141414ull &&
+                        d15 == 0x1515151515151515ull)
+                           ? 1
+                           : 0;
+
+    g_demo_slices = slices;
+    g_demo_ran_a = a.ran;
+    g_demo_ran_b = b.ran;
+    g_demo_ran_c = c.ran;
+    g_demo_ok = (a.ran == 3 && b.ran == 3 && c.ran == 3 &&
+                 ia != ib && ib != ic && ia != ic &&
+                 g_demo_callee_ok == 1 && task_ready_count() == 0)
+                    ? 1
+                    : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -311,7 +392,15 @@ static void dump_task(void)
     kprintf_kv("task_exited", st.exited);
     kprintf_kv("task_reaped", st.reaped);
     kprintf_kv("task_canary_failures", st.canary_failures);
+    kprintf_kv("task_queued", st.queued);
+    kprintf_kv("task_yields", st.yields);
     kprintf_kv("task_current_id", task_current_id());
+    kprintf_kv("task_demo_ok", g_demo_ok);
+    kprintf_kv("task_demo_slices", (uint64_t)g_demo_slices);
+    kprintf_kv("task_demo_callee_saved", g_demo_callee_ok);
+    kprintf_kv("task_demo_ran_a", (uint64_t)g_demo_ran_a);
+    kprintf_kv("task_demo_ran_b", (uint64_t)g_demo_ran_b);
+    kprintf_kv("task_demo_ran_c", (uint64_t)g_demo_ran_c);
 
     wos_task_runtime_t rt;
     task_get_runtime(&rt);
@@ -329,8 +418,8 @@ static void dump_task(void)
     kprintf_kv("task_selftest_callee_saved", rt.callee_saved_ok ? 1 : 0);
     kprintf_kv("task_selftest_task_if", rt.task_if_enabled ? 1 : 0);
     kprintf_kv("task_selftest_boot_if", rt.bootstrap_if_after ? 1 : 0);
-    kprintf_kv("task_switch_count", rt.switches);
-    kprintf_kv("task_switch_violations", rt.switch_violations);
+    kprintf_kv("task_switch_count", st.switches);
+    kprintf_kv("task_switch_violations", st.switch_violations);
     kprintf_kh("task_switch_trampoline_rsp", rt.trampoline_rsp);
     kprintf_kh("task_switch_entry_rsp", rt.entry_call_rsp);
     kprintf_kh("task_selftest_stack_addr", rt.task_stack_addr);
@@ -570,6 +659,7 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.6b.2: bukti runtime context switch — dua task benar-benar berjalan di
      * stack-nya sendiri lalu kembali ke bootstrap. Dilewati bila IF=0. */
     (void)task_selftest();
+    task_demo();
 
     dump_input(kb_ok, timer_ok);
     dump_irqres();
@@ -765,7 +855,11 @@ void kernel_main(const wos_bootinfo_t *bi)
          * Callback berjalan tanpa memegang lock queue dan tanpa interrupt
          * dimatikan. */
         (void)kwork_run(KWORK_DEFAULT_BUDGET);
-        if (!idle_step())
-            __asm__ volatile("pause");
+        /* Scheduler satu langkah: bila ada task READY, jalankan satu slice dan
+         * jangan tidur. Idle/HLT hanya ketika tidak ada task yang siap. */
+        if (!task_dispatch()) {
+            if (!idle_step())
+                __asm__ volatile("pause");
+        }
     }
 }

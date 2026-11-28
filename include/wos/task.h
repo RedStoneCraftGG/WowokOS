@@ -102,6 +102,10 @@ typedef struct {
     uint32_t blocked;
 
     uint32_t retired;          /* slot yang dipensiunkan permanen */
+    uint32_t queued;           /* panjang ready queue saat snapshot */
+    uint64_t yields;           /* task_yield() yang diterima */
+    uint64_t switches;         /* total context switch (global) */
+    uint64_t switch_violations; /* ISR melihat switch belum selesai (global) */
 
     uint64_t created;
     uint64_t rejected_invalid; /* input salah, ukuran stack salah, dari ISR */
@@ -236,6 +240,26 @@ void task_switch(wos_task_context_t *from, const wos_task_context_t *to);
 int task_run_once(wos_task_id_t id);
 
 /*
+ * Menyerahkan CPU secara cooperative. Hanya sah dari task RUNNING, bukan dari
+ * ISR, dan hanya saat IF=1. Task dipindah ke belakang ready queue lalu
+ * berpindah ke bootstrap; bootstrap memilih task berikutnya.
+ *
+ * Bila tidak ada task READY lain, ini no-op yang aman (tanpa switch).
+ * Mengembalikan 1 bila yield diterima, 0 bila ditolak.
+ */
+int task_yield(void);
+
+/*
+ * Scheduler satu langkah, hanya dari bootstrap: mengambil satu task READY
+ * (FIFO), menjalankannya sampai yield/exit, lalu kembali. Task TERMINATED
+ * di-reap setelah berakhir. Mengembalikan 1 bila ada task yang dijalankan.
+ */
+int task_dispatch(void);
+
+/* Panjang ready queue saat ini. */
+uint32_t task_ready_count(void);
+
+/*
  * Berakhir dari task yang sedang berjalan. Noreturn: menandai task TERMINATED,
  * berpindah kembali ke bootstrap, dan TIDAK membebaskan stack miliknya sendiri.
  */
@@ -272,6 +296,14 @@ int task_test_set_generation(uint32_t slot, uint64_t generation);
 /* Menandai task sebagai TERMINATED tanpa context switch, supaya reclamation
  * dapat diuji di host. */
 int task_test_mark_terminated(wos_task_id_t id);
+
+/* Menjadikan task RUNNING seolah sedang dieksekusi (host test saja). */
+int task_test_begin_run(wos_task_id_t id);
+void task_test_end_run(void);
+
+/* Akses langsung ready queue untuk pengujian FIFO (host test saja). */
+wos_task_id_t task_test_queue_pop(void);
+uint32_t task_test_queue_count(void);
 #endif
 
 #endif /* WOS_TASK_H */

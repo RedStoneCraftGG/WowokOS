@@ -1487,7 +1487,7 @@ context switch, yield, atau eksekusi.
 ### Unit test host
 
 ```
-ok  279 lulus, 0 gagal (model task)
+ok  373 lulus, 0 gagal (model task)
 ```
 
 | Uji | Isi |
@@ -1566,7 +1566,7 @@ Belum ada scheduler: satu task pada satu waktu, tanpa pemilihan berikutnya.
 ### Unit test host
 
 ```
-ok  279 lulus, 0 gagal (model task)
+ok  373 lulus, 0 gagal (model task)
 ```
 
 Tambahan untuk milestone ini:
@@ -1643,7 +1643,7 @@ lengkap dan alasannya.
 ```
   task_selftest_task_if = 1
   task_selftest_boot_if = 1
-  task_switch_count = 4
+  task_switch_count = 28
   task_switch_violations = 0
   task_switch_trampoline_rsp = 0xffffffff88001028   (%16 == 8)
   task_switch_entry_rsp = 0xffffffff88000fe8        (%16 == 8)
@@ -1660,7 +1660,7 @@ lengkap dan alasannya.
 
 | ID | Status | Bukti |
 |---|---|---|
-| V01 tidak ada interrupt di tengah pemulihan | PASS | `task_switch_violations = 0` pada 4 switch nyata; detektor dibuktikan bekerja lewat build `WOS_FAULT_SWITCH_WINDOW` (`violations = 2`) |
+| V01 tidak ada interrupt di tengah pemulihan | PASS | `task_switch_violations = 0` pada 28 switch nyata (4 self-test + 24 demo); detektor dibuktikan bekerja lewat build `WOS_FAULT_SWITCH_WINDOW` |
 | V02 interrupt aktif setelah switch | PASS | `task_selftest_task_if = 1` dan `task_selftest_boot_if = 1` |
 | V03 alignment di pintu trampoline | PASS | `task_switch_trampoline_rsp` dicatat asm sebelum instruksi apa pun menyentuh stack; nilainya %16 == 8 |
 | V04 alignment saat entry memanggil C | PASS | `task_probe_rsp()` mengembalikan rsp di pintu masuk fungsi C; nilainya %16 == 8 |
@@ -1679,7 +1679,97 @@ lengkap dan alasannya.
 - Satu-satunya `pushq/popfq` terjadi sebelum rsp ditukar, pada stack context
   asal — tidak ada penulisan ke red zone context tujuan.
 
-## Keterbatasan yang diketahui (status N1–N7.6b.2.1)
+## N7.6b.3 — scheduler cooperative round-robin
+
+Ready queue statis 32 entri, FIFO; bootstrap menjadi titik koordinasi tunggal.
+Task tidak pernah berpindah langsung ke task lain.
+
+### Unit test host
+
+```
+ok  373 lulus, 0 gagal (model task)
+```
+
+Tambahan untuk milestone ini:
+
+| Uji | Isi |
+|---|---|
+| S01 FIFO | tiga task masuk queue, keluar dalam urutan yang sama |
+| S02 queue kosong | `rq_pop` mengembalikan 0 tanpa panic |
+| S03 queue penuh | 32 task terisi, task ke-33 ditolak, queue tidak berubah |
+| S04 tanpa duplikat | task yang sedang RUNNING keluar dari queue; setelah yield hanya masuk satu kali |
+| S05 TERMINATED | entri basi dilewati, tidak ada task yang dijalankan |
+| S06 reuse slot | slot dipakai ulang tanpa merusak queue |
+| S07/S08 urutan | A yield → B, C, A; B yield → C, A, B (FIFO) |
+| S10 no-op | yield tanpa task READY lain: sukses, state tetap RUNNING |
+| S11 IF=0 | yield ditolak |
+| S12 ISR | yield ditolak |
+
+### Boot QEMU
+
+```
+[task] A1
+[task] B1
+[task] C1
+[task] A2
+[task] B2
+[task] C2
+[task] A3
+[task] B3
+[task] C3
+```
+
+```
+task_created = 7        task_exited = 5           task_reaped = 5
+task_queued = 0         task_yields = 9
+task_demo_ok = 1        task_demo_slices = 12
+task_demo_ran_a = 3     task_demo_ran_b = 3       task_demo_ran_c = 3
+task_demo_callee_saved = 1
+```
+
+Baris `[task]` berasal dari task yang benar-benar dieksekusi, bukan dari log
+yang dicetak manual: setiap task mencetak dari dalam dirinya lalu memanggil
+`task_yield()`.
+
+### Pemenuhan S01–S25
+
+| ID | Status | Bukti |
+|---|---|---|
+| S01 FIFO | PASS | host test urutan pop; runtime A1 B1 C1 A2 … |
+| S02 queue kosong | PASS | host: pop 0 tanpa panic; runtime `queued = 0` |
+| S03 queue penuh | PASS | host: 32 terisi, ke-33 ditolak |
+| S04 tanpa duplikat | PASS | host: flag `queued` + yield tunggal |
+| S05 TERMINATED | PASS | host: entri basi dilewati |
+| S06 reuse slot | PASS | host: create setelah reap, queue tetap benar |
+| S07 dua task bergantian | PASS | host urutan A/B; runtime 3 task |
+| S08 tiga task FIFO | PASS | runtime A1 B1 C1 A2 B2 C2 A3 B3 C3 |
+| S09 lanjut setelah yield | PASS | runtime A1 → A2 → A3 (task melanjutkan loop yang sama) |
+| S10 no-op | PASS | host: yield tanpa READY lain, state tetap RUNNING |
+| S11 IF=0 | PASS | host: ditolak |
+| S12 ISR | PASS | host: ditolak |
+| S13 callee-saved setelah banyak yield | PASS | runtime `task_demo_callee_saved = 1` (12 switch) |
+| S14 return → exit | PASS | `task_exited = 5` (2 selftest + 3 demo) |
+| S15 terminated tidak dijalankan lagi | PASS | trace demo tidak berulang; entri queue divalidasi |
+| S16 bootstrap reap | PASS | `task_reaped = 5`, `queued = 0` |
+| S17 stack dibebaskan hanya dari bootstrap | PASS | `task_reap()` menolak saat ada task berjalan; `stack_at_exit = 4112` |
+| S18 slot reusable | PASS | runtime `id_changed = 1`; host reuse |
+| S19 ID lama tidak valid | PASS | host T06 + `slot_by_id` membandingkan ID penuh |
+| S20 work queue | PASS | CI: handoff kwork tetap pada tick 300 |
+| S21 idle/HLT | PASS | CI: HLT/wakeup seimbang di sesi QMP |
+| S22 timer | PASS | CI: 33–51 tick/EOI konsisten |
+| S23 keyboard | PASS | CI: 1084 IRQ / 1084 EOI |
+| S24 bootstrap tidak rusak | PASS | `boot_intact = 1` |
+| S25 scheduler berhenti tanpa panic | PASS | demo selesai 12 slice, `queued = 0`, BOOTOK |
+
+### Catatan N7.6b.3
+
+- Task dibuat langsung masuk ready queue; bila queue penuh (tidak mungkin
+  dengan 32 slot) pembuatan dibatalkan seluruhnya.
+- `task_release()` menghapus ID dari queue sebelum membebaskan slot.
+- Satu slice per iterasi loop: work queue dan input tetap mendapat giliran, dan
+  HLT hanya dipakai ketika tidak ada task siap.
+
+## Keterbatasan yang diketahui (status N1–N7.6b.3)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
