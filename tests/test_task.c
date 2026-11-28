@@ -79,8 +79,20 @@ int task_test_if_enabled(void)
 }
 
 #define ARENA_SIZE (4u * 1024u * 1024u)
+
+/*
+ * Allocator arena dengan free list (bukan bump saja), supaya siklus
+ * create/reap berulang benar-benar mendaur ulang memori seperti kmalloc.
+ * Setiap blok: header 16 byte {size, next} + payload 16-byte aligned.
+ */
+typedef struct test_blk {
+    struct test_blk *next;
+    uint64_t size;
+} test_blk_t;
+
 static uint8_t g_arena[ARENA_SIZE] __attribute__((aligned(16)));
 static size_t g_used;
+static test_blk_t *g_free_list;
 static int g_fail_next;
 static uint32_t g_live_allocs;
 static uint64_t g_live_bytes;
@@ -93,28 +105,46 @@ void *task_test_alloc(uint64_t size)
         g_fail_next--;
         return 0;
     }
+
     uint64_t rounded = (size + 15u) & ~(uint64_t)15u;
-    if (g_used + rounded + 16u > ARENA_SIZE)
+
+    /* first-fit pada blok yang pernah dibebaskan */
+    test_blk_t **pp = &g_free_list;
+    while (*pp != 0) {
+        if ((*pp)->size >= rounded) {
+            test_blk_t *b = *pp;
+            *pp = b->next;
+            b->next = 0;
+            g_live_allocs++;
+            g_live_bytes += rounded;
+            return (uint8_t *)b + 16;
+        }
+        pp = &(*pp)->next;
+    }
+
+    if (g_used + 16u + rounded > ARENA_SIZE)
         return 0;
 
-    uint8_t *p = &g_arena[g_used];
-    g_used += (size_t)(rounded + 16u);
-    *(uint64_t *)(void *)p = rounded; /* header ukuran untuk free */
+    test_blk_t *b = (test_blk_t *)(void *)&g_arena[g_used];
+    g_used += (size_t)(16u + rounded);
+    b->next = 0;
+    b->size = rounded;
     g_live_allocs++;
     g_live_bytes += rounded;
-    return p + 16; /* tetap 16-byte aligned */
+    return (uint8_t *)b + 16; /* tetap 16-byte aligned */
 }
 
 void task_test_free(void *ptr)
 {
     if (ptr == 0)
         return;
-    uint8_t *p = (uint8_t *)ptr - 16;
-    uint64_t size = *(uint64_t *)(void *)p;
+    test_blk_t *b = (test_blk_t *)(void *)((uint8_t *)ptr - 16);
     if (g_live_allocs > 0)
         g_live_allocs--;
-    if (g_live_bytes >= size)
-        g_live_bytes -= size;
+    if (g_live_bytes >= b->size)
+        g_live_bytes -= b->size;
+    b->next = g_free_list;
+    g_free_list = b;
 }
 
 static void test_env_reset(void)
@@ -126,6 +156,7 @@ static void test_env_reset(void)
     g_saves = 0;
     g_restores = 0;
     g_used = 0;
+    g_free_list = 0;
     g_fail_next = 0;
     g_live_allocs = 0;
     g_live_bytes = 0;
@@ -760,6 +791,186 @@ static void test_yield_order(void)
     task_test_end_run();
 }
 
+static void test_create_while_ready(void)
+{
+    printf("[H07/H08 create saat scheduler aktif]\n");
+    fresh();
+
+    wos_task_id_t a = make("c-a");
+    wos_task_id_t b = make("c-b");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK_EQ(task_ready_count(), 2);
+
+    /* task baru masuk BELAKANG FIFO */
+    wos_task_id_t c = make("c-c");
+    CHECK(c != 0);
+    CHECK_EQ(task_ready_count(), 3);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), c);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_create_from_task(void)
+{
+    printf("[H07b create dari dalam task RUNNING]\n");
+    fresh();
+
+    wos_task_id_t parent = make("parent");
+    CHECK(parent != 0);
+    CHECK_EQ(task_test_begin_run(parent), 1);
+    CHECK_EQ(task_ready_count(), 0);
+
+    wos_task_id_t child = make("child");
+    CHECK(child != 0);
+    CHECK_EQ(task_ready_count(), 1); /* anak antre, induk tetap RUNNING */
+    CHECK_EQ(task_test_queue_pop(), child);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(parent, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+    CHECK_EQ(task_check_invariants(), 0);
+    task_test_end_run();
+}
+
+static void test_exit_positions(void)
+{
+    printf("[H15 exit pada posisi FIFO berbeda]\n");
+    fresh();
+
+    wos_task_id_t a = make("e-a");
+    wos_task_id_t b = make("e-b");
+    wos_task_id_t c = make("e-c");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK(c != 0);
+    CHECK_EQ(task_ready_count(), 3);
+
+    /* queue awal [a, b, c]; dua yield memutar urutan, lalu C exit di tengah. */
+    CHECK_EQ(task_test_queue_pop(), a); /* queue: b, c */
+    CHECK_EQ(task_test_begin_run(a), 1);
+    CHECK_EQ(task_yield(), 1); /* queue: b, c, a */
+    task_test_end_run();
+
+    CHECK_EQ(task_test_queue_pop(), b); /* queue: c, a */
+    CHECK_EQ(task_test_begin_run(b), 1);
+    CHECK_EQ(task_yield(), 1); /* queue: c, a, b */
+    task_test_end_run();
+
+    CHECK_EQ(task_test_queue_pop(), c); /* queue: a, b */
+    CHECK_EQ(task_test_begin_run(c), 1);
+    CHECK_EQ(task_test_mark_terminated(c), 1);
+    task_test_end_run();
+    CHECK_EQ(task_reap(), 1);
+
+    CHECK_EQ(task_ready_count(), 2); /* a dan b tidak terganggu */
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_ready_count(), 0);
+}
+
+static void test_boundaries(void)
+{
+    printf("[H10/H11/H17 kondisi batas]\n");
+    fresh();
+
+    /* kosong */
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_test_queue_pop(), 0);
+    CHECK_EQ(task_reap(), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* satu task: yield tanpa READY lain adalah no-op */
+    wos_task_id_t a = make("only");
+    CHECK(a != 0);
+    CHECK_EQ(task_test_begin_run(a), 1);
+    CHECK_EQ(task_yield(), 1);
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* seluruh slot terpakai + queue penuh */
+    for (int i = 0; i < WOS_TASK_MAX; i++)
+        CHECK(make("all") != 0);
+    CHECK_EQ(task_ready_count(), WOS_TASK_MAX);
+    CHECK_EQ(make("over"), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* semua terminated menunggu reap, lalu reap sekaligus */
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        wos_task_id_t id = task_test_queue_pop();
+        CHECK(id != 0);
+        CHECK_EQ(task_test_begin_run(id), 1);
+        CHECK_EQ(task_test_mark_terminated(id), 1);
+        task_test_end_run();
+    }
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_reap(), WOS_TASK_MAX);
+    CHECK_EQ(task_reap(), 0); /* tidak ada double free */
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.queued, 0);
+    CHECK_EQ(g_live_allocs, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_lifecycle_stress(void)
+{
+    printf("[H13/H21 stress siklus lifecycle]\n");
+    fresh();
+
+    uint64_t heap_before = g_live_bytes;
+    const int cycles = 40;
+    const int per_cycle = 8;
+
+    for (int c = 0; c < cycles; c++) {
+        for (int i = 0; i < per_cycle; i++)
+            CHECK(make("stress") != 0);
+        CHECK_EQ(task_ready_count(), per_cycle);
+
+        /* dua putaran yield, putaran ketiga exit */
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < per_cycle; i++) {
+                wos_task_id_t id = task_test_queue_pop();
+                CHECK(id != 0);
+                CHECK_EQ(task_test_begin_run(id), 1);
+                if (round == 2) {
+                    CHECK_EQ(task_test_mark_terminated(id), 1);
+                    task_test_end_run();
+                    CHECK_EQ(task_reap(), 1);
+                } else {
+                    CHECK_EQ(task_yield(), 1);
+                    task_test_end_run();
+                }
+                CHECK_EQ(task_check_invariants(), 0);
+            }
+        }
+
+        CHECK_EQ(task_ready_count(), 0);
+        CHECK_EQ(g_live_bytes, heap_before); /* tidak ada kebocoran */
+    }
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.queued, 0);
+    CHECK_EQ(st.created, (uint64_t)cycles * per_cycle);
+    CHECK_EQ(st.reaped, (uint64_t)cycles * per_cycle);
+    CHECK_EQ(g_live_allocs, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
 static void test_run_once_reject(void)
 {
     printf("[C20/C21 penolakan context switch]\n");
@@ -944,6 +1155,11 @@ int main(void)
     test_queue_reuse();
     test_yield_rules();
     test_yield_order();
+    test_create_while_ready();
+    test_create_from_task();
+    test_exit_positions();
+    test_boundaries();
+    test_lifecycle_stress();
     test_run_once_reject();
     test_reap();
     test_reap_canary_corrupt();

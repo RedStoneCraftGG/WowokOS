@@ -1487,7 +1487,7 @@ context switch, yield, atau eksekusi.
 ### Unit test host
 
 ```
-ok  373 lulus, 0 gagal (model task)
+ok  5168 lulus, 0 gagal (model task)
 ```
 
 | Uji | Isi |
@@ -1566,7 +1566,7 @@ Belum ada scheduler: satu task pada satu waktu, tanpa pemilihan berikutnya.
 ### Unit test host
 
 ```
-ok  373 lulus, 0 gagal (model task)
+ok  5168 lulus, 0 gagal (model task)
 ```
 
 Tambahan untuk milestone ini:
@@ -1687,7 +1687,7 @@ Task tidak pernah berpindah langsung ke task lain.
 ### Unit test host
 
 ```
-ok  373 lulus, 0 gagal (model task)
+ok  5168 lulus, 0 gagal (model task)
 ```
 
 Tambahan untuk milestone ini:
@@ -1769,7 +1769,72 @@ yang dicetak manual: setiap task mencetak dari dalam dirinya lalu memanggil
 - Satu slice per iterasi loop: work queue dan input tetap mendapat giliran, dan
   HLT hanya dipakai ketika tidak ada task siap.
 
-## Keterbatasan yang diketahui (status N1–N7.6b.3)
+## N7.6b.4 — hardening lifecycle dan queue
+
+### Unit test host
+
+```
+ok  5168 lulus, 0 gagal (model task)
+```
+
+Lonjakan jumlah assertion berasal dari stress test: 40 siklus × 8 task × 3
+putaran, dengan `task_check_invariants()` dipanggil 960 kali.
+
+| Uji baru | Isi |
+|---|---|
+| H07/H08 create saat aktif | task baru masuk belakang FIFO saat task lain READY |
+| H07b create dari task | task RUNNING dapat membuat task; anak antre, induk tetap RUNNING |
+| H15 exit posisi FIFO | task di tengah urutan exit tanpa mengganggu task lain di queue |
+| H10/H11/H17 batas | queue kosong, satu task, seluruh slot terpakai, semua TERMINATED menunggu reap |
+| H13/H21 stress | 40 siklus penuh; heap dan queue kembali konsisten tiap siklus |
+
+### Perubahan dari audit
+
+`rq_pop()` kini menandai task `RUNNING` bersamaan dengan pengeluaran dari
+queue. Sebelumnya ada jendela singkat "READY tetapi tidak antre" antara pop dan
+`task_run_once()`. Jendela itu tidak berbahaya (single-core, tanpa ISR yang
+menyentuh task) tetapi melanggar invariant, sehingga transisinya dibuat atomik.
+
+### Pemenuhan H01–H26
+
+| ID | Status | Bukti |
+|---|---|---|
+| H01 transisi valid | PASS | jalur tunggal per transisi + `task_check_invariants()` |
+| H02 TERMINATED tidak dijalankan | PASS | host: entri basi dilewati; trace demo tidak berulang |
+| H03 RUNNING tidak di queue | PASS | invariant kode 13; host setelah `begin_run` |
+| H04 READY punya stack/context | PASS | invariant kode 11/12 |
+| H05 reuse tidak menghidupkan ID lama | PASS | host T06; `slot_by_id` membandingkan ID penuh |
+| H06 slot retired tidak dipakai | PASS | host T24; `task_create` melewati `retired` |
+| H07 create saat ada READY | PASS | `test_create_while_ready`, `test_create_from_task` |
+| H08 task baru di belakang FIFO | PASS | urutan pop A, B, C |
+| H09 gagal tanpa kebocoran | PASS | T14 + queue tidak berubah |
+| H10 queue penuh aman | PASS | 32 task, ke-33 ditolak, queue tetap |
+| H11 queue kosong aman | PASS | pop 0, `task_reap()` 0, tanpa panic |
+| H12 tanpa duplikat/stale | PASS | `test_queue_dedup`, `test_queue_terminated` |
+| H13 yield berulang | PASS | stress: 2 putaran yield × 40 siklus |
+| H14 yield tanpa task lain | PASS | no-op, state tetap RUNNING |
+| H15 exit posisi berbeda | PASS | `test_exit_positions` |
+| H16 exit tidak kembali READY | PASS | state TERMINATED; tidak pernah di-enqueue |
+| H17 semua selesai → bootstrap | PASS | boot: `queued = 0`, BOOTOK |
+| H18 reap hanya dari bootstrap | PASS | `task_reap()` menolak saat `task_current_id() != 0` |
+| H19 tanpa double free | PASS | reap kedua = 0; host menghitung free |
+| H20 canary sebelum free | PASS | T28: canary rusak tetap dibebaskan sekali, tercatat |
+| H21 heap konsisten | PASS | `live_bytes` kembali ke baseline tiap siklus |
+| H22 work queue | PASS | CI: handoff kwork tetap tick 300 |
+| H23 idle/HLT | PASS | CI: HLT/wakeup seimbang |
+| H24 timer & keyboard | PASS | CI: tick/EOI dan 1084 IRQ/EOI |
+| H25 fault injection context switch | PASS | build `WOS_FAULT_SWITCH_WINDOW` menangkap pelanggaran |
+| H26 berhenti aman tanpa task | PASS | batas: pop 0, reap 0, bootstrap lanjut |
+
+### Catatan N7.6b.4
+
+- Invariant "paling banyak satu task RUNNING" tidak diperiksa checker karena
+  test harness memakai beberapa task RUNNING sekaligus; jalur runtime
+  menjaganya lewat `g_in_task` dan dispatch yang hanya dari bootstrap.
+- Tidak ada perubahan pada allocator kernel; hanya shim host yang kini memakai
+  free list agar siklus create/reap berulang realistis.
+
+## Keterbatasan yang diketahui (status N1–N7.6b.4)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

@@ -260,6 +260,19 @@ int task_dispatch(void);
 uint32_t task_ready_count(void);
 
 /*
+ * Memeriksa konsistensi state slot dan ready queue.
+ * Mengembalikan 0 bila konsisten, atau kode pelanggaran (>0) untuk diagnostik:
+ *   1 count queue melebihi kapasitas, 2 head/tail tidak konsisten saat kosong,
+ *   3 entri queue tidak valid, 4 ID basi di queue, 5 state bukan READY di queue,
+ *   6 flag queued tidak set, 7 duplikat, 8 slot UNUSED masih queued,
+ *   9 slot UNUSED punya stack, 10 READY tidak queued, 11 stack READY tidak valid,
+ *   12 ukuran stack di luar batas, 13 RUNNING ada di queue,
+ *   14 TERMINATED ada di queue, 15 state tidak dikenal (BLOCKED).
+ * Jangan dipanggil dari ISR.
+ */
+int task_check_invariants(void);
+
+/*
  * Berakhir dari task yang sedang berjalan. Noreturn: menandai task TERMINATED,
  * berpindah kembali ke bootstrap, dan TIDAK membebaskan stack miliknya sendiri.
  */

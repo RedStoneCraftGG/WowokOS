@@ -340,6 +340,7 @@ ok "task: 2 task berjalan di stack sendiri, kembali ke bootstrap, stack di-reap"
 # benar-benar berjalan, bukan dari log yang dicetak manual.
 grep -q "task_queued = 0" "$NORM" || fail "ready queue tidak kosong setelah demo"
 grep -q "task_yields = 9" "$NORM" || fail "jumlah yield bukan 9"
+grep -q "task_invariants = 0" "$NORM" || fail "invariant lifecycle/queue dilanggar"
 grep -q "task_demo_ok = 1" "$NORM" || fail "demo scheduler gagal"
 grep -q "task_demo_slices = 12" "$NORM" || fail "jumlah slice demo bukan 12"
 grep -q "task_demo_ran_a = 3" "$NORM" || fail "task A tidak berjalan 3 iterasi"

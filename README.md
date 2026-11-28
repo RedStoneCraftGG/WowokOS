@@ -1384,6 +1384,69 @@ task_demo_callee_saved = 1     task_queued = 0
 task_created = 7        task_exited = 5           task_reaped = 5
 ```
 
+## N7.6b.4: hardening lifecycle scheduler
+
+Audit dan penguatan siklus hidup task; tidak ada fitur scheduler baru.
+
+### Invariant lifecycle
+
+| Transisi | Jalur satu-satunya |
+|---|---|
+| UNUSED → READY | `task_create()` (slot + stack + canary + context siap, lalu enqueue) |
+| READY → RUNNING | `rq_pop()` — bersamaan dengan pengeluaran dari queue |
+| RUNNING → READY | `task_yield()` (masuk belakang FIFO) |
+| RUNNING → TERMINATED | `task_exit()` (tidak pernah kembali READY) |
+| TERMINATED → UNUSED | `task_reap()` dari bootstrap |
+
+`BLOCKED` tetap reserved dan tidak pernah dipakai.
+
+Invariant yang dijaga:
+
+- task `READY` selalu berada di queue (transisi ke `RUNNING` terjadi saat pop,
+  sehingga tidak ada jendela "READY tapi tidak antre");
+- task `RUNNING` dan `TERMINATED` tidak pernah berada di queue;
+- slot `UNUSED` tidak memiliki stack;
+- task `READY`/`RUNNING` memiliki stack dan ukuran dalam batas;
+- satu task paling banyak satu entri queue;
+- ID lama tidak pernah cocok dengan slot yang sudah dipakai ulang.
+
+`task_check_invariants()` memeriksa semuanya dan mengembalikan kode
+pelanggaran (0 = konsisten). Dipanggil setelah demo saat boot (`task_invariants
+= 0`) dan ribuan kali di stress test host. Tidak untuk dipanggil dari ISR.
+
+### Pembuatan task saat scheduler aktif
+
+- Dari bootstrap maupun dari dalam task `RUNNING`: keduanya didukung. Task baru
+  masuk **belakang** FIFO dan tidak menggantikan task yang sedang berjalan.
+- Dari ISR: ditolak.
+- Queue penuh atau alokasi gagal: pembuatan dibatalkan seluruhnya (slot
+  kembali `UNUSED`, stack dibebaskan, tidak ada entri queue).
+
+### Queue penuh dan kosong
+
+- Penuh: `rq_push` menolak; dengan 32 slot kondisi ini hanya mungkin bila
+  seluruh slot terpakai, dan pembuatan task memang sudah gagal lebih dulu.
+- Kosong: `rq_pop` mengembalikan 0; bootstrap tetap berjalan dan kembali ke
+  loop idle. Tidak ada panic dan tidak ada busy-loop tambahan.
+- Entri basi (state berubah di luar jalur normal) dilewati saat pop dan tidak
+  pernah menjalankan task lama.
+
+### Reclamation
+
+Hanya dari bootstrap (`task_current_id() == 0`). Canary divalidasi sebelum
+`free`; kegagalan canary tetap membebaskan memori (milik kernel) dan dihitung
+di `canary_failures`. Slot menjadi `UNUSED` sebelum `free`, sehingga reap
+berulang tidak membebaskan dua kali.
+
+### Hasil stress test
+
+- 40 siklus × 8 task = 320 pembuatan/penghapusan, dua putaran yield + satu
+  putaran exit per siklus.
+- `task_check_invariants()` dipanggil 960 kali selama stress: selalu 0.
+- `stack_bytes` dan `live_bytes` kembali ke nilai awal setiap siklus; tidak ada
+  kebocoran heap.
+- Setelah stress: `used = 0`, `queued = 0`, `created = reaped = 320`.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

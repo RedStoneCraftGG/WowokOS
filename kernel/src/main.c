@@ -395,6 +395,7 @@ static void dump_task(void)
     kprintf_kv("task_queued", st.queued);
     kprintf_kv("task_yields", st.yields);
     kprintf_kv("task_current_id", task_current_id());
+    kprintf_kv("task_invariants", task_check_invariants());
     kprintf_kv("task_demo_ok", g_demo_ok);
     kprintf_kv("task_demo_slices", (uint64_t)g_demo_slices);
     kprintf_kv("task_demo_callee_saved", g_demo_callee_ok);

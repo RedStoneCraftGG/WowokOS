@@ -244,6 +244,9 @@ static wos_task_id_t rq_pop(void)
         if (t->id != id || t->state != WOS_TASK_READY)
             continue;
 
+        /* Transisi READY -> RUNNING terjadi bersamaan dengan pengambilan dari
+         * queue, sehingga tidak pernah ada task READY yang tidak antre. */
+        t->state = WOS_TASK_RUNNING;
         return id;
     }
     return 0;
@@ -488,6 +491,85 @@ static int slot_canary_ok(const task_slot_t *t)
 int task_stack_ok(wos_task_id_t id)
 {
     return slot_canary_ok(slot_by_id(id));
+}
+
+int task_check_invariants(void)
+{
+    /* Pemeriksaan konsistensi state slot + ready queue. Tidak untuk ISR:
+     * memindai 32 slot dengan interrupt mati. */
+    uint64_t flags = TASK_SAVE();
+    int err = 0;
+    uint32_t mask = 0;
+
+    if (g_rq_count > WOS_TASK_MAX) {
+        err = 1;
+    } else if (g_rq_count == 0 && g_rq_head != g_rq_tail) {
+        err = 2;
+    }
+
+    for (uint32_t i = 0; i < g_rq_count && err == 0; i++) {
+        wos_task_id_t id = g_rq[(g_rq_head + i) % WOS_TASK_MAX];
+        uint32_t slot = (uint32_t)(id & 0xFFu);
+
+        if (id == 0 || slot >= WOS_TASK_MAX) {
+            err = 3;
+            break;
+        }
+        const task_slot_t *t = &g_tasks[slot];
+        if (t->id != id) {
+            err = 4; /* ID basi (generation tidak cocok) */
+            break;
+        }
+        if (t->state != WOS_TASK_READY) {
+            err = 5; /* hanya READY yang boleh antre */
+            break;
+        }
+        if (!t->queued) {
+            err = 6;
+            break;
+        }
+        if (mask & (1u << slot)) {
+            err = 7; /* duplikat */
+            break;
+        }
+        mask |= 1u << slot;
+    }
+
+    for (int i = 0; i < WOS_TASK_MAX && err == 0; i++) {
+        const task_slot_t *t = &g_tasks[i];
+
+        switch (t->state) {
+        case WOS_TASK_UNUSED:
+            if (t->queued)
+                err = 8;
+            else if (t->stack_alloc != 0)
+                err = 9; /* slot kosong tidak boleh punya stack */
+            break;
+        case WOS_TASK_READY:
+            if (!t->queued)
+                err = 10;
+            else if (t->stack_alloc == 0 || t->stack_top <= t->stack_alloc)
+                err = 11;
+            else if (t->stack_size < WOS_TASK_STACK_MIN ||
+                     t->stack_size > WOS_TASK_STACK_MAX)
+                err = 12;
+            break;
+        case WOS_TASK_RUNNING:
+            if (t->queued)
+                err = 13; /* task berjalan tidak boleh antre */
+            break;
+        case WOS_TASK_TERMINATED:
+            if (t->queued)
+                err = 14; /* task selesai tidak boleh antre */
+            break;
+        default:
+            err = 15; /* BLOCKED reserved, belum boleh dipakai */
+            break;
+        }
+    }
+
+    TASK_RESTORE(flags);
+    return err;
 }
 
 void task_get_stats(wos_task_stats_t *out)
@@ -752,10 +834,14 @@ int task_run_once(wos_task_id_t id)
 
     uint64_t flags = TASK_SAVE();
     task_slot_t *t = slot_by_id(id);
-    if (t == 0 || t->state != WOS_TASK_READY) {
+    if (t == 0 ||
+        (t->state != WOS_TASK_READY && t->state != WOS_TASK_RUNNING)) {
         TASK_RESTORE(flags);
         return 0;
     }
+    /* rq_pop() sudah menandai RUNNING; jalur langsung (self-test) menandai di
+     * sini. Task yang sudah RUNNING tidak dijalankan dua kali karena
+     * g_in_task menjaga satu eksekusi pada satu waktu. */
     t->state = WOS_TASK_RUNNING;
     g_in_task = 1;
     TASK_RESTORE(flags);
@@ -975,7 +1061,8 @@ int task_test_begin_run(wos_task_id_t id)
 {
     uint64_t flags = TASK_SAVE();
     task_slot_t *t = slot_by_id(id);
-    if (t == 0 || t->state != WOS_TASK_READY) {
+    if (t == 0 ||
+        (t->state != WOS_TASK_READY && t->state != WOS_TASK_RUNNING)) {
         TASK_RESTORE(flags);
         return 0;
     }
