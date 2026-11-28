@@ -1876,12 +1876,12 @@ dan antre), lalu dilanjutkan dispatcher tepat setelah yield sampai
 | F07 dispatch normal | PASS | `test_dispatch_path`; demo A1 B1 C1 A2 B2 C2 A3 B3 C3 |
 | F08 slot reuse | PASS | ID baru berbeda; `task_get_info(id lama)` = 0 |
 
-## N7.6c.2 — guard callback work queue
+## N7.6c.2 — guard callback work queue (diperluas di N7.6c.2.1)
 
 ### Unit test host
 
 ```
-ok  49 lulus, 0 gagal (guard callback)
+ok  84 lulus, 0 gagal (guard callback)
 ```
 
 Test ini me-link `task.c` + `kwork.c` sekaligus, jadi `kwork_in_callback()`
@@ -1895,6 +1895,24 @@ yang diuji adalah implementasi sebenarnya dan callback dijalankan oleh
 | G02/G03 run_once ditolak | `task_run_once(id)` dari callback = 0; task tetap READY dan tetap antre |
 | G04 create diizinkan | callback membuat task; task masuk queue dan dijalankan dispatch normal |
 | G05 callback biasa | dua callback tanpa operasi task tetap berjalan normal |
+| G06/G07 reap ditolak (N7.6c.2.1) | `task_reap()` dari callback = 0; `reaped`, `stack_bytes`, `used`, dan jumlah alokasi heap hidup tidak berubah; slot tetap TERMINATED dengan `stack_alloc`/`stack_top`/`stack_size`/`canary`/context identik; setelah callback `task_reap()` = 1 lalu 0 |
+
+Kontrak yang ditegakkan (bukan konvensi):
+
+| Operasi | Dari callback |
+|---|---|
+| `task_create()` | boleh |
+| `task_dispatch()` | ditolak |
+| `task_run_once()` | ditolak |
+| `task_yield()` | ditolak |
+| `task_exit()` | panic |
+| `task_reap()` | ditolak |
+
+### Sensitivitas test
+
+Build pembanding tanpa guard pada `task_reap()` menghasilkan **12 kegagalan**
+(`reap_ret = 1`, `stack_bytes` 0x4010 → 0, `live` 1 → 0, slot kembali UNUSED),
+jadi test G06/G07 benar-benar menguji guard dan bukan sekadar jalur kebetulan.
 
 ### Perubahan perilaku
 
@@ -1902,7 +1920,7 @@ yang diuji adalah implementasi sebenarnya dan callback dijalankan oleh
 supaya guard dapat diuji; ia hanya memanggil `task_run_once()` yang tetap
 build-specific.
 
-## Keterbatasan yang diketahui (status N1–N7.6c.2)
+## Keterbatasan yang diketahui (status N1–N7.6c.2.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

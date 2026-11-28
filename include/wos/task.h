@@ -283,6 +283,9 @@ void task_exit(void) __attribute__((noreturn));
  * Reclamation dari bootstrap context: membebaskan stack task TERMINATED,
  * memvalidasi canary, dan mengembalikan slot ke UNUSED (generation tetap).
  * Mengembalikan jumlah stack yang dibebaskan. Aman dipanggil berulang.
+ *
+ * Ditolak (mengembalikan 0, tanpa menyentuh slot/stack/heap) bila dipanggil
+ * dari ISR, dari task yang sedang berjalan, atau dari callback work queue.
  */
 int task_reap(void);
 

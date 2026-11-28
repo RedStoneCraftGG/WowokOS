@@ -654,6 +654,11 @@ int task_reap(void)
     /* Hanya bootstrap: saat sebuah task berjalan, stack-nya masih dipakai. */
     if (task_current_id() != 0)
         return 0;
+    /* Callback work queue bukan bootstrap: tolak sebelum slot, metadata, atau
+     * stack disentuh. Tanpa guard ini callback bisa membebaskan stack task
+     * TERMINATED yang belum tentu sudah ditinggalkan CPU. */
+    if (kwork_in_callback())
+        return 0;
 
     uint8_t *to_free[WOS_TASK_MAX];
     int nfree = 0;

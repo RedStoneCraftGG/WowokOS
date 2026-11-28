@@ -130,10 +130,20 @@ typedef struct {
     int saw_in_callback;
     int dispatch_ret;
     int run_once_ret;
+    int reap_ret;
     uint32_t ready_before;
     uint32_t ready_after;
     uint64_t switches_before;
     uint64_t switches_after;
+    uint64_t reaped_before;
+    uint64_t reaped_after;
+    uint64_t stack_bytes_before;
+    uint64_t stack_bytes_after;
+    uint32_t used_before;
+    uint32_t used_after;
+    uint32_t live_before;
+    uint32_t live_after;
+    wos_task_info_t info_before;
     wos_task_id_t created;
     int plain_calls;
 } guard_probe_t;
@@ -309,6 +319,97 @@ static void test_plain_callback(void)
     CHECK_EQ(kwork_pending(), 0);
 }
 
+static wos_task_id_t g_reap_target;
+
+static void reap_callback(void *ctx)
+{
+    guard_probe_t *p = (guard_probe_t *)ctx;
+
+    p->saw_in_callback = kwork_in_callback();
+
+    wos_task_stats_t before;
+    task_get_stats(&before);
+    p->reaped_before = before.reaped;
+    p->stack_bytes_before = before.stack_bytes;
+    p->used_before = before.used;
+    p->ready_before = before.queued;
+    p->live_before = g_live; /* alokasi heap yang masih hidup */
+    (void)task_get_info(g_reap_target, &p->info_before);
+
+    p->reap_ret = task_reap();
+
+    wos_task_stats_t after;
+    task_get_stats(&after);
+    p->reaped_after = after.reaped;
+    p->stack_bytes_after = after.stack_bytes;
+    p->used_after = after.used;
+    p->ready_after = after.queued;
+    p->live_after = g_live;
+}
+
+static void test_reap_rejected(void)
+{
+    printf("[G06/G07 reap ditolak dari callback]\n");
+    env_reset();
+
+    /* Satu task TERMINATED di luar ready queue, siap direclaim. */
+    wos_task_id_t a = task_create("guard-c", entry_noop, 0, 0);
+    CHECK(a != 0);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+
+    wos_task_stats_t s0;
+    task_get_stats(&s0);
+    CHECK_EQ(s0.used, 1);
+    CHECK_EQ(s0.terminated, 1);
+    CHECK_EQ(s0.queued, 0);
+    CHECK(s0.stack_bytes > 0); /* stack belum dibebaskan */
+
+    g_reap_target = a;
+    memset(&g_probe, 0, sizeof(g_probe));
+    CHECK_EQ(kwork_schedule(reap_callback, &g_probe), 1);
+    CHECK_EQ(kwork_run(1), 1);
+
+    CHECK_EQ(g_probe.saw_in_callback, 1);
+    CHECK_EQ(g_probe.reap_ret, 0); /* ditolak sebelum menyentuh apa pun */
+
+    /* Tidak ada stack yang dibebaskan, tidak ada heap yang dilepas. */
+    CHECK_EQ(g_probe.reaped_before, g_probe.reaped_after);
+    CHECK_EQ(g_probe.stack_bytes_before, g_probe.stack_bytes_after);
+    CHECK_EQ(g_probe.live_before, g_probe.live_after);
+    CHECK(g_probe.stack_bytes_after > 0);
+
+    /* Slot tetap terpakai dan tidak kembali UNUSED. */
+    CHECK_EQ(g_probe.used_before, g_probe.used_after);
+    CHECK_EQ(g_probe.ready_before, g_probe.ready_after);
+    task_get_stats(&s0);
+    CHECK_EQ(s0.used, 1);
+    CHECK_EQ(s0.terminated, 1);
+    CHECK_EQ(s0.reaped, 0);
+
+    /* Metadata task tidak berubah. */
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_TERMINATED);
+    CHECK_EQ(info.id, g_probe.info_before.id);
+    CHECK_EQ(info.stack_alloc, g_probe.info_before.stack_alloc);
+    CHECK_EQ(info.stack_top, g_probe.info_before.stack_top);
+    CHECK_EQ(info.stack_size, g_probe.info_before.stack_size);
+    CHECK_EQ(info.canary, g_probe.info_before.canary);
+    CHECK(memcmp(&info.context, &g_probe.info_before.context,
+                 sizeof(info.context)) == 0);
+    CHECK_EQ(kwork_in_callback(), 0);
+
+    /* Di luar callback reclamation berjalan seperti biasa. */
+    CHECK_EQ(task_reap(), 1);
+    task_get_stats(&s0);
+    CHECK_EQ(s0.used, 0);
+    CHECK_EQ(s0.stack_bytes, 0);
+    CHECK_EQ(s0.reaped, 1);
+    CHECK_EQ(task_get_info(a, &info), 0); /* ID lama tidak valid */
+    CHECK_EQ(task_reap(), 0);             /* tidak ada double free */
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -319,6 +420,7 @@ int main(void)
     test_run_once_guard();
     test_create_allowed();
     test_plain_callback();
+    test_reap_rejected();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -1485,7 +1485,7 @@ kontraknya dibatasi dan sekarang ditegakkan, bukan hanya didokumentasikan.
 | `task_run_once()` | ditolak | idem, termasuk melewati ready queue |
 | `task_yield()` | ditolak | `g_in_task == 0`, callback bukan task |
 | `task_exit()` | panic | `task_current_id() == 0`, bukan task RUNNING |
-| `task_reap()` | tidak ditegakkan khusus | saat callback berjalan tidak ada task TERMINATED (dispatch sudah mereapnya di jalur exit), jadi pemanggilan tidak berefek |
+| `task_reap()` | ditolak | callback bukan bootstrap; stack task TERMINATED tidak boleh dibebaskan dari sini |
 
 Penegakannya:
 
@@ -1493,15 +1493,17 @@ Penegakannya:
 /* kwork.c */
 int kwork_in_callback(void) { return g_worker_active ? 1 : 0; }
 
-/* task.c — task_dispatch() dan task_run_once() */
+/* task.c — task_dispatch(), task_run_once(), dan task_reap() */
 if (kwork_in_callback())
     return 0;
 ```
 
-Guard diperiksa **sebelum** dequeue, perubahan state, atau context switch,
-sehingga penolakan tidak meninggalkan efek samping apa pun. Setelah
-`kwork_run()` selesai, accessor kembali 0 dan dispatch normal bekerja seperti
-biasa.
+Guard diperiksa **sebelum** dequeue, perubahan state, perubahan metadata slot,
+atau context switch, sehingga penolakan tidak meninggalkan efek samping apa
+pun — termasuk pada `task_reap()`: tidak ada slot yang di-`memset`, tidak ada
+`g_reaped`/`g_stack_bytes` yang bergerak, dan tidak ada `kfree()`. Setelah
+`kwork_run()` selesai, accessor kembali 0 dan dispatch serta reclamation normal
+bekerja seperti biasa.
 
 Kepemilikan tetap: shell/input, work queue, dispatch, reclamation, dan
 idle/HLT semuanya dijalankan bootstrap.
