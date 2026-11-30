@@ -1920,7 +1920,64 @@ jadi test G06/G07 benar-benar menguji guard dan bukan sekadar jalur kebetulan.
 supaya guard dapat diuji; ia hanya memanggil `task_run_once()` yang tetap
 build-specific.
 
-## Keterbatasan yang diketahui (status N1–N7.6c.2.1)
+## N7.6c.3 — integrasi deferred work → task
+
+### Unit test host
+
+```
+ok  150 lulus, 0 gagal (deferred work -> task)
+```
+
+`tests/test_kwork_task.c` me-link `task.c` + `kwork.c`, jadi callback dijalankan
+oleh `kwork_run()` yang sebenarnya. Host tidak menjalankan assembly, sehingga
+entry task tidak dieksekusi: yang diuji adalah bookkeeping scheduler. Urutan
+eksekusi nyata dibuktikan di QEMU.
+
+| Uji | Isi |
+|---|---|
+| I01 callback membuat task | `kwork_schedule()` + `kwork_run(1)`; `kwork_in_callback() == 1` di dalam, task READY dan antre, `entry_calls == 0`; setelah callback accessor 0 dan queue kerja kosong |
+| I02 dispatch bootstrap | callback sudah selesai sebelum `task_dispatch()`; task menjadi RUNNING, queue 0; setelah exit + reap: `used`/`queued`/`stack_bytes` 0, `reaped` 1, heap live 0, invariant 0 |
+| I03 dua task, FIFO + yield | dua task dari satu callback; A yield kembali ke belakang queue sehingga B dijalankan lebih dulu; keduanya exit dan direap, queue kosong |
+| I04 8 siklus berulang | `created == reaped == 8`, `stack_bytes` 0, heap live 0, invariant 0 — tidak ada kebocoran |
+| I05 tidak ada task aktif di callback | setelah `kwork_run(8)`: `task_current_id() == 0`, `running == 0`, `ready == 2` |
+
+### Bukti runtime QEMU
+
+```
+[kwork] deferred: callback mulai
+[kwork] deferred: callback selesai, 2 task READY
+[task] D1
+[task] E1
+[task] D2
+[task] E2
+```
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `def_callback_in_callback` | 1 | callback benar-benar di dalam worker |
+| `def_callback_after_in_callback` | 0 | konteks worker dilepas setelah callback |
+| `def_callback_ready_at_end` | 2 | dua task READY saat callback selesai |
+| `def_callback_ran_at_end` | 0 | tidak ada task dieksekusi di dalam callback |
+| `def_ran_before_callback_done` | 0 | dispatch tidak pernah berjalan sebelum callback selesai |
+| `def_slices` | 6 | 2 yield + 1 exit per task, satu slice per dispatch |
+| `def_bootstrap_after_dispatch` | 1 | setiap dispatch kembali ke bootstrap (tidak bersarang) |
+| `def_reaped` | 2 | keduanya direap bootstrap |
+| `def_queued_after` / `def_used_after` | 0 / 0 | ready queue kosong, slot kembali UNUSED |
+| `def_stack_bytes_after` | 0 | tidak ada stack tertahan |
+| `def_invariants` | 0 | lifecycle + queue konsisten |
+| `def_heap_before` / `def_heap_peak` / `def_heap_after` | 0 / 0x2020 / 0 | 2 × 4112 byte saat callback, 0 setelah reclamation |
+
+CI juga memeriksa urutan baris: `[kwork] deferred: callback selesai` harus
+berada sebelum `[task] D1`.
+
+Demo dijalankan **setelah** dump boot, sehingga snapshot N7.5f
+(`kwork_executed = 0`, `task_created = 9`) tetap sah pada titik cetaknya.
+
+### Total host test
+
+18 suite, 7752 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.6c.3)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

@@ -168,6 +168,13 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_guard.exe"
 
+    echo "== unit test host (integrasi deferred work -> task) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_kwork_task.exe" \
+          "$ROOT/tests/test_kwork_task.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_kwork_task.exe"
+
     echo "== unit test host (loop idle) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_idle.exe" \
           "$ROOT/tests/test_idle.c" \

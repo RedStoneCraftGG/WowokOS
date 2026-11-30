@@ -128,6 +128,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task.log") (model task)"
     || { cat "$CI/test-task-guard.log"; fail "unit test guard callback gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task-guard.log") (guard callback)"
 
+"$ROOT/build/test_kwork_task.exe" > "$CI/test-kwork-task.log" 2>&1 \
+    || { cat "$CI/test-kwork-task.log"; fail "unit test integrasi deferred work -> task gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kwork-task.log") (deferred work -> task)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -358,6 +362,38 @@ expected='[task] A1|[task] B1|[task] C1|[task] A2|[task] B2|[task] C2|[task] A3|
 [ "$seq" = "$expected" ] || fail "urutan round-robin salah: $seq"
 ok "scheduler: 3 task bergantian A1 B1 C1 A2 B2 C2 A3 B3 C3, 9 yield, semua di-reap"
 
+# N7.6c.3: deferred work -> task lewat jalur nyata (kwork_schedule -> callback
+# -> task_create -> dispatch bootstrap -> yield/exit -> reap).
+grep -q "def_ok = 1" "$NORM" || fail "integrasi deferred work -> task gagal"
+grep -q "def_callback_ran = 1" "$NORM" || fail "callback deferred tidak dijalankan worker"
+grep -q "def_callback_in_callback = 1" "$NORM" || fail "callback tidak melihat dirinya di worker"
+grep -q "def_callback_after_in_callback = 0" "$NORM" || fail "konteks worker tidak dilepas setelah callback"
+grep -q "def_callback_run_ret = 1" "$NORM" || fail "kwork_run tidak mengeksekusi tepat satu callback"
+grep -q "def_callback_created = 1" "$NORM" || fail "task_create dari callback gagal"
+grep -q "def_callback_ready_at_end = 2" "$NORM" || fail "task tidak READY saat callback selesai"
+grep -q "def_callback_ran_at_end = 0" "$NORM" || fail "task dieksekusi di dalam callback"
+grep -q "def_ran_before_callback_done = 0" "$NORM" || fail "dispatch berjalan sebelum callback selesai"
+grep -q "def_task_ran_d = 2" "$NORM" || fail "task D tidak berjalan 2 iterasi"
+grep -q "def_task_ran_e = 2" "$NORM" || fail "task E tidak berjalan 2 iterasi"
+grep -q "def_task_ran_in_task_ctx = 1" "$NORM" || fail "task tidak berjalan di konteks task"
+grep -q "def_slices = 6" "$NORM" || fail "jumlah slice deferred bukan 6"
+grep -q "def_bootstrap_after_dispatch = 1" "$NORM" || fail "dispatch bersarang / tidak kembali ke bootstrap"
+grep -q "def_reaped = 2" "$NORM" || fail "reclamation task deferred tidak berjalan dua kali"
+grep -q "def_queued_after = 0" "$NORM" || fail "ready queue tidak kosong setelah task deferred"
+grep -q "def_used_after = 0" "$NORM" || fail "slot task deferred tidak kembali UNUSED"
+grep -q "def_stack_bytes_after = 0" "$NORM" || fail "stack task deferred tidak dibebaskan"
+grep -q "def_invariants = 0" "$NORM" || fail "invariant dilanggar setelah task deferred"
+grep -q "def_heap_same = 1" "$NORM" || fail "heap tidak kembali ke baseline (bocor)"
+grep -q "def_heap_peak = 0x0000000000002020" "$NORM" || fail "puncak heap bukan 2 x 4112 byte"
+
+# Urutan nyata: callback selesai dulu, baru task pertama berjalan.
+l_defcb=$(line_of '\[kwork\] deferred: callback selesai' "$NORM")
+l_deft=$(line_of '\[task\] D1' "$NORM")
+[ -n "$l_defcb" ] && [ -n "$l_deft" ] || fail "penanda deferred tidak lengkap"
+[ "$l_defcb" -lt "$l_deft" ] \
+    || fail "task berjalan sebelum callback selesai (baris $l_defcb vs $l_deft)"
+ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
+
 
 l_valid=$(line_of "BootInfo tervalidasi" "$NORM")
 l_hh=$(line_of "kernel_entry_runtime = 0xffffffff8" "$NORM")
@@ -521,6 +557,8 @@ grep -q "idle_can_hlt = 0" "$CNORM" || fail "tcal: idle mengizinkan HLT tanpa su
 grep -q "idle_timer_running = 0" "$CNORM" || fail "tcal: timer dilaporkan berjalan"
 grep -q "task_selftest_ran = 0" "$CNORM" || fail "tcal: uji task berjalan tanpa IF=1"
 grep -q "task_demo_ok = 0" "$CNORM" || fail "tcal: demo scheduler berjalan tanpa IF=1"
+grep -q "def_callback_ran = 0" "$CNORM" || fail "tcal: callback deferred berjalan tanpa IF=1"
+grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"
 grep -q '^BOOTOK$' "$CNORM" || fail "tcal: BOOTOK tidak muncul"

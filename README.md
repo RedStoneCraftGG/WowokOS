@@ -1508,6 +1508,56 @@ bekerja seperti biasa.
 Kepemilikan tetap: shell/input, work queue, dispatch, reclamation, dan
 idle/HLT semuanya dijalankan bootstrap.
 
+## N7.6c.3: deferred work → task
+
+Integrasi ini tidak menambah scheduler kedua. Yang dipakai adalah jalur yang
+sudah ada, dan pembagian perannya tetap:
+
+```
+kwork_schedule()            produsen (boleh ISR / konteks kernel)
+      ↓  entri FIFO statis
+kwork_run()                 worker: konteks normal, tanpa lock, IF=1
+      ↓  callback
+task_create()               satu-satunya operasi task yang diizinkan
+      ↓  READY + antre
+task_dispatch()             bootstrap, satu slice per panggilan
+      ↓
+task_yield() / task_exit()  lifecycle scheduler yang sudah ada
+      ↓
+task_reap()                 bootstrap, setelah task berakhir
+```
+
+Aturannya:
+
+- Callback **boleh** `task_create()`; task baru masuk ready queue normal.
+- Callback **tidak** menjalankan task: `task_dispatch()`, `task_run_once()`,
+  `task_yield()`, `task_exit()`, dan `task_reap()` ditolak oleh implementasi
+  (N7.6c.2/N7.6c.2.1), bukan hanya oleh konvensi.
+- Bootstrap tetap pemilik dispatch dan reclamation.
+- Satu iterasi main loop tetap menjalankan **maksimal satu** task slice
+  (`if (!task_dispatch())`), jadi callback tidak pernah menambah slice.
+
+Bukti runtime (`task_demo_deferred()` di `main.c`, dijalankan setelah dump boot
+supaya snapshot "belum ada callback sebelum loop utama" tetap sah):
+
+```
+[kwork] deferred: callback mulai
+[kwork] deferred: callback selesai, 2 task READY
+[task] D1
+[task] E1
+[task] D2
+[task] E2
+```
+
+Callback selesai lebih dulu — dua task masih READY dan `def_callback_ran_at_end = 0`.
+Setelah itu bootstrap menjalankan 6 slice (D/E masing-masing 2 yield + 1 exit),
+lalu `def_reaped = 2`, `def_queued_after = 0`, `def_used_after = 0`,
+`def_stack_bytes_after = 0`, `def_invariants = 0`.
+
+Heap diukur di tiga titik: `def_heap_before` (0), `def_heap_peak` (0x2020 =
+2 × 4112 byte stack saat callback berjalan), dan `def_heap_after` (0). Jadi
+reclamation benar-benar mengembalikan seluruh alokasi stack.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

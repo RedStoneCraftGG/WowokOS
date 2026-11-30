@@ -370,6 +370,197 @@ static void task_demo(void)
                     : 0;
 }
 
+/* --- N7.6c.3: deferred work -> task --- */
+
+typedef struct {
+    char label;
+    int iterations;
+    int ran;
+} def_task_ctx_t;
+
+static def_task_ctx_t g_def_d = { 'D', 2, 0 };
+static def_task_ctx_t g_def_e = { 'E', 2, 0 };
+
+static int g_def_cb_ran;
+static int g_def_cb_in_callback;
+static int g_def_cb_after_in_callback;
+static int g_def_cb_run_ret;
+static int g_def_cb_created;
+static int g_def_cb_ready_at_end;
+static int g_def_cb_ran_at_end;
+static int g_def_cb_finished;
+static int g_def_ran_before_cb_done;
+static int g_def_slices;
+static int g_def_bootstrap_after;
+static int g_def_ran_in_task_ctx;
+static int g_def_reaped;
+static uint32_t g_def_queued_after;
+static uint32_t g_def_used_after;
+static uint64_t g_def_stack_after;
+static int g_def_invariants;
+static uint64_t g_def_heap_before;
+static uint64_t g_def_heap_peak;
+static uint64_t g_def_heap_after;
+static int g_def_heap_same;
+static int g_def_ok;
+
+static void def_task_entry(void *arg)
+{
+    def_task_ctx_t *c = (def_task_ctx_t *)arg;
+
+    /* Task benar-benar berjalan di konteks task, bukan di callback. */
+    if (task_current_id() != 0)
+        g_def_ran_in_task_ctx = 1;
+
+    for (int i = 0; i < c->iterations; i++) {
+        kputs("[task] ");
+        kputc(c->label);
+        kputdec((uint64_t)(i + 1));
+        kputs("\n");
+        c->ran++;
+        (void)task_yield();
+    }
+}
+
+/*
+ * Callback deferred: satu-satunya operasi scheduler yang diizinkan adalah
+ * task_create(). Tidak ada dispatch/run_once/yield/exit/reap di sini — task
+ * yang dibuat tetap READY sampai bootstrap mengambilnya.
+ */
+static void def_work_callback(void *ctx)
+{
+    (void)ctx;
+
+    g_def_cb_ran = 1;
+    g_def_cb_in_callback = kwork_in_callback();
+    kputs("[kwork] deferred: callback mulai\n");
+
+    wos_task_id_t d = task_create("def-d", def_task_entry, &g_def_d,
+                                  WOS_TASK_STACK_MIN);
+    wos_task_id_t e = task_create("def-e", def_task_entry, &g_def_e,
+                                  WOS_TASK_STACK_MIN);
+    g_def_cb_created = (d != 0 && e != 0) ? 1 : 0;
+
+    /* Bukti stack task benar-benar teralokasi saat callback berjalan; nilai
+     * ini dibandingkan dengan heap setelah reclamation. */
+    {
+        uint64_t free_bytes = 0;
+        uint64_t blocks = 0;
+        if (kheap_ready())
+            (void)heap_check(kheap(), &g_def_heap_peak, &free_bytes, &blocks);
+    }
+
+    /* Bukti tidak ada eksekusi di dalam callback: keduanya masih READY dan
+     * belum satu slice pun berjalan. */
+    g_def_cb_ready_at_end = (int)task_ready_count();
+    g_def_cb_ran_at_end = g_def_d.ran + g_def_e.ran;
+
+    kputs("[kwork] deferred: callback selesai, 2 task READY\n");
+    g_def_cb_finished = 1;
+}
+
+static void dump_deferred(void)
+{
+    kputs("\n-- deferred work -> task --\n");
+    kprintf_kv("def_callback_ran", g_def_cb_ran);
+    kprintf_kv("def_callback_in_callback", g_def_cb_in_callback);
+    kprintf_kv("def_callback_after_in_callback", g_def_cb_after_in_callback);
+    kprintf_kv("def_callback_run_ret", g_def_cb_run_ret);
+    kprintf_kv("def_callback_created", g_def_cb_created);
+    kprintf_kv("def_callback_ready_at_end", g_def_cb_ready_at_end);
+    kprintf_kv("def_callback_ran_at_end", g_def_cb_ran_at_end);
+    kprintf_kv("def_callback_finished", g_def_cb_finished);
+    kprintf_kv("def_ran_before_callback_done", g_def_ran_before_cb_done);
+    kprintf_kv("def_task_ran_d", g_def_d.ran);
+    kprintf_kv("def_task_ran_e", g_def_e.ran);
+    kprintf_kv("def_task_ran_in_task_ctx", g_def_ran_in_task_ctx);
+    kprintf_kv("def_slices", g_def_slices);
+    kprintf_kv("def_bootstrap_after_dispatch", g_def_bootstrap_after);
+    kprintf_kv("def_reaped", g_def_reaped);
+    kprintf_kv("def_queued_after", g_def_queued_after);
+    kprintf_kv("def_used_after", g_def_used_after);
+    kprintf_kv("def_stack_bytes_after", g_def_stack_after);
+    kprintf_kv("def_invariants", g_def_invariants);
+    kprintf_kh("def_heap_before", g_def_heap_before);
+    kprintf_kh("def_heap_peak", g_def_heap_peak);
+    kprintf_kh("def_heap_after", g_def_heap_after);
+    kprintf_kv("def_heap_same", g_def_heap_same);
+    kprintf_kv("def_ok", g_def_ok);
+}
+
+/*
+ * Demonstrasi jalur nyata: kwork_schedule() -> callback -> task_create() ->
+ * bootstrap task_dispatch() -> yield/exit -> reap. Dijalankan setelah dump
+ * boot supaya snapshot N7.5f ("belum ada callback sebelum loop utama") tetap
+ * sah pada titik cetaknya.
+ */
+static void task_demo_deferred(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_def_ok = 0;
+        return;
+    }
+
+    uint64_t free_bytes = 0;
+    uint64_t blocks = 0;
+    if (kheap_ready())
+        (void)heap_check(kheap(), &g_def_heap_before, &free_bytes, &blocks);
+
+    wos_task_stats_t before;
+    task_get_stats(&before);
+
+    if (!kwork_schedule(def_work_callback, 0)) {
+        g_def_ok = 0;
+        return;
+    }
+
+    /* Worker menjalankan callback di konteks normal; tidak ada task yang
+     * dijalankan di dalamnya. */
+    g_def_cb_run_ret = (int)kwork_run(1);
+    g_def_cb_after_in_callback = kwork_in_callback();
+
+    /* Bootstrap pemilik dispatch: satu slice per panggilan. Bila dispatch
+     * kembali dengan task aktif, berarti ada dispatch bersarang. */
+    int slices = 0;
+    int boot_ok = 1;
+    while (task_dispatch() && slices < 64) {
+        slices++;
+        if (task_current_id() != 0)
+            boot_ok = 0;
+        if (!g_def_cb_finished)
+            g_def_ran_before_cb_done = 1;
+    }
+
+    wos_task_stats_t after;
+    task_get_stats(&after);
+    g_def_slices = slices;
+    g_def_bootstrap_after = boot_ok;
+    g_def_reaped = (int)(after.reaped - before.reaped);
+    g_def_queued_after = after.queued;
+    g_def_used_after = after.used;
+    g_def_stack_after = after.stack_bytes;
+    g_def_invariants = task_check_invariants();
+
+    if (kheap_ready())
+        (void)heap_check(kheap(), &g_def_heap_after, &free_bytes, &blocks);
+    g_def_heap_same = (g_def_heap_before == g_def_heap_after) ? 1 : 0;
+
+    g_def_ok = (g_def_cb_ran == 1 && g_def_cb_in_callback == 1 &&
+                g_def_cb_after_in_callback == 0 && g_def_cb_run_ret == 1 &&
+                g_def_cb_created == 1 && g_def_cb_ready_at_end == 2 &&
+                g_def_cb_ran_at_end == 0 && g_def_cb_finished == 1 &&
+                g_def_ran_before_cb_done == 0 && g_def_d.ran == 2 &&
+                g_def_e.ran == 2 && g_def_ran_in_task_ctx == 1 &&
+                g_def_slices == 6 && g_def_bootstrap_after == 1 &&
+                g_def_reaped == 2 && g_def_queued_after == 0 &&
+                g_def_used_after == 0 && g_def_stack_after == 0 &&
+                g_def_invariants == 0 && g_def_heap_same == 1 &&
+                (g_def_heap_peak - g_def_heap_before >=
+                 2ull * (uint64_t)WOS_TASK_STACK_MIN))
+                   ? 1
+                   : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -668,6 +859,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     dump_kwork();
     dump_idle();
     dump_task();
+
+    /* N7.6c.3: deferred work -> task, setelah snapshot boot tercetak. */
+    task_demo_deferred();
+    dump_deferred();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*
