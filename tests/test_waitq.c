@@ -750,6 +750,80 @@ static void test_bounds_unlink(void)
     CHECK_EQ(g_live, 0);
 }
 
+static void test_bounds_zero_indices(void)
+{
+    printf("[W17 head/tail nol dan count tidak konsisten ditolak]\n");
+    env_reset();
+
+    task_test_set_block_stub(1);
+    wos_waitq_t wq = WOS_WAITQ_INIT;
+
+    wos_task_id_t a = begin_task("z-a");
+    CHECK(a != 0);
+    block_current(&wq, 1);
+    wos_task_id_t b = begin_task("z-b");
+    CHECK(b != 0);
+    block_current(&wq, 1);
+    CHECK_EQ(wq.count, 2);
+
+    uint8_t good_head = wq.head;
+    uint8_t good_tail = wq.tail;
+
+    /* Task ketiga tetap RUNNING dan mencoba block pada queue yang rusak. */
+    wos_task_id_t c = begin_task("z-c");
+    CHECK(c != 0);
+
+    /* tail = 0 padahal queue non-kosong: append akan menimpa head. */
+    wq.tail = 0;
+    uint32_t c0 = task_waitq_corruption();
+    EXPECT_CORRUPT((void)task_block_on(&wq));
+    CHECK(task_waitq_corruption() > c0);
+    CHECK_EQ(wq.count, 2);          /* tidak ada mutasi */
+    CHECK_EQ(wq.head, good_head);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING); /* tidak pernah block */
+
+    /* head = 0 padahal queue non-kosong: seluruh rantai tak terjangkau. */
+    wq.tail = good_tail;
+    wq.head = 0;
+    c0 = task_waitq_corruption();
+    EXPECT_CORRUPT((void)task_block_on(&wq));
+    CHECK(task_waitq_corruption() > c0);
+    CHECK_EQ(wq.count, 2);
+    CHECK_EQ(wq.tail, good_tail);
+
+    /* count tidak sama dengan panjang rantai. */
+    wq.head = good_head;
+    wq.count = 3;
+    c0 = task_waitq_corruption();
+    EXPECT_CORRUPT((void)task_block_on(&wq));
+    CHECK(task_waitq_corruption() > c0);
+    CHECK_EQ(wq.count, 3); /* nilai rusak tidak diubah oleh append */
+
+    /* Pulihkan: queue harus kembali sehat dan dapat dipakai. */
+    wq.count = 2;
+    CHECK_EQ(task_check_invariants(), 0);
+
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(c), 1);
+    CHECK_EQ(task_reap(), 1);
+
+    CHECK_EQ(task_wake_all(&wq), 2);
+    CHECK_EQ(wq.count, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    while (task_dispatch()) {
+        wos_task_id_t id = task_current_id();
+        task_test_end_run();
+        cleanup_task(id);
+    }
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(g_live, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -770,6 +844,7 @@ int main(void)
     test_corruption_chain();
     test_bounds_append();
     test_bounds_unlink();
+    test_bounds_zero_indices();
     test_no_leak();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

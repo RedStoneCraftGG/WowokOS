@@ -877,6 +877,7 @@ static uint32_t wq_walk(const wos_waitq_t *wq)
     uint32_t seen = 0;
     uint32_t len = 0;
     uint8_t cur = wq->head;
+    uint8_t last = 0;
 
     while (cur != 0) {
         if (cur > WOS_TASK_MAX)
@@ -892,6 +893,7 @@ static uint32_t wq_walk(const wos_waitq_t *wq)
             t->wq_serial != wq->serial)
             wq_corrupt("waiter tidak konsisten");
 
+        last = cur;
         cur = t->wq_next;
         len++;
         if (len > WOS_TASK_MAX)
@@ -902,6 +904,10 @@ static uint32_t wq_walk(const wos_waitq_t *wq)
         wq_corrupt("count tidak sama dengan panjang rantai");
     if (len == 0 && (wq->tail != 0))
         wq_corrupt("tail tidak konsisten saat kosong");
+    /* tail wajib menunjuk waiter terakhir; kalau tidak, append berikutnya akan
+     * menautkan dari elemen yang salah dan meninggalkan waiter yatim. */
+    if (len != 0 && last != wq->tail)
+        wq_corrupt("tail tidak menunjuk waiter terakhir");
     return len;
 }
 
@@ -984,6 +990,19 @@ static int wq_append_locked(task_slot_t *t, wos_waitq_t *wq)
         wq_corrupt("tail wait queue di luar rentang");
     if (wq->head > WOS_TASK_MAX)
         wq_corrupt("head wait queue di luar rentang");
+    /* Indeks nol hanya sah untuk queue kosong. tail == 0 dengan waiter aktif
+     * akan membuat append menimpa head dan meninggalkan waiter yatim; head == 0
+     * dengan waiter aktif membuat seluruh rantai tak terjangkau. */
+    if (wq->count == 0) {
+        if (wq->head != 0 || wq->tail != 0)
+            wq_corrupt("queue kosong dengan indeks tidak nol");
+    } else if (wq->head == 0 || wq->tail == 0) {
+        wq_corrupt("waiter aktif dengan head/tail nol");
+    }
+    /* Struktur penuh divalidasi sebelum entri baru ditautkan: panjang rantai
+     * == count, tanpa duplikat, identitas waiter cocok, dan tail menunjuk
+     * waiter terakhir. */
+    (void)wq_walk(wq);
     if (t->wq != 0)
         wq_corrupt("task sudah berada di wait queue");
 

@@ -1720,6 +1720,13 @@ wajib di-zero-initialize lalu `wos_waitq_init()`.
 Kegagalan `rq_push` dianggap korupsi (panic), bukan rollback yang mengubah
 FIFO. Wake ganda adalah no-op.
 
+Sebelum menautkan waiter baru, `wq_append_locked()` memvalidasi `head`/`tail`
+terhadap `WOS_TASK_MAX`, menolak indeks nol pada queue non-kosong, lalu
+memeriksa seluruh rantai (panjang == `count`, tanpa duplikat, identitas waiter
+cocok, `tail` menunjuk waiter terakhir). Struktur yang tidak konsisten berhenti
+di panic sebelum ada mutasi — bukan menimpa `head` dan meninggalkan waiter
+yatim.
+
 Invariant baru: 16 waiter valid, 17 BLOCKED ⟺ punya wait queue (dan tidak
 antre), 18 `count` == panjang rantai, 19 tanpa duplikat, 20 `wq_next`/`magic`
 sah.
