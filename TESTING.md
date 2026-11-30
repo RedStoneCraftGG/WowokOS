@@ -1975,9 +1975,49 @@ Demo dijalankan **setelah** dump boot, sehingga snapshot N7.5f
 
 ### Total host test
 
-18 suite, 7752 assertion, 0 gagal.
+19 suite, 7839 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.6c.3)
+## N7.6c.4 — antrean input untuk task
+
+### Unit test host
+
+```
+ok  87 lulus, 0 gagal (antrean input task)
+```
+
+`tests/test_task_input.c` me-link `task.c` + `kwork.c`; antrean tap milik
+subsistem task diuji langsung, tanpa shell.
+
+| Uji | Isi |
+|---|---|
+| P01 polling kosong | `task_poll_input()` = 0 tanpa blocking dan tanpa menulis `out` |
+| P02 data event | FIFO; `key`, `ch`, `mods`, `pressed` benar untuk make, break, dan shift |
+| P03 tolak dari ISR | `g_in_isr = 1` → 0, `pending` dan `delivered` tidak berubah |
+| P04 tolak dari bootstrap | tanpa task aktif → 0; `out` NULL → 0 |
+| P05 overflow | 32 event masuk; ke-33 dibuang (`dropped = 1`), FIFO 32 event lama utuh |
+| P06 push dari ISR | produsen menerima event meski dipanggil dari konteks interrupt |
+| P07 lifecycle | task memproses event, yield, dilanjutkan, exit, direap; `stack_bytes` 0, heap 0, invariant 0 |
+| P08 tanpa perebutan | event yang sudah diambil task A tidak dapat diambil task B |
+
+### Bukti runtime QEMU (QMP send-key)
+
+Sesi keyboard yang sama dengan baseline (echo, shift, caps, backspace, tab,
+riwayat, buffer penuh, hist) tetap lulus, ditambah:
+
+| Bukti | Nilai |
+|---|---|
+| Shell tetap berfungsi | `halo dunia`, `AbC`, `CAPS`, `abcyz`, tab → help, riwayat, buffer penuh, hist |
+| Event sampai ke task | 20 event untuk `inputtask` + Enter (make + break) |
+| Data event benar | `#1 key=28 ch=i down=1`, `#2 key=28 ch=. down=0`, `#7 key=40 ch=u down=1` |
+| IRQ1 | 1124 interrupt / 1124 EOI untuk 559 tombol; queue 1120, dibuang 0 |
+| Idle/HLT | 4232 HLT / 4232 wakeup untuk 3557 tick (tidak busy-wait) |
+| Reclamation | pemanggilan kedua: `used=0 stack_bytes=0 reaped 9 -> 10` |
+| Overflow nyata | sesi panjang: `pending=32 dropped=1039`, shell tetap melayani perintah |
+| Fallback polling | sesi `WOS_INPUT_EXPECT=poll` tetap lulus; `inputtask` menolak saat IF=0 |
+
+`ch=.` adalah event break (tombol dilepas).
+
+## Keterbatasan yang diketahui (status N1–N7.6c.4)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

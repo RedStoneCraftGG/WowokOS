@@ -584,6 +584,10 @@ static void dump_task(void)
     kprintf_kv("task_reaped", st.reaped);
     kprintf_kv("task_canary_failures", st.canary_failures);
     kprintf_kv("task_queued", st.queued);
+    kprintf_kv("task_input_capacity", WOS_TASK_INPUT_CAPACITY);
+    kprintf_kv("task_input_pending", task_input_pending());
+    kprintf_kv("task_input_delivered", task_input_delivered());
+    kprintf_kv("task_input_dropped", task_input_dropped());
     kprintf_kv("task_yields", st.yields);
     kprintf_kv("task_current_id", task_current_id());
     kprintf_kv("task_invariants", task_check_invariants());

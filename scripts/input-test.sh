@@ -71,7 +71,7 @@ ok "caps lock menghasilkan CAPS"
 grep -q "^abcyz$" "$NORM" || fail "backspace tidak bekerja"
 ok "backspace (abcX -> abcyz)"
 
-grep -q "perintah: help echo clear cpu mem hist irq work idle version" "$NORM" \
+grep -q "perintah: help echo clear cpu mem hist irq work idle inputtask version" "$NORM" \
     || fail "tab completion tidak menghasilkan help"
 ok "tab completion (he + Tab -> help)"
 
@@ -87,8 +87,7 @@ grep -q "8  hist" "$NORM" || fail "hist tidak menampilkan entri terakhir"
 ok "perintah hist menampilkan riwayat"
 
 EXPECT="${WOS_INPUT_EXPECT:-irq}"
-if [ "$EXPECT" = "irq" ]; then
-    grep -q "input_mode = interrupt" "$NORM" || fail "input bukan mode interrupt"
+if [ "$EXPECT" = "irq" ]; then    grep -q "input_mode = interrupt" "$NORM" || fail "input bukan mode interrupt"
     n_irq=$(sed -n 's/^  input_irq_count = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
     n_eoi=$(sed -n 's/^  input_irq_eoi = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
     [ -n "$n_irq" ] && [ "$n_irq" -gt 0 ] || fail "tidak ada interrupt keyboard"
@@ -150,6 +149,35 @@ if [ "$EXPECT" = "irq" ]; then
     [ "$n_hlt" -ge $((n_tick / 4)) ] || fail "HLT terlalu jarang: $n_hlt untuk $n_tick tick"
     ok "idle: $n_hlt HLT / $n_wake wakeup untuk $n_tick tick (tidak busy-wait)"
 
+    # --- N7.6c.4: task menerima salinan event tanpa mencuri dari shell ------
+    grep -q "\[input-task\] dibuat" "$NORM" || fail "task input tidak dibuat"
+    grep -q "\[input-task\] jalan" "$NORM" || fail "task input tidak berjalan"
+    grep -q "\[input-task\] #1 key=28 ch=i mods=0 down=1" "$NORM" \
+        || fail "event pertama task bukan 'i' (make)"
+    grep -q "\[input-task\] #2 key=28 ch=\. mods=0 down=0" "$NORM" \
+        || fail "event kedua task bukan 'i' (break)"
+    grep -q "\[input-task\] #7 key=40 ch=u mods=0 down=1" "$NORM" \
+        || fail "event ketujuh task bukan 'u' (make)"
+
+    n_ev=$(sed -n 's/^\[input-task\] selesai: \([0-9]*\) event$/\1/p' "$NORM" | head -1)
+    [ -n "$n_ev" ] || fail "ringkasan task input tidak terbaca"
+    { [ "$n_ev" -ge 19 ] && [ "$n_ev" -le 21 ]; } \
+        || fail "jumlah event task input di luar rentang 19..21 ($n_ev)"
+    ok "input-task: $n_ev event diterima task ('inputtask' + Enter, make+break)"
+
+    # Reclamation: pemanggilan kedua melihat used=0, stack 0, reaped bertambah.
+    n_stat=$(grep -c "^\[input-task\] stat " "$NORM")
+    [ "$n_stat" -eq 2 ] || fail "stat task input muncul $n_stat kali, bukan 2"
+    u2=$(sed -n 's/^\[input-task\] stat used=\([0-9]*\) stack_bytes=.*/\1/p' "$NORM" | tail -1)
+    s2=$(sed -n 's/^\[input-task\] stat used=[0-9]* stack_bytes=\([0-9]*\) .*/\1/p' "$NORM" | tail -1)
+    r1=$(sed -n 's/^\[input-task\] stat .* reaped=\([0-9]*\) .*/\1/p' "$NORM" | head -1)
+    r2=$(sed -n 's/^\[input-task\] stat .* reaped=\([0-9]*\) .*/\1/p' "$NORM" | tail -1)
+    [ "$u2" = "0" ] || fail "slot task masih terpakai setelah reap ($u2)"
+    [ "$s2" = "0" ] || fail "stack task masih teralokasi setelah reap ($s2)"
+    [ -n "$r1" ] && [ -n "$r2" ] && [ "$r2" -gt "$r1" ] \
+        || fail "reaped tidak bertambah ($r1 -> $r2)"
+    ok "input-task: setelah task keluar, used=0 stack=0 reaped $r1 -> $r2"
+
     # --- N7.5e.1: skenario injeksi konflik registry -----------------------
     # Yang dibuktikan di sini: penolakan terjadi saat boot, lalu SETELAH itu
     # keyboard masih menghasilkan interrupt nyata (dump `irq` di akhir sesi).
@@ -192,6 +220,10 @@ else
         n_fb=$(sed -n 's/^  idle_poll_fallback_count = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
         [ -n "$n_fb" ] && [ "$n_fb" -gt 0 ] || fail "loop tidak mencatat fallback polling"
         ok "fallback tcal: tanpa HLT, $n_fb iterasi fallback, keyboard tetap berfungsi"
+
+        # N7.6c.4: tanpa IF=1 tidak ada context switch, jadi task input ditolak.
+        grep -q "input-task butuh IF=1" "$NORM" \
+            || fail "input-task tidak menolak saat IF=0"
     fi
 fi
 

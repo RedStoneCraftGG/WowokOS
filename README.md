@@ -1558,6 +1558,78 @@ Heap diukur di tiga titik: `def_heap_before` (0), `def_heap_peak` (0x2020 =
 2 × 4112 byte stack saat callback berjalan), dan `def_heap_after` (0). Jadi
 reclamation benar-benar mengembalikan seluruh alokasi stack.
 
+## N7.6c.4: input event untuk task
+
+Model delivery: **fan-out di sisi produsen**, bukan konsumen.
+
+```
+IRQ1 / input_poll  →  decoder  →  g_queue (input service)
+                                    ├── shell_task() → linein → command   (tetap)
+                                    └── task_input_push() → antrean tap  (salinan)
+                                                              ↓
+                                                    task_poll_input() (dari task)
+```
+
+Alasannya: shell menguras `g_queue` setiap iterasi loop. Kalau task ikut
+membaca queue yang sama, ia akan mencuri event dari shell, dan kalau tap
+dipasang di sisi konsumen, event hanya sampai ke task ketika shell kebetulan
+memintanya. Dengan menyalin di titik produksi, kedua konsumen melihat event
+yang sama, shell tidak berubah sama sekali, dan event tetap tersimpan saat
+tidak ada task yang berjalan.
+
+### API
+
+| Fungsi | Konteks | Kontrak |
+|---|---|---|
+| `task_input_push(const wos_task_input_t *ev)` | ISR atau konteks kernel | menyalin event ke antrean tap; tanpa alokasi, aman dari ISR |
+| `task_poll_input(wos_task_input_t *out)` | **hanya task** | non-blocking; 1 = event diambil, 0 = kosong atau konteks ditolak |
+| `task_input_pending()` / `_delivered()` / `_dropped()` | konteks kernel | snapshot penghitung |
+
+`task_poll_input()` menolak (mengembalikan 0 **tanpa** mengonsumsi event) bila
+dipanggil dari ISR, dari bootstrap (`task_current_id() == 0`), dari callback
+work queue, atau bila `out` NULL.
+
+Event yang disampaikan:
+
+```c
+typedef struct {
+    uint16_t key;    /* WOS_KEY_* */
+    char ch;         /* 0 bila tombol tidak menghasilkan karakter */
+    uint8_t mods;    /* WOS_MOD_* saat event terjadi */
+    uint8_t pressed; /* 1 = make, 0 = break */
+} wos_task_input_t;
+```
+
+### Kapasitas dan overflow
+
+- Kapasitas tetap **32 event**, alokasi statis, FIFO.
+- Penuh → event **baru** dibuang dan dihitung di `task_input_dropped()`; event
+  lama tidak ditimpa. Satu tombol menghasilkan dua event (make + break), jadi
+  32 slot menampung 16 tombol terakhir.
+- Shell tidak terpengaruh overflow ini: antrean shell punya kapasitas dan
+  penghitungnya sendiri (64), dan tetap dilaporkan seperti baseline.
+
+### Hubungan dengan shell
+
+Shell tetap konsumen utama dan tidak berubah: `shell_task()` masih memanggil
+`input_get()` dan `linein_feed()` seperti sebelumnya. Task tidak pernah
+memanggil `input_get()`, jadi tidak ada event yang dicuri. Perintah
+`inputtask` hanya membuat satu task pembaca untuk demonstrasi/diagnostik; task
+itu membaca salinan, mencetak event, lalu keluar dan direap bootstrap.
+
+Contoh keluaran sesi QMP (kernel tanpa hook exit):
+
+```
+[input-task] stat used=0 stack_bytes=0 reaped=9 pending=19 dropped=0
+[input-task] dibuat
+[input-task] #1 key=28 ch=i mods=0 down=1
+[input-task] #2 key=28 ch=. mods=0 down=0
+...
+[input-task] selesai: 20 event
+```
+
+`ch=.` adalah event break (tombol dilepas) yang tidak menghasilkan karakter.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

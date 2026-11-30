@@ -85,6 +85,10 @@ def type_text(q, text, delay):
 
 
 SCENARIO = [
+    # N7.6c.4: task pembaca input. Dijalankan PERTAMA supaya antrean tap masih
+    # utuh (kapasitas 32 event) dan hitungan event deterministik: "inputtask"
+    # 9 tombol + Enter = 10 tombol = 20 event (make + break).
+    ("type", "inputtask"), ("key", "ret"),
     # perintah dasar
     ("type", "echo halo dunia"), ("key", "ret"),
     # shift: A dan C besar
@@ -110,6 +114,9 @@ SCENARIO = [
     # status work queue + bukti handoff ISR -> worker (N7.5f).
     # Dijalankan SEBELUM "irq" supaya seluruh tombol sesi ini ikut terhitung
     # oleh statistik interrupt di bawah.
+    # N7.6c.4: pemanggilan kedua membuktikan task pembaca pertama sudah direap
+    # (stat used=0, stack_bytes=0, reaped bertambah) sebelum task baru dibuat.
+    ("type", "inputtask"), ("key", "ret"),
     ("type", "work"), ("key", "ret"),
     # status idle loop + HLT (N7.6a)
     ("type", "idle"), ("key", "ret"),

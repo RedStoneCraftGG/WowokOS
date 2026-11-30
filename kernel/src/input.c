@@ -21,6 +21,7 @@
 #include "wos/kbqueue.h"
 #include "wos/ps2.h"
 #include "wos/string.h"
+#include "wos/task.h"
 
 #define INPUT_QUEUE_CAPACITY 64
 #define INPUT_POLL_BUDGET 64
@@ -186,6 +187,23 @@ static int input_lock_selftest(void)
     return ok;
 }
 
+/*
+ * Fan-out ke task (N7.6c.4). Shell tetap mengonsumsi g_queue seperti biasa;
+ * fungsi ini hanya menyalin event ke antrean tap milik subsistem task.
+ * Tanpa alokasi, jadi aman dipanggil dari ISR. Bila antrean tap penuh,
+ * task_input_push() membuang event baru dan menghitungnya.
+ */
+static void input_task_fanout(const kb_event_t *ev)
+{
+    wos_task_input_t te;
+
+    te.key = ev->key;
+    te.ch = ev->ch;
+    te.mods = ev->mods;
+    te.pressed = ev->pressed;
+    task_input_push(&te);
+}
+
 /* Satu-satunya pemilik EOI untuk vektor IRQ1. */
 static void input_irq1_handler(const wos_regs_t *r)
 {
@@ -206,8 +224,10 @@ static void input_irq1_handler(const wos_regs_t *r)
             continue;
         }
         kb_event_t ev;
-        if (kb_decode(&g_state, b, &ev))
+        if (kb_decode(&g_state, b, &ev)) {
             kbq_push(&g_queue, &ev);
+            input_task_fanout(&ev);
+        }
     }
 
     /*
@@ -340,8 +360,10 @@ void input_poll(void)
         if (!ps2_read(&byte))
             break;
         kb_event_t ev;
-        if (kb_decode(&g_state, byte, &ev))
+        if (kb_decode(&g_state, byte, &ev)) {
             kbq_push(&g_queue, &ev);
+            input_task_fanout(&ev);
+        }
     }
 }
 

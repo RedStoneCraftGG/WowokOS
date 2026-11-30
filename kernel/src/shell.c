@@ -17,16 +17,19 @@
 #include "wos/mem.h"
 #include "wos/shell.h"
 #include "wos/string.h"
+#include "wos/task.h"
 #include "wos/timer.h"
 
-static const char *const g_cmds[] = { "help", "echo", "clear", "cpu", "mem",
-                                      "hist", "irq",  "work",    "idle",
-                                      "version", 0 };
+static const char *const g_cmds[] = { "help", "echo",   "clear", "cpu", "mem",
+                                      "hist", "irq",    "work",  "idle",
+                                      "inputtask", "version", 0 };
 
 static linein_t g_li;
 static const wos_bootinfo_t *g_bi;
 static const wos_cpu_t *g_cpu;
 static uint32_t g_seen_dropped;
+
+static void cmd_input_task(void);
 
 static int eq(const char *a, const char *b)
 {
@@ -245,7 +248,7 @@ static void exec_line(const char *line)
         return;
 
     if (eq(cmd, "help")) {
-        kputs("perintah: help echo clear cpu mem hist irq work idle version\n");
+        kputs("perintah: help echo clear cpu mem hist irq work idle inputtask version\n");
     } else if (eq(cmd, "echo")) {
         kputs(args);
         kputs("\n");
@@ -264,6 +267,8 @@ static void exec_line(const char *line)
         cmd_work();
     } else if (eq(cmd, "idle")) {
         cmd_idle();
+    } else if (eq(cmd, "inputtask")) {
+        cmd_input_task();
     } else if (eq(cmd, "version")) {
         kputs("WowokOS Next - N7.5d keyboard IRQ1\n");
     } else {
@@ -271,6 +276,79 @@ static void exec_line(const char *line)
         kputs(cmd);
         kputs("\n");
     }
+}
+
+/* --- N7.6c.4: task pembaca input (demo/diagnostik) --- */
+
+/*
+ * Task contoh yang mengambil event dari antrean tap milik subsistem task.
+ * Shell sudah mengonsumsi event aslinya; task hanya membaca salinan, jadi
+ * tidak ada event yang dicuri dan shell tidak terpengaruh.
+ */
+static void input_reader_entry(void *arg)
+{
+    (void)arg;
+
+    wos_task_input_t ev;
+    uint32_t got = 0;
+    uint32_t shown = 0;
+
+    kputs("[input-task] jalan\n");
+    while (got < WOS_TASK_INPUT_CAPACITY && task_poll_input(&ev)) {
+        got++;
+        if (shown < 8) {
+            kputs("[input-task] #");
+            kputdec(got);
+            kputs(" key=");
+            kputdec(ev.key);
+            kputs(" ch=");
+            kputc((ev.ch >= 32 && ev.ch < 127) ? ev.ch : '.');
+            kputs(" mods=");
+            kputdec(ev.mods);
+            kputs(" down=");
+            kputdec(ev.pressed);
+            kputs("\n");
+            shown++;
+        }
+        /* Satu slice per event: shell dan loop utama tetap berjalan. */
+        (void)task_yield();
+    }
+    kputs("[input-task] selesai: ");
+    kputdec(got);
+    kputs(" event\n");
+}
+
+static void cmd_input_task(void)
+{
+    /* Task hanya dapat berjalan bila context switch sah (IF=1). */
+    if (!irq_interrupts_enabled()) {
+        kputs("input-task butuh IF=1\n");
+        return;
+    }
+
+    /* Snapshot sebelum pembuatan: pemanggilan kedua membuktikan task
+     * sebelumnya sudah direap (used=0, stack_bytes=0, reaped bertambah). */
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    kputs("[input-task] stat used=");
+    kputdec(st.used);
+    kputs(" stack_bytes=");
+    kputdec(st.stack_bytes);
+    kputs(" reaped=");
+    kputdec(st.reaped);
+    kputs(" pending=");
+    kputdec(task_input_pending());
+    kputs(" dropped=");
+    kputdec(task_input_dropped());
+    kputs("\n");
+
+    wos_task_id_t id =
+        task_create("in-tap", input_reader_entry, 0, WOS_TASK_STACK_MIN);
+    if (id == 0) {
+        kputs("input-task: gagal membuat task\n");
+        return;
+    }
+    kputs("[input-task] dibuat\n");
 }
 
 void shell_init(const wos_bootinfo_t *bi, const wos_cpu_t *cpu)

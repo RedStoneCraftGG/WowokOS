@@ -302,6 +302,44 @@ void task_get_stats(wos_task_stats_t *out);
 /* Snapshot satu task. 0 bila ID tidak dikenal. */
 int task_get_info(wos_task_id_t id, wos_task_info_t *out);
 
+/*
+ * --- N7.6c.4: antrean event input untuk task ---
+ *
+ * Input service menyalin setiap event yang juga dikirim ke shell ke antrean
+ * ini (fan-out di sisi produsen). Shell tetap mengonsumsi antrean input
+ * aslinya, jadi tidak ada event yang dicuri dari shell dan shell tidak
+ * berubah perilakunya.
+ *
+ * Kapasitas tetap, alokasi statis, FIFO. Bila penuh, event BARU dibuang dan
+ * dihitung di task_input_dropped(); event lama tidak ditimpa. Tidak ada
+ * alokasi dinamis, sehingga aman dipanggil dari ISR.
+ *
+ * Event yang masuk saat tidak ada task berjalan tetap tersimpan (sampai
+ * kapasitas), jadi tidak hilang hanya karena scheduler sedang menganggur.
+ */
+#define WOS_TASK_INPUT_CAPACITY 32
+
+typedef struct {
+    uint16_t key;    /* WOS_KEY_* dari decoder */
+    char ch;         /* 0 bila tombol tidak menghasilkan karakter */
+    uint8_t mods;    /* WOS_MOD_* saat event terjadi */
+    uint8_t pressed; /* 1 = make, 0 = break */
+} wos_task_input_t;
+
+/* Dipanggil produsen input (ISR IRQ1 atau jalur polling). Aman dari ISR. */
+void task_input_push(const wos_task_input_t *ev);
+
+/*
+ * Mengambil satu event tanpa blocking. 1 bila event diambil, 0 bila antrean
+ * kosong ATAU konteks tidak sah: ISR, bootstrap, callback work queue, atau
+ * `out` NULL. Penolakan tidak mengonsumsi event.
+ */
+int task_poll_input(wos_task_input_t *out);
+
+uint32_t task_input_pending(void);
+uint32_t task_input_delivered(void);
+uint32_t task_input_dropped(void);
+
 #ifdef WOS_HOST_TEST
 /* Reset penuh untuk host test; tidak ada di build kernel. */
 void task_test_reset(void);

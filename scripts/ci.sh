@@ -132,6 +132,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task-guard.log") (guard callback
     || { cat "$CI/test-kwork-task.log"; fail "unit test integrasi deferred work -> task gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kwork-task.log") (deferred work -> task)"
 
+"$ROOT/build/test_task_input.exe" > "$CI/test-task-input.log" 2>&1 \
+    || { cat "$CI/test-task-input.log"; fail "unit test antrean input task gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task-input.log") (antrean input task)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -348,6 +352,10 @@ ok "task: 2 task berjalan di stack sendiri, kembali ke bootstrap, stack di-reap"
 # N7.6b.3: scheduler round-robin. Urutan eksekusi harus berasal dari task yang
 # benar-benar berjalan, bukan dari log yang dicetak manual.
 grep -q "task_queued = 0" "$NORM" || fail "ready queue tidak kosong setelah demo"
+grep -q "task_input_capacity = 32" "$NORM" || fail "kapasitas antrean input task bukan 32"
+grep -q "task_input_pending = 0" "$NORM" || fail "antrean input task tidak kosong saat boot"
+grep -q "task_input_delivered = 0" "$NORM" || fail "event sudah dikonsumsi sebelum loop utama"
+grep -q "task_input_dropped = 0" "$NORM" || fail "event dibuang saat boot"
 grep -q "task_yields = 10" "$NORM" || fail "jumlah yield bukan 10 (9 demo + 1 self-test)"
 grep -q "task_invariants = 0" "$NORM" || fail "invariant lifecycle/queue dilanggar"
 grep -q "task_demo_ok = 1" "$NORM" || fail "demo scheduler gagal"

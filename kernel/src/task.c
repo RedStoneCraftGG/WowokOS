@@ -714,6 +714,79 @@ uint32_t task_ready_count(void)
     return n;
 }
 
+/* --- N7.6c.4: antrean event input untuk task --- */
+
+static wos_task_input_t g_inq[WOS_TASK_INPUT_CAPACITY];
+static uint32_t g_inq_head; /* indeks tulis */
+static uint32_t g_inq_tail; /* indeks baca */
+static uint32_t g_inq_count;
+static uint32_t g_inq_pushed;
+static uint32_t g_inq_delivered;
+static uint32_t g_inq_dropped;
+
+void task_input_push(const wos_task_input_t *ev)
+{
+    if (ev == 0)
+        return;
+
+    /* Aman dari ISR: irq_save bersarang hanya menyimpan IF yang sudah 0. */
+    uint64_t flags = TASK_SAVE();
+    if (g_inq_count >= WOS_TASK_INPUT_CAPACITY) {
+        /* Kebijakan overflow: event baru dibuang, event lama dipertahankan. */
+        g_inq_dropped++;
+        TASK_RESTORE(flags);
+        return;
+    }
+    g_inq[g_inq_head] = *ev;
+    g_inq_head = (g_inq_head + 1u) % WOS_TASK_INPUT_CAPACITY;
+    g_inq_count++;
+    g_inq_pushed++;
+    TASK_RESTORE(flags);
+}
+
+int task_poll_input(wos_task_input_t *out)
+{
+    /* Bukan ISR, bukan bootstrap, bukan callback work queue: hanya task. */
+    if (out == 0 || TASK_IN_ISR() || !g_in_task)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    if (g_inq_count == 0) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    *out = g_inq[g_inq_tail];
+    g_inq_tail = (g_inq_tail + 1u) % WOS_TASK_INPUT_CAPACITY;
+    g_inq_count--;
+    g_inq_delivered++;
+    TASK_RESTORE(flags);
+    return 1;
+}
+
+uint32_t task_input_pending(void)
+{
+    uint64_t flags = TASK_SAVE();
+    uint32_t n = g_inq_count;
+    TASK_RESTORE(flags);
+    return n;
+}
+
+uint32_t task_input_delivered(void)
+{
+    uint64_t flags = TASK_SAVE();
+    uint32_t n = g_inq_delivered;
+    TASK_RESTORE(flags);
+    return n;
+}
+
+uint32_t task_input_dropped(void)
+{
+    uint64_t flags = TASK_SAVE();
+    uint32_t n = g_inq_dropped;
+    TASK_RESTORE(flags);
+    return n;
+}
+
 int task_yield(void)
 {
     /* Context switch hanya dari normal context dengan IF=1. */
@@ -1235,6 +1308,13 @@ void task_test_reset(void)
     g_switches = 0;
     g_switch_violations = 0;
     g_in_task = 0;
+    g_inq_head = 0;
+    g_inq_tail = 0;
+    g_inq_count = 0;
+    g_inq_pushed = 0;
+    g_inq_delivered = 0;
+    g_inq_dropped = 0;
+    memset(g_inq, 0, sizeof(g_inq));
     memset(&g_bootstrap_ctx, 0, sizeof(g_bootstrap_ctx));
     memset(&g_runtime, 0, sizeof(g_runtime));
 }
