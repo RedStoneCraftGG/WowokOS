@@ -1600,12 +1600,28 @@ typedef struct {
 } wos_task_input_t;
 ```
 
+### Kepemilikan dan backlog
+
+- Antrean input task adalah **satu antrean global**, bukan antrean per-task.
+  Tidak ada salinan di TCB dan tidak ada reservasi per task.
+- `task_poll_input()` mengambil **satu** event secara FIFO. Setiap event hanya
+  dikonsumsi oleh **satu** task — tidak ada broadcast.
+- Bila beberapa task melakukan polling, event menjadi milik task yang lebih
+  dahulu melakukan pop. Task yang yield di tengah pemrosesan dapat kehilangan
+  sisa event ke task lain.
+- Antrean **tidak di-reset** saat task dibuat, jadi task baru dapat menerima
+  event yang sudah masuk sebelum task tersebut ada. Isi antrean berarti
+  "hingga 32 event yang masih tersimpan".
+- Event yang sama juga diterima shell lewat antrean input shell. Itu
+  konsekuensi fan-out di sisi produsen, bukan broadcast di dalam antrean task:
+  shell dan task membaca dua antrean berbeda.
+
 ### Kapasitas dan overflow
 
 - Kapasitas tetap **32 event**, alokasi statis, FIFO.
 - Penuh → event **baru** dibuang dan dihitung di `task_input_dropped()`; event
-  lama tidak ditimpa. Satu tombol menghasilkan dua event (make + break), jadi
-  32 slot menampung 16 tombol terakhir.
+  lama tidak ditimpa (drop-newest). Satu tombol menghasilkan dua event
+  (make + break), jadi 32 slot menampung 16 tombol terakhir.
 - Shell tidak terpengaruh overflow ini: antrean shell punya kapasitas dan
   penghitungnya sendiri (64), dan tetap dilaporkan seperti baseline.
 
@@ -1613,9 +1629,12 @@ typedef struct {
 
 Shell tetap konsumen utama dan tidak berubah: `shell_task()` masih memanggil
 `input_get()` dan `linein_feed()` seperti sebelumnya. Task tidak pernah
-memanggil `input_get()`, jadi tidak ada event yang dicuri. Perintah
-`inputtask` hanya membuat satu task pembaca untuk demonstrasi/diagnostik; task
-itu membaca salinan, mencetak event, lalu keluar dan direap bootstrap.
+memanggil `input_get()`, jadi tidak ada event yang dicuri.
+
+Perintah `inputtask` adalah **demo/diagnostik** untuk menguji API input task —
+bukan mekanisme input utama kernel dan bukan jalur yang dipakai shell. Perintah
+ini hanya membuat satu task pembaca; task itu membaca salinan dari antrean tap,
+mencetak event, lalu keluar dan direap bootstrap.
 
 Contoh keluaran sesi QMP (kernel tanpa hook exit):
 

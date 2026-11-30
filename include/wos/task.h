@@ -308,11 +308,25 @@ int task_get_info(wos_task_id_t id, wos_task_info_t *out);
  * Input service menyalin setiap event yang juga dikirim ke shell ke antrean
  * ini (fan-out di sisi produsen). Shell tetap mengonsumsi antrean input
  * aslinya, jadi tidak ada event yang dicuri dari shell dan shell tidak
- * berubah perilakunya.
+ * berubah perilakunya. Event yang sama karena itu terlihat oleh shell DAN
+ * oleh task: itu konsekuensi fan-out, bukan broadcast di dalam antrean task.
  *
- * Kapasitas tetap, alokasi statis, FIFO. Bila penuh, event BARU dibuang dan
- * dihitung di task_input_dropped(); event lama tidak ditimpa. Tidak ada
- * alokasi dinamis, sehingga aman dipanggil dari ISR.
+ * Kepemilikan: ini SATU antrean global, bukan antrean per-task. Tidak ada
+ * salinan di TCB dan tidak ada reservasi per task. task_poll_input()
+ * mengambil satu event secara FIFO, dan setiap event hanya dikonsumsi oleh
+ * SATU task — tidak ada broadcast. Bila beberapa task melakukan polling,
+ * event menjadi milik task yang lebih dahulu melakukan pop; task yang yield
+ * di tengah pemrosesan dapat kehilangan sisa event ke task lain.
+ *
+ * Backlog: antrean TIDAK di-reset saat task dibuat. Task baru dapat menerima
+ * event yang sudah masuk sebelum task tersebut ada, jadi isi antrean selalu
+ * berarti "hingga 32 event yang masih tersimpan", bukan hanya event yang
+ * datang setelah task dibuat.
+ *
+ * Kapasitas tetap 32, alokasi statis, FIFO. Overflow memakai drop-newest:
+ * saat penuh, event BARU dibuang dan dihitung di task_input_dropped();
+ * event lama dipertahankan. Tidak ada alokasi dinamis, sehingga aman
+ * dipanggil dari ISR.
  *
  * Event yang masuk saat tidak ada task berjalan tetap tersimpan (sampai
  * kapasitas), jadi tidak hilang hanya karena scheduler sedang menganggur.

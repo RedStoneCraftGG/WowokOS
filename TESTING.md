@@ -1985,8 +1985,8 @@ Demo dijalankan **setelah** dump boot, sehingga snapshot N7.5f
 ok  87 lulus, 0 gagal (antrean input task)
 ```
 
-`tests/test_task_input.c` me-link `task.c` + `kwork.c`; antrean tap milik
-subsistem task diuji langsung, tanpa shell.
+`tests/test_task_input.c` me-link `task.c` + `kwork.c`; antrean tap global
+milik subsistem task diuji langsung, tanpa shell.
 
 | Uji | Isi |
 |---|---|
@@ -1996,8 +1996,14 @@ subsistem task diuji langsung, tanpa shell.
 | P04 tolak dari bootstrap | tanpa task aktif → 0; `out` NULL → 0 |
 | P05 overflow | 32 event masuk; ke-33 dibuang (`dropped = 1`), FIFO 32 event lama utuh |
 | P06 push dari ISR | produsen menerima event meski dipanggil dari konteks interrupt |
-| P07 lifecycle | task memproses event, yield, dilanjutkan, exit, direap; `stack_bytes` 0, heap 0, invariant 0 |
-| P08 tanpa perebutan | event yang sudah diambil task A tidak dapat diambil task B |
+| P07 lifecycle + backlog | 4 event di-push **sebelum** task dibuat; task menerima keempatnya, yield, dilanjutkan, exit, direap; `stack_bytes` 0, heap 0, invariant 0 |
+| P08 tanpa broadcast | event yang sudah diambil task A tidak dapat diambil task B (antrean global, konsumsi sekali) |
+
+Kepemilikan: satu antrean global, bukan per-task. `task_poll_input()`
+mengambil satu event FIFO; setiap event dikonsumsi tepat satu task, dan task
+yang lebih dahulu pop yang mendapatkannya. Antrean tidak di-reset saat task
+dibuat, jadi task baru mewarisi isi antrean saat itu (hingga 32 event yang
+masih tersimpan).
 
 ### Bukti runtime QEMU (QMP send-key)
 
@@ -2008,6 +2014,7 @@ riwayat, buffer penuh, hist) tetap lulus, ditambah:
 |---|---|
 | Shell tetap berfungsi | `halo dunia`, `AbC`, `CAPS`, `abcyz`, tab → help, riwayat, buffer penuh, hist |
 | Event sampai ke task | 20 event untuk `inputtask` + Enter (make + break) |
+| Backlog sebelum task dibuat | `stat ... pending=19 dropped=0` dicetak **sebelum** `task_create()`; task lalu menerima 20 event (19 backlog + break Enter yang masuk saat drain) |
 | Data event benar | `#1 key=28 ch=i down=1`, `#2 key=28 ch=. down=0`, `#7 key=40 ch=u down=1` |
 | IRQ1 | 1124 interrupt / 1124 EOI untuk 559 tombol; queue 1120, dibuang 0 |
 | Idle/HLT | 4232 HLT / 4232 wakeup untuk 3557 tick (tidak busy-wait) |
@@ -2015,7 +2022,9 @@ riwayat, buffer penuh, hist) tetap lulus, ditambah:
 | Overflow nyata | sesi panjang: `pending=32 dropped=1039`, shell tetap melayani perintah |
 | Fallback polling | sesi `WOS_INPUT_EXPECT=poll` tetap lulus; `inputtask` menolak saat IF=0 |
 
-`ch=.` adalah event break (tombol dilepas).
+`ch=.` adalah event break (tombol dilepas). Perintah `inputtask` adalah
+demo/diagnostik untuk menguji API input task, bukan mekanisme input utama
+kernel; shell tetap konsumen utama lewat `input_get()`.
 
 ## Keterbatasan yang diketahui (status N1–N7.6c.4)
 
