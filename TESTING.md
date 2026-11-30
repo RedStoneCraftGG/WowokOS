@@ -2031,7 +2031,7 @@ kernel; shell tetap konsumen utama lewat `input_get()`.
 ### Unit test host
 
 ```
-ok  217 lulus, 0 gagal (wait queue + blocking)
+ok  240 lulus, 0 gagal (wait queue + blocking)
 ```
 
 `tests/test_waitq.c` me-link `task.c` + `kwork.c`. Host tidak menjalankan
@@ -2056,6 +2056,8 @@ agar test dapat memeriksa state). Karena itu test ini membuktikan
 | W12 serial mismatch | jalur korupsi, state tidak berubah |
 | W13 rantai rusak | `count` salah dan `head` di luar rentang → korupsi |
 | W14 kebocoran | 8 siklus: `created == reaped == 8`, `blocks == 8`, stack 0, heap live 0 |
+| W15 batas append | `tail`/`head` queue di luar rentang → korupsi **sebelum** `g_tasks[]` disentuh; task tetap RUNNING, `count` tetap 0 |
+| W16 batas unlink | `head` di luar rentang saat `task_release()` → korupsi; slot belum dilepas |
 
 ### Bukti runtime QEMU
 
@@ -2076,7 +2078,7 @@ agar test dapat memeriksa state). Karena itu test ini membuktikan
 
 ### Total host test
 
-20 suite, 8056 assertion, 0 gagal.
+20 suite, 8079 assertion, 0 gagal.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.2)
 

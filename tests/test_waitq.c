@@ -676,6 +676,80 @@ static void test_no_leak(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+static void test_bounds_append(void)
+{
+    printf("[W15 batas indeks: append menolak tail di luar rentang]\n");
+    env_reset();
+
+    task_test_set_block_stub(1);
+    wos_waitq_t wq = WOS_WAITQ_INIT;
+
+    wos_task_id_t a = begin_task("bnd-a");
+    CHECK(a != 0);
+
+    /* tail rusak: tanpa validasi, append akan menulis g_tasks[98]. */
+    wq.tail = 99;
+    uint32_t c0 = task_waitq_corruption();
+    EXPECT_CORRUPT((void)task_block_on(&wq));
+    CHECK(task_waitq_corruption() > c0);
+
+    /* Tidak ada mutasi sebelum panic: task tetap RUNNING, queue tetap kosong. */
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+    CHECK_EQ(wq.count, 0);
+    CHECK_EQ(wq.head, 0);
+
+    /* head rusak juga ditolak sebelum dipakai (masih di konteks task). */
+    wq.tail = 0;
+    wq.head = 99;
+    c0 = task_waitq_corruption();
+    EXPECT_CORRUPT((void)task_block_on(&wq));
+    CHECK(task_waitq_corruption() > c0);
+    CHECK_EQ(wq.count, 0);
+
+    wq.head = 0;
+    task_test_end_run();
+    cleanup_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_bounds_unlink(void)
+{
+    printf("[W16 batas indeks: unlink menolak head di luar rentang]\n");
+    env_reset();
+
+    task_test_set_block_stub(1);
+    wos_waitq_t wq = WOS_WAITQ_INIT;
+
+    wos_task_id_t a = begin_task("bnd-b");
+    CHECK(a != 0);
+    block_current(&wq, 1);
+    CHECK_EQ(wq.count, 1);
+
+    /* Rantai dirusak: release harus berhenti di panic, bukan g_tasks[98]. */
+    uint8_t good_head = wq.head;
+    wq.head = 99;
+    uint32_t c0 = task_waitq_corruption();
+    EXPECT_CORRUPT((void)task_release(a));
+    CHECK(task_waitq_corruption() > c0);
+
+    /* Task belum dilepas: masih BLOCKED dan slot masih terpakai. */
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(wq.count, 1);
+
+    /* Pulihkan lalu bersihkan lewat jalur normal. */
+    wq.head = good_head;
+    CHECK_EQ(task_wake(a), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    task_test_end_run();
+    cleanup_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -694,6 +768,8 @@ int main(void)
     test_context_rejection();
     test_corruption_identity();
     test_corruption_chain();
+    test_bounds_append();
+    test_bounds_unlink();
     test_no_leak();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

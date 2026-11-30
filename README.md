@@ -1683,6 +1683,25 @@ Predikat dijalankan **di dalam critical section**, wajib murni dan idempoten:
 tidak mengubah state resource, tidak mengalokasi, tidak memblokir. Wake bukan
 jaminan kondisi terpenuhi — `task_wait_on()` selalu mengevaluasi ulang.
 
+Nilai `0` dari `task_wait_on()` berarti task **tidak pernah tidur**: konteks
+tidak didukung, `wq`/`pred` NULL, atau queue sudah dipensiunkan.
+
+### Kebijakan `task_release()` dan batas invariant
+
+`task_release()` melepas waiter dari rantai **berdasarkan indeks slot**, tanpa
+memvalidasi ulang `magic`/`serial` queue, lalu baru membersihkan TCB. Alasannya:
+release adalah jalur pembersihan, dan serial hanya dapat berubah saat masih ada
+waiter melalui korupsi memori. Dengan mencari slot di rantai, release tetap
+membersihkan tanpa meninggalkan waiter yatim; rantai yang benar-benar rusak
+berhenti di `wq_corrupt()` (panic), bukan menulis di luar array. Konsekuensinya,
+mismatch identitas pada jalur ini tidak dilaporkan sebagai korupsi — berbeda
+dari `task_wake*()`.
+
+`task_check_invariants()` memvalidasi entri yang **terdaftar** di rantai
+(kode 16–20) dan hubungan BLOCKED ↔ queue (kode 17), tetapi tidak menjamin
+deteksi setiap orphan yang sudah tidak terdaftar bila `count` kebetulan tetap
+cocok dengan panjang rantai. Kondisi itu hanya mungkin lewat korupsi memori.
+
 ### Lifecycle queue
 
 | Keadaan | `magic` | `serial` | `init` |

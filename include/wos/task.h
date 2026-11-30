@@ -345,6 +345,10 @@ int task_block_on(wos_waitq_t *wq);
  * section yang sama dengan transisi BLOCKED, dan dievaluasi ULANG setelah
  * setiap resume. 1 = predikat benar (langsung atau setelah wake).
  *
+ * 0 berarti pemanggilan tidak menghasilkan blokir yang sah: konteks tidak
+ * didukung, `wq`/`pred` NULL, atau queue sudah dipensiunkan. Dalam semua
+ * kasus itu task TIDAK PERNAH tidur.
+ *
  * Predikat wajib murni dan idempoten: tidak mengubah state resource, tidak
  * mengalokasi, tidak memblokir, dan berjalan dengan interrupt mati.
  */
@@ -385,6 +389,14 @@ uint32_t task_switch_contract_errors(void);
  *   18 count tidak sama dengan panjang rantai / head-tail tidak konsisten,
  *   19 slot duplikat dalam satu rantai,
  *   20 wq_next di luar rentang atau magic queue tidak sah.
+ * Batasan (F3/N7.7.2.1): invariant memvalidasi entri yang TERDAFTAR di rantai
+ * (kode 16-20) dan hubungan BLOCKED <-> queue (kode 17), tetapi TIDAK menjamin
+ * deteksi setiap orphan yang sudah tidak terdaftar: task BLOCKED yang punya
+ * `wq` valid namun tidak lagi berada di rantai queue itu dapat lolos bila
+ * `count` kebetulan tetap cocok dengan panjang rantai. Kondisi tersebut hanya
+ * dapat muncul lewat korupsi memori; jalur API normal selalu menautkan sebelum
+ * mempublikasikan BLOCKED dan melepas tautan sebelum mengubah state.
+ *
  * Jangan dipanggil dari ISR.
  */
 int task_check_invariants(void);

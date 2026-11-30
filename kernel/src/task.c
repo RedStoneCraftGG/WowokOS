@@ -463,7 +463,16 @@ int task_release(wos_task_id_t id)
     }
 
     /* Task yang masih menunggu harus dilepas dari rantai lebih dulu, kalau
-     * tidak wait queue menyimpan referensi ke slot yang akan di-memset. */
+     * tidak wait queue menyimpan referensi ke slot yang akan di-memset.
+     *
+     * KEBIJAKAN (F2/N7.7.2.1): unlink dilakukan berdasarkan indeks slot dan
+     * TIDAK memvalidasi ulang magic/serial queue. Alasannya: release adalah
+     * jalur pembersihan, dan satu-satunya cara serial berubah saat masih ada
+     * waiter adalah korupsi memori. Dengan mencari slot di rantai, release
+     * tetap berhasil membersihkan tanpa meninggalkan waiter yatim; rantai
+     * yang benar-benar rusak akan berhenti di wq_corrupt() (panic), bukan
+     * menulis di luar array. Konsekuensinya: mismatch identitas di jalur ini
+     * tidak dilaporkan sebagai korupsi — berbeda dari task_wake*(). */
     if (t->state == WOS_TASK_BLOCKED) {
         if (t->wq == 0)
             wq_corrupt("BLOCKED tanpa wait queue saat release");
@@ -562,6 +571,10 @@ static int inv_audit_queue(const wos_waitq_t *wq)
 
 int task_check_invariants(void)
 {
+    /* Batasan (F3): yang diperiksa adalah entri yang terdaftar di rantai dan
+     * hubungan BLOCKED <-> queue. Orphan yang sudah tidak terdaftar tidak
+     * dapat dideteksi bila count kebetulan tetap cocok; lihat catatan di
+     * include/wos/task.h. */
     /* Pemeriksaan konsistensi state slot + ready queue. Tidak untuk ISR:
      * memindai 32 slot dengan interrupt mati. */
     uint64_t flags = TASK_SAVE();
@@ -965,6 +978,12 @@ static int wq_append_locked(task_slot_t *t, wos_waitq_t *wq)
         wq_corrupt("block pada queue belum diinisialisasi");
     if (wq->count >= WOS_TASK_MAX)
         wq_corrupt("count melebihi kapasitas");
+    /* Batas indeks diperiksa SEBELUM g_tasks[] disentuh: tail/head yang rusak
+     * harus berhenti di panic, bukan menjadi akses di luar array. */
+    if (wq->tail > WOS_TASK_MAX)
+        wq_corrupt("tail wait queue di luar rentang");
+    if (wq->head > WOS_TASK_MAX)
+        wq_corrupt("head wait queue di luar rentang");
     if (t->wq != 0)
         wq_corrupt("task sudah berada di wait queue");
 
@@ -994,6 +1013,10 @@ static void wq_unlink_locked(wos_waitq_t *wq, task_slot_t *t)
     uint8_t cur = wq->head;
 
     while (cur != 0 && cur != want) {
+        /* Validasi sebelum g_tasks[cur - 1u]: wq_next yang rusak tidak boleh
+         * menjadi indeks di luar array. cur == 0 tetap berarti akhir rantai. */
+        if (cur > WOS_TASK_MAX)
+            wq_corrupt("wq_next di luar rentang saat unlink");
         prev = cur;
         cur = g_tasks[cur - 1u].wq_next;
     }
