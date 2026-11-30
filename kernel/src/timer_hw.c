@@ -248,6 +248,13 @@ static void timer_irq_handler(const wos_regs_t *r)
         g_demo_scheduled_tick = g_ticks;
         g_demo_scheduled_ok = kwork_schedule(kwork_demo_callback, 0);
     }
+
+    /*
+     * N7.7.2: wake task dari ISR. Hanya transisi state (tanpa context
+     * switch, tanpa alokasi); no-op bila tidak ada yang diarm. Dijalankan
+     * setelah EOI supaya urutan EOI tidak berubah.
+     */
+    task_demo_isr_tick();
 }
 
 static void fail(timer_state_t *st, int reason)

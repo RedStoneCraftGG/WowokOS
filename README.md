@@ -1651,6 +1651,82 @@ Contoh keluaran sesi QMP (kernel tanpa hook exit):
 
 `ch=.` adalah event break (tombol dilepas) yang tidak menghasilkan karakter.
 
+## N7.7.2: wait queue dan blocking
+
+Fondasi sinkronisasi: task dapat menidurkan diri (BLOCKED) dan dibangunkan
+oleh task lain atau oleh ISR. Belum ada mutex/semaphore/event — hanya
+primitifnya.
+
+```
+task_wait_on(wq, pred)         task RUNNING
+      │ cli                        │
+      │ pred true?  ─── ya ───────►│ return 1 (tidak tidur)
+      │ tidak                      │
+      │ tautkan ke wq + BLOCKED    │
+      │ task_switch_blocked()      │  IF=0 -> bootstrap (IF=1)
+      ▼                            │
+   BLOCKED ──task_wake()──► READY ─┘  bootstrap dispatch
+```
+
+### API
+
+| Fungsi | Konteks | Kontrak |
+|---|---|---|
+| `wos_waitq_init(wq)` | ISR/bootstrap/task | 1 = aktif; 0 = NULL, masih ada waiter, atau pensiun |
+| `task_block_on(wq)` | **task** (IF=1) | 1 = tidur lalu bangun; 0 = konteks salah → tidak pernah tidur |
+| `task_wait_on(wq, pred, arg)` | **task** (IF=1) | 1 = predikat benar; loop mengevaluasi ulang setelah setiap resume |
+| `task_wake(id)` | semua konteks | 1 = BLOCKED→READY; 0 = ID basi / bukan BLOCKED |
+| `task_wake_one(wq)` | semua konteks | 1 = waiter terdepan bangun |
+| `task_wake_all(wq)` | semua konteks | jumlah waiter yang bangun |
+
+Predikat dijalankan **di dalam critical section**, wajib murni dan idempoten:
+tidak mengubah state resource, tidak mengalokasi, tidak memblokir. Wake bukan
+jaminan kondisi terpenuhi — `task_wait_on()` selalu mengevaluasi ulang.
+
+### Lifecycle queue
+
+| Keadaan | `magic` | `serial` | `init` |
+|---|---|---|---|
+| Belum init | 0 | 0 | diterima → aktif, serial 1 |
+| Aktif | `WOS_WAITQ_MAGIC` | ≥1 | `count == 0` → serial++; `count > 0` → tolak |
+| Pensiun | `WOS_WAITQ_DEAD` | maksimum | **tolak permanen** |
+
+Serial `uint32_t` tidak pernah wrap: mencapai `WOS_WAITQ_SERIAL_MAX`
+memensiunkan queue. Objek statis memakai `WOS_WAITQ_INIT`; objek otomatis
+wajib di-zero-initialize lalu `wos_waitq_init()`.
+
+### Urutan wake dan invariant
+
+`unlink wait queue → rq_push → state = READY`, semuanya dalam satu `cli`.
+Kegagalan `rq_push` dianggap korupsi (panic), bukan rollback yang mengubah
+FIFO. Wake ganda adalah no-op.
+
+Invariant baru: 16 waiter valid, 17 BLOCKED ⟺ punya wait queue (dan tidak
+antre), 18 `count` == panjang rantai, 19 tanpa duplikat, 20 `wq_next`/`magic`
+sah.
+
+### Idle/HLT
+
+`idle_step()` memeriksa `task_ready_count()` **di dalam** critical section
+sebelum `sti; hlt`. Wake yang terjadi setelah `task_dispatch()` mengembalikan
+0 tetapi sebelum tidur terlihat oleh pemeriksaan itu; wake setelah `sti`
+membangunkan HLT lewat interrupt tertunda.
+
+### Bukti runtime
+
+```
+-- block/wake --
+blk_simple_blocks = 1        blk_simple_if_after = 1
+blk_reblock_ran = 1          blk_isr_wake_state = 1
+blk_isr_ran = 1              blk_isr_if_after = 1
+blk_blocks_total = 4         blk_hlt_during_block = 1
+blk_invariants = 0           blk_wq_corruption = 0
+blk_switch_contract_errors = 0   blk_ok = 1
+```
+
+Demo dijalankan setelah dump boot, sehingga snapshot N7.6 (created 9, reaped 7,
+yields 10, switch 34) tetap sah pada titik cetaknya.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

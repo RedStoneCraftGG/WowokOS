@@ -136,6 +136,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-kwork-task.log") (deferred work 
     || { cat "$CI/test-task-input.log"; fail "unit test antrean input task gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task-input.log") (antrean input task)"
 
+"$ROOT/build/test_waitq.exe" > "$CI/test-waitq.log" 2>&1 \
+    || { cat "$CI/test-waitq.log"; fail "unit test wait queue gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-waitq.log") (wait queue + blocking)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -400,6 +404,31 @@ l_deft=$(line_of '\[task\] D1' "$NORM")
 [ -n "$l_defcb" ] && [ -n "$l_deft" ] || fail "penanda deferred tidak lengkap"
 [ "$l_defcb" -lt "$l_deft" ] \
     || fail "task berjalan sebelum callback selesai (baris $l_defcb vs $l_deft)"
+
+# N7.7.2: wait queue, BLOCKED, wake, dan HLT saat semua task tertidur.
+grep -q "task_blocks = 0" "$NORM" || fail "ada blok sebelum loop utama"
+grep -q "blk_waitq_init_ok = 1" "$NORM" || fail "wait queue gagal diinisialisasi"
+grep -q "blk_simple_blocks = 1" "$NORM" || fail "task tidak masuk BLOCKED"
+grep -q "blk_simple_wakes = 1" "$NORM" || fail "wake_all tidak membangunkan tepat satu"
+grep -q "blk_simple_ran = 1" "$NORM" || fail "task tidak dilanjutkan setelah wake"
+grep -q "blk_simple_if_before = 1" "$NORM" || fail "IF tidak aktif sebelum block"
+grep -q "blk_simple_if_after = 1" "$NORM" || fail "IF tidak pulih setelah resume"
+grep -q "blk_reblock_ran = 1" "$NORM" || fail "predikat false tidak memblokir ulang"
+grep -q "blk_isr_blocks = 1" "$NORM" || fail "task ISR tidak masuk BLOCKED"
+grep -q "blk_isr_wake_state = 1" "$NORM" || fail "wake dari ISR ditolak"
+grep -q "blk_isr_ran = 1" "$NORM" || fail "task tidak bangun dari wake ISR"
+grep -q "blk_isr_if_after = 1" "$NORM" || fail "IF tidak aktif setelah wake ISR"
+grep -q "blk_blocks_total = 4" "$NORM" || fail "jumlah transisi BLOCKED bukan 4"
+grep -q "blk_hlt_ok = 1" "$NORM" || fail "CPU tidak HLT saat semua task BLOCKED"
+grep -q "blk_queued_after = 0" "$NORM" || fail "ready queue tidak kosong setelah block demo"
+grep -q "blk_used_after = 0" "$NORM" || fail "slot task tidak kembali UNUSED"
+grep -q "blk_stack_bytes_after = 0" "$NORM" || fail "stack task tidak dibebaskan"
+grep -q "blk_invariants = 0" "$NORM" || fail "invariant task dilanggar setelah block demo"
+grep -q "blk_wq_corruption = 0" "$NORM" || fail "wait queue melaporkan korupsi"
+grep -q "blk_switch_contract_errors = 0" "$NORM" || fail "task_switch_blocked dipanggil dengan IF=1"
+grep -q "blk_switch_violations = 0" "$NORM" || fail "interrupt masuk di tengah context switch"
+grep -q "blk_ok = 1" "$NORM" || fail "demo block/wake gagal"
+ok "block: 4 transisi BLOCKED, wake dari task dan ISR, HLT saat tertidur, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
 
@@ -566,6 +595,8 @@ grep -q "idle_timer_running = 0" "$CNORM" || fail "tcal: timer dilaporkan berjal
 grep -q "task_selftest_ran = 0" "$CNORM" || fail "tcal: uji task berjalan tanpa IF=1"
 grep -q "task_demo_ok = 0" "$CNORM" || fail "tcal: demo scheduler berjalan tanpa IF=1"
 grep -q "def_callback_ran = 0" "$CNORM" || fail "tcal: callback deferred berjalan tanpa IF=1"
+grep -q "blk_ok = 0" "$CNORM" || fail "tcal: demo block berjalan tanpa IF=1"
+grep -q "blk_blocks_total = 0" "$CNORM" || fail "tcal: ada transisi BLOCKED tanpa IF=1"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"

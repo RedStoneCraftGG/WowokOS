@@ -99,6 +99,79 @@ task_switch:
     .size task_switch, .-task_switch
 
 /*
+ * void task_switch_blocked(wos_task_context_t *from, const wos_task_context_t *to);
+ *
+ * Varian N7.7.2 untuk transisi RUNNING -> BLOCKED. Badan sama dengan
+ * task_switch; perbedaannya hanya kontrak dan satu instruksi:
+ *
+ *   KONTRAK: pemanggil WAJIB sudah `cli` (IF=0). Tidak ada `cli` di sini.
+ *
+ * Alasannya: transisi BLOCKED harus atomik terhadap wake. C menahan IF=0 dari
+ * pemeriksaan sampai `jmp`, sehingga tidak ada interrupt yang dapat
+ * membangunkan task di antara "commit block" dan "berpindah context".
+ *
+ * RFLAGS yang disimpan di-OR dengan bit IF supaya TCB tetap menyatakan
+ * "context task berjalan dengan IF=1" (representasi), sementara IF hidup
+ * tetap 0 sampai ekor switch. Saat context ini dilanjutkan, jalur restore
+ * yang sama membersihkan IF lalu `sti`, jadi eksekusi berlanjut dengan IF=1.
+ *
+ * Self-check di pintu masuk adalah pertahanan tambahan, bukan pengganti
+ * validasi pemanggil: bila IF ternyata 1 (kontrak dilanggar), pelanggaran
+ * dicatat dan `cli` fail-safe dijalankan. Guard tetap bekerja: interrupt yang
+ * masuk di tengah save/restore terdeteksi lewat task_switch_guard.
+ *
+ * `.Lresume` dipakai bersama dengan task_switch karena keduanya adalah
+ * pemanggilan C biasa dengan layout stack identik.
+ */
+    .globl task_switch_blocked
+    .type task_switch_blocked, @function
+task_switch_blocked:
+    movl $1, task_switch_guard(%rip)
+
+    pushfq
+    popq %rax
+    testq $0x200, %rax
+    jz .Lblk_contract_ok
+    incl task_switch_contract_violations(%rip)
+    cli
+.Lblk_contract_ok:
+    movq %r15, 0(%rdi)
+    movq %r14, 8(%rdi)
+    movq %r13, 16(%rdi)
+    movq %r12, 24(%rdi)
+    movq %rbx, 32(%rdi)
+    movq %rbp, 40(%rdi)
+    movq %rsp, 48(%rdi)
+    leaq .Lresume(%rip), %rax
+    movq %rax, 56(%rdi)
+    pushfq
+    popq %rax
+    orq $0x200, %rax
+    movq %rax, 64(%rdi)
+    movq $0, 72(%rdi)
+
+    movq 0(%rsi), %r15
+    movq 8(%rsi), %r14
+    movq 16(%rsi), %r13
+    movq 24(%rsi), %r12
+    movq 32(%rsi), %rbx
+    movq 40(%rsi), %rbp
+
+    movq 64(%rsi), %rax
+    btrq $9, %rax
+    pushq %rax
+    popfq
+
+    movq 72(%rsi), %rdi
+    movq 48(%rsi), %rsp
+    movq 56(%rsi), %rax
+
+    movl $0, task_switch_guard(%rip)
+    sti
+    jmp *%rax
+    .size task_switch_blocked, .-task_switch_blocked
+
+/*
  * uint64_t task_probe_rsp(void);
  *
  * Mengembalikan nilai rsp tepat di pintu masuk fungsi ini. Dipanggil dari

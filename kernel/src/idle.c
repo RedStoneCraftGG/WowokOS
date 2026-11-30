@@ -15,6 +15,7 @@
  * dapat kehilangan wakeup.
  */
 #include "wos/idle.h"
+#include "wos/task.h"
 
 #ifndef WOS_HOST_TEST
 #include "wos/io.h"
@@ -87,6 +88,18 @@ int idle_step(void)
 
     uint64_t flags = irq_save();
     int if_was = (flags & RFLAGS_IF) != 0;
+
+    /*
+     * N7.7.2: task READY tidak boleh ditidurkan. Pemeriksaan dilakukan DI
+     * DALAM critical section, jadi wake yang terjadi setelah task_dispatch()
+     * mengembalikan 0 tetapi sebelum baris ini tetap terlihat: bila READY
+     * sudah ada, HLT dibatalkan. Sebaliknya wake setelah `sti` membangunkan
+     * HLT lewat interrupt tertunda (jendela bayangan STI).
+     */
+    if (task_ready_count() != 0) {
+        irq_restore(flags);
+        return 0;
+    }
 
     /* Pemeriksaan ulang di dalam critical section: inilah yang menutup celah
      * lost wakeup. kwork_pending() juga memakai critical section sendiri

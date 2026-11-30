@@ -104,6 +104,7 @@ typedef struct {
     uint32_t retired;          /* slot yang dipensiunkan permanen */
     uint32_t queued;           /* panjang ready queue saat snapshot */
     uint64_t yields;           /* task_yield() yang diterima */
+    uint64_t blocks;           /* transisi RUNNING -> BLOCKED (N7.7.2) */
     uint64_t switches;         /* total context switch (global) */
     uint64_t switch_violations; /* ISR melihat switch belum selesai (global) */
 
@@ -231,6 +232,36 @@ int task_stack_ok(wos_task_id_t id);
 void task_switch(wos_task_context_t *from, const wos_task_context_t *to);
 
 /*
+ * Varian context switch untuk transisi RUNNING -> BLOCKED (N7.7.2).
+ * Lihat kernel/src/task_switch.S.
+ *
+ * INTERNAL. Kontrak berbeda dari task_switch(): pemanggil WAJIB sudah
+ * menonaktifkan interrupt (IF=0) sebelum masuk, dan tidak boleh membukanya
+ * kembali sebelum memanggil fungsi ini. Semua state transisi (penautan
+ * wait queue + BLOCKED) terjadi di dalam jendela IF=0 tersebut, sehingga
+ * tidak ada wake yang dapat hilang di antara pemeriksaan dan switch.
+ *
+ * Context tujuan selalu dilanjutkan dengan IF=1; saat task ini di-resume,
+ * eksekusi juga berlanjut dengan IF=1.
+ */
+void task_switch_blocked(wos_task_context_t *from,
+                         const wos_task_context_t *to);
+
+/*
+ * Demo/diagnostik N7.7.2: minta handler timer membangunkan `id` pada tick
+ * berikutnya, untuk membuktikan wake dari ISR tanpa context switch di ISR.
+ * `tick` 0 berarti tick berikutnya. Tidak dipakai jalur produksi.
+ */
+void task_demo_arm_isr_wake(wos_task_id_t id, uint64_t tick);
+
+/* Dipanggil handler timer setiap tick; no-op bila tidak ada yang diarm. */
+void task_demo_isr_tick(void);
+
+/* Hasil wake dari ISR: 0 belum, 1 berhasil, -1 ditolak. */
+int task_demo_isr_wake_state(void);
+uint64_t task_demo_isr_wake_tick(void);
+
+/*
  * Menjalankan satu task READY sampai task_exit(): menandai RUNNING, berpindah
  * ke stack task, lalu kembali ke bootstrap ketika task selesai.
  *
@@ -261,6 +292,86 @@ int task_dispatch(void);
 uint32_t task_ready_count(void);
 
 /*
+ * --- N7.7.2: wait queue dan blocking ---
+ *
+ * Wait queue statis, FIFO untuk waiter yang sudah terdaftar. Objek milik
+ * pemanggil (statis atau tertanam); tidak ada alokasi dinamis dan tidak ada
+ * API destroy. Queue wajib hidup selama count > 0.
+ *
+ * Tiga keadaan dibedakan lewat `magic`:
+ *   0                  belum pernah diinisialisasi
+ *   WOS_WAITQ_MAGIC    aktif
+ *   WOS_WAITQ_DEAD     dipensiunkan permanen (serial mencapai maksimum)
+ *
+ * Objek otomatis wajib di-zero-initialize sebelum init pertama; objek statis
+ * boleh memakai WOS_WAITQ_INIT. Validitas ALAMAT objek adalah tanggung jawab
+ * pemanggil: magic hanya memvalidasi isi struktur, bukan apakah alamat dapat
+ * dibaca.
+ */
+#define WOS_WAITQ_MAGIC 0x5751u /* 'WQ' */
+#define WOS_WAITQ_DEAD 0xDEADu
+#define WOS_WAITQ_SERIAL_MAX 0xFFFFFFFFu
+
+typedef struct wos_waitq {
+    uint16_t magic;  /* 0 / WOS_WAITQ_MAGIC / WOS_WAITQ_DEAD */
+    uint32_t serial; /* identitas; naik saat re-init, tidak pernah wrap */
+    uint8_t head;    /* indeks slot + 1; 0 = kosong */
+    uint8_t tail;
+    uint8_t count;
+} wos_waitq_t;
+
+/* Initializer untuk objek statis; urutan mengikuti deklarasi struct. */
+#define WOS_WAITQ_INIT { WOS_WAITQ_MAGIC, 1u, 0u, 0u, 0u }
+
+/*
+ * Inisialisasi atau re-inisialisasi queue. 1 = aktif.
+ * 0 = `wq` NULL, masih ada waiter, atau queue sudah dipensiunkan.
+ * Re-init menaikkan serial; serial mencapai maksimum memensiunkan queue
+ * secara permanen (tidak dapat dihidupkan kembali).
+ */
+int wos_waitq_init(wos_waitq_t *wq);
+
+/*
+ * Menidurkan task pemanggil sampai dibangunkan. Hanya dari task RUNNING
+ * dengan IF=1; ditolak dari ISR, bootstrap, dan callback work queue.
+ *
+ * 1 = task benar-benar tidur lalu dibangunkan. 0 = konteks tidak sah atau
+ * queue dipensiunkan, dan task TIDAK PERNAH tidur.
+ */
+int task_block_on(wos_waitq_t *wq);
+
+/*
+ * Seperti task_block_on(), tetapi predikat diperiksa di dalam critical
+ * section yang sama dengan transisi BLOCKED, dan dievaluasi ULANG setelah
+ * setiap resume. 1 = predikat benar (langsung atau setelah wake).
+ *
+ * Predikat wajib murni dan idempoten: tidak mengubah state resource, tidak
+ * mengalokasi, tidak memblokir, dan berjalan dengan interrupt mati.
+ */
+int task_wait_on(wos_waitq_t *wq, int (*pred)(void *), void *arg);
+
+/*
+ * Membangunkan task BLOCKED: unlink dari wait queue, masukkan ke ready queue,
+ * publikasikan READY. Aman dipanggil dari ISR (tanpa context switch, tanpa
+ * alokasi) dan dari konteks normal; IF pemanggil dipertahankan.
+ *
+ * 1 = transisi terjadi, 0 = ID basi atau task bukan BLOCKED (wake ganda).
+ */
+int task_wake(wos_task_id_t id);
+
+/* Membangunkan waiter valid paling depan (FIFO). 1 = satu waiter bangun. */
+int task_wake_one(wos_waitq_t *wq);
+
+/* Membangunkan seluruh waiter valid. Mengembalikan jumlah yang bangun. */
+int task_wake_all(wos_waitq_t *wq);
+
+/* Jumlah pelanggaran invariant wait queue yang terdeteksi (diagnostik). */
+uint32_t task_waitq_corruption(void);
+
+/* Jumlah pemanggilan task_switch_blocked() dengan IF=1 (kontrak dilanggar). */
+uint32_t task_switch_contract_errors(void);
+
+/*
  * Memeriksa konsistensi state slot dan ready queue.
  * Mengembalikan 0 bila konsisten, atau kode pelanggaran (>0) untuk diagnostik:
  *   1 count queue melebihi kapasitas, 2 head/tail tidak konsisten saat kosong,
@@ -268,7 +379,12 @@ uint32_t task_ready_count(void);
  *   6 flag queued tidak set, 7 duplikat, 8 slot UNUSED masih queued,
  *   9 slot UNUSED punya stack, 10 READY tidak queued, 11 stack READY tidak valid,
  *   12 ukuran stack di luar batas, 13 RUNNING ada di queue,
- *   14 TERMINATED ada di queue, 15 state tidak dikenal (BLOCKED).
+ *   14 TERMINATED ada di queue, 15 state tidak dikenal,
+ *   16 waiter tidak valid (ID/state/serial/back-pointer),
+ *   17 BLOCKED tanpa wait queue atau sebaliknya,
+ *   18 count tidak sama dengan panjang rantai / head-tail tidak konsisten,
+ *   19 slot duplikat dalam satu rantai,
+ *   20 wq_next di luar rentang atau magic queue tidak sah.
  * Jangan dipanggil dari ISR.
  */
 int task_check_invariants(void);
@@ -357,6 +473,19 @@ uint32_t task_input_dropped(void);
 #ifdef WOS_HOST_TEST
 /* Reset penuh untuk host test; tidak ada di build kernel. */
 void task_test_reset(void);
+
+/*
+ * N7.7.2: host tidak dapat berpindah context. Stub task_switch_blocked()
+ * default MENSIMULASIKAN bootstrap (langsung membangunkan task) agar loop
+ * task_wait_on() dapat diuji. `stay` = 1 membuat stub tidak membangunkan
+ * apa pun, sehingga task tetap BLOCKED dan test dapat memeriksa state lalu
+ * memanggil task_wake() sendiri. Ini bookkeeping, bukan bukti assembly.
+ */
+void task_test_set_block_stub(int stay);
+
+/* Handler dipanggil sebelum "panic" pada pelanggaran invariant wait queue;
+ * dipakai test untuk longjmp dan memeriksa state. */
+void task_test_set_wq_corrupt_handler(void (*fn)(void));
 
 /* Menyetel generation sebuah slot agar batas atas dapat diuji tanpa iterasi
  * miliaran kali. Gagal bila slot di luar rentang atau generation > maksimum. */

@@ -2026,7 +2026,59 @@ riwayat, buffer penuh, hist) tetap lulus, ditambah:
 demo/diagnostik untuk menguji API input task, bukan mekanisme input utama
 kernel; shell tetap konsumen utama lewat `input_get()`.
 
-## Keterbatasan yang diketahui (status N1–N7.6c.4.1)
+## N7.7.2 — wait queue dan blocking
+
+### Unit test host
+
+```
+ok  217 lulus, 0 gagal (wait queue + blocking)
+```
+
+`tests/test_waitq.c` me-link `task.c` + `kwork.c`. Host tidak menjalankan
+assembly: stub `task_switch_blocked()` mensimulasikan bootstrap (default:
+langsung membangunkan; mode `task_test_set_block_stub(1)` membiarkan BLOCKED
+agar test dapat memeriksa state). Karena itu test ini membuktikan
+**bookkeeping**, bukan perilaku context switch.
+
+| Uji | Isi |
+|---|---|
+| W01 lifecycle | zero-init → aktif (serial 1) → re-init (serial 2); `init(NULL)` = 0 |
+| W02 init dengan waiter | ditolak, `count`/`serial` tidak berubah |
+| W03 pensiun | serial naik tepat ke MAX, init berikutnya memensiunkan permanen; block/wake pada queue pensiun = 0 |
+| W04 FIFO | tiga waiter; `wake_one` membangunkan A, lalu B, lalu C |
+| W05 block→wake | BLOCKED tidak di ready queue; wake → READY+antre; dispatch → RUNNING |
+| W06 wake ganda | wake kedua = 0; wake pada READY = 0; ID basi = 0 |
+| W07 wake_all | 4 waiter bangun, queue kosong, invariant 0 |
+| W08 pred true | `task_wait_on` = 1 tanpa transisi BLOCKED |
+| W09 pred berulang | predikat dievaluasi 3×, dua kali block, lalu return 1 |
+| W10 release BLOCKED | unlink, slot UNUSED, queue tetap dapat dipakai |
+| W11 konteks | bootstrap/ISR/IF=0/NULL ditolak; wake dari ISR dan IF=0 tetap boleh |
+| W12 serial mismatch | jalur korupsi, state tidak berubah |
+| W13 rantai rusak | `count` salah dan `head` di luar rentang → korupsi |
+| W14 kebocoran | 8 siklus: `created == reaped == 8`, `blocks == 8`, stack 0, heap live 0 |
+
+### Bukti runtime QEMU
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `blk_simple_blocks` / `blk_simple_wakes` / `blk_simple_ran` | 1 / 1 / 1 | block, wake_all, lanjut |
+| `blk_simple_if_before` / `blk_simple_if_after` | 1 / 1 | IF aktif sebelum block dan setelah resume |
+| `blk_reblock_ran` | 1 | wake pertama dengan predikat false → block lagi |
+| `blk_isr_blocks` / `blk_isr_wake_state` / `blk_isr_ran` | 1 / 1 / 1 | wake dari ISR timer, task lanjut |
+| `blk_isr_if_after` | 1 | IF aktif setelah wake ISR |
+| `blk_blocks_total` | 4 | 1 + 2 + 1 transisi BLOCKED |
+| `blk_hlt_during_block` / `blk_hlt_ok` | 1 / 1 | CPU HLT saat semua task BLOCKED |
+| `blk_queued_after` / `blk_used_after` / `blk_stack_bytes_after` | 0 / 0 / 0 | tidak ada sisa task/stack |
+| `blk_invariants` | 0 | invariant 1–20 |
+| `blk_wq_corruption` | 0 | tidak ada pelanggaran wait queue |
+| `blk_switch_contract_errors` | 0 | `task_switch_blocked` selalu masuk IF=0 |
+| `blk_switch_violations` | 0 | tidak ada interrupt di tengah switch |
+
+### Total host test
+
+20 suite, 8056 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.7.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

@@ -30,6 +30,10 @@ extern void task_test_free(void *ptr);
 #define TASK_IF_ENABLED() task_test_if_enabled()
 #define TASK_ALLOC(n) task_test_alloc(n)
 #define TASK_FREE(p) task_test_free(p)
+
+/* Host: task yang terakhir masuk BLOCKED, dipakai stub task_switch_blocked
+ * untuk menemukan context yang "berpindah". */
+static wos_task_id_t g_test_block_last_id;
 #else
 #include "wos/io.h"
 #include "wos/irq.h"
@@ -85,6 +89,11 @@ typedef struct {
     uint32_t stack_size;
     uint64_t canary;
 
+    /* N7.7.2: identitas wait queue saat BLOCKED. */
+    wos_waitq_t *wq;    /* NULL bila tidak menunggu */
+    uint32_t wq_serial; /* snapshot serial queue saat enqueue */
+    uint8_t wq_next;    /* indeks slot + 1; 0 = akhir rantai */
+
     wos_task_context_t ctx;
 } task_slot_t;
 
@@ -122,6 +131,7 @@ static uint32_t g_rq_head;
 static uint32_t g_rq_tail;
 static uint32_t g_rq_count;
 static uint64_t g_yields;
+static uint64_t g_blocks;
 static wos_task_runtime_t g_runtime;
 
 #ifndef WOS_HOST_TEST
@@ -135,6 +145,9 @@ void task_entry_trampoline_body(void *context) __attribute__((noreturn));
 volatile uint32_t task_switch_guard;
 /* rsp tepat di pintu masuk trampoline, dicatat oleh asm (uji V03). */
 volatile uint64_t task_trampoline_rsp;
+/* N7.7.2: task_switch_blocked() dipanggil dengan IF=1 (kontrak dilanggar).
+ * Ditulis asm; dibaca sebagai diagnostik. */
+volatile uint32_t task_switch_contract_violations;
 
 uintptr_t task_entry_rip(void)
 {
@@ -303,6 +316,7 @@ int task_init(void)
     memset(g_tasks, 0, sizeof(g_tasks));
     rq_reset();
     g_yields = 0;
+    g_blocks = 0;
     g_created = 0;
     g_rejected_invalid = 0;
     g_rejected_no_slot = 0;
@@ -432,6 +446,10 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
     return id;
 }
 
+/* N7.7.2: diimplementasikan di bagian wait queue; dipakai task_release. */
+static void wq_corrupt(const char *why) __attribute__((noreturn));
+static void wq_unlink_locked(wos_waitq_t *wq, task_slot_t *t);
+
 int task_release(wos_task_id_t id)
 {
     if (TASK_IN_ISR())
@@ -442,6 +460,17 @@ int task_release(wos_task_id_t id)
     if (t == 0 || t->state == WOS_TASK_RUNNING) {
         TASK_RESTORE(flags);
         return 0;
+    }
+
+    /* Task yang masih menunggu harus dilepas dari rantai lebih dulu, kalau
+     * tidak wait queue menyimpan referensi ke slot yang akan di-memset. */
+    if (t->state == WOS_TASK_BLOCKED) {
+        if (t->wq == 0)
+            wq_corrupt("BLOCKED tanpa wait queue saat release");
+        wq_unlink_locked(t->wq, t);
+        t->wq = 0;
+        t->wq_serial = 0;
+        t->wq_next = 0;
     }
 
     uint8_t *alloc = t->stack_alloc;
@@ -494,6 +523,43 @@ int task_stack_ok(wos_task_id_t id)
     return slot_canary_ok(slot_by_id(id));
 }
 
+/* Audit struktur satu wait queue (N7.7.2). Mengembalikan 0 atau kode 16..20. */
+static int inv_audit_queue(const wos_waitq_t *wq)
+{
+    if (wq->magic != WOS_WAITQ_MAGIC)
+        return 20;
+    if (wq->count > WOS_TASK_MAX)
+        return 18;
+
+    uint32_t seen = 0;
+    uint32_t len = 0;
+    uint8_t cur = wq->head;
+
+    while (cur != 0) {
+        if (cur > WOS_TASK_MAX)
+            return 20;
+        uint32_t slot = (uint32_t)(cur - 1u);
+        if (seen & (1u << slot))
+            return 19;
+        seen |= 1u << slot;
+
+        const task_slot_t *w = &g_tasks[slot];
+        if (w->state != WOS_TASK_BLOCKED || w->wq != wq ||
+            w->wq_serial != wq->serial)
+            return 16;
+
+        cur = w->wq_next;
+        if (++len > WOS_TASK_MAX)
+            return 18;
+    }
+
+    if (len != wq->count)
+        return 18;
+    if (len == 0 && wq->tail != 0)
+        return 18;
+    return 0;
+}
+
 int task_check_invariants(void)
 {
     /* Pemeriksaan konsistensi state slot + ready queue. Tidak untuk ISR:
@@ -539,6 +605,12 @@ int task_check_invariants(void)
     for (int i = 0; i < WOS_TASK_MAX && err == 0; i++) {
         const task_slot_t *t = &g_tasks[i];
 
+        /* N7.7.2: back-pointer wait queue hanya sah untuk BLOCKED. */
+        if (t->wq != 0 && t->state != WOS_TASK_BLOCKED) {
+            err = 17;
+            break;
+        }
+
         switch (t->state) {
         case WOS_TASK_UNUSED:
             if (t->queued)
@@ -563,8 +635,16 @@ int task_check_invariants(void)
             if (t->queued)
                 err = 14; /* task selesai tidak boleh antre */
             break;
+        case WOS_TASK_BLOCKED:
+            if (t->queued)
+                err = 17; /* BLOCKED tidak boleh berada di ready queue */
+            else if (t->wq == 0)
+                err = 17; /* BLOCKED tanpa wait queue */
+            else
+                err = inv_audit_queue(t->wq);
+            break;
         default:
-            err = 15; /* BLOCKED reserved, belum boleh dipakai */
+            err = 15;
             break;
         }
     }
@@ -611,6 +691,7 @@ void task_get_stats(wos_task_stats_t *out)
     out->rejected_alloc = g_rejected_alloc;
     out->queued = g_rq_count;
     out->yields = g_yields;
+    out->blocks = g_blocks;
     out->switches = g_switches;
     out->switch_violations = g_switch_violations;
     out->exited = g_exited;
@@ -713,6 +794,410 @@ uint32_t task_ready_count(void)
     TASK_RESTORE(flags);
     return n;
 }
+
+/* --- N7.7.2: wait queue dan blocking --- */
+
+static uint32_t g_wq_corruption;
+static uint32_t g_wq_retired_use;
+
+#ifdef WOS_HOST_TEST
+/* Host test dapat memasang handler agar dapat memeriksa state setelah
+ * "panic". Tanpa handler, pelanggaran menghentikan test (loop). */
+static void (*g_wq_corrupt_handler)(void);
+void task_test_set_wq_corrupt_handler(void (*fn)(void))
+{
+    g_wq_corrupt_handler = fn;
+}
+#endif
+
+static void wq_corrupt(const char *why) __attribute__((noreturn));
+static void wq_corrupt(const char *why)
+{
+    (void)why;
+    g_wq_corruption++;
+#ifdef WOS_HOST_TEST
+    if (g_wq_corrupt_handler)
+        g_wq_corrupt_handler();
+    for (;;) {
+    }
+#else
+    kpanic("invariant wait queue dilanggar");
+    __builtin_unreachable();
+#endif
+}
+
+uint32_t task_waitq_corruption(void)
+{
+    uint64_t flags = TASK_SAVE();
+    uint32_t n = g_wq_corruption;
+    TASK_RESTORE(flags);
+    return n;
+}
+
+uint32_t task_switch_contract_errors(void)
+{
+    return task_switch_contract_violations;
+}
+
+enum { WQ_ST_UNINIT = 0, WQ_ST_ACTIVE = 1, WQ_ST_DEAD = 2 };
+
+static int wq_state(const wos_waitq_t *wq)
+{
+    if (wq->magic == WOS_WAITQ_MAGIC)
+        return WQ_ST_ACTIVE;
+    if (wq->magic == WOS_WAITQ_DEAD)
+        return WQ_ST_DEAD;
+    if (wq->magic == 0)
+        return WQ_ST_UNINIT;
+    return -1; /* magic asing: objek tidak pernah diinisialisasi dengan benar */
+}
+
+static uint8_t slot_mark(const task_slot_t *t)
+{
+    return (uint8_t)((uint32_t)(t - g_tasks) + 1u);
+}
+
+/* Panjang rantai + validasi setiap entri. Dipanggil dengan IF=0.
+ * Mengembalikan panjang rantai; memanggil wq_corrupt() bila struktur rusak. */
+static uint32_t wq_walk(const wos_waitq_t *wq)
+{
+    uint32_t seen = 0;
+    uint32_t len = 0;
+    uint8_t cur = wq->head;
+
+    while (cur != 0) {
+        if (cur > WOS_TASK_MAX)
+            wq_corrupt("wq_next di luar rentang");
+        uint32_t slot = (uint32_t)(cur - 1u);
+        uint32_t bit = 1u << slot;
+        if (seen & bit)
+            wq_corrupt("slot duplikat dalam rantai");
+        seen |= bit;
+
+        const task_slot_t *t = &g_tasks[slot];
+        if (t->state != WOS_TASK_BLOCKED || t->wq != wq ||
+            t->wq_serial != wq->serial)
+            wq_corrupt("waiter tidak konsisten");
+
+        cur = t->wq_next;
+        len++;
+        if (len > WOS_TASK_MAX)
+            wq_corrupt("rantai melebihi kapasitas");
+    }
+
+    if (len != wq->count)
+        wq_corrupt("count tidak sama dengan panjang rantai");
+    if (len == 0 && (wq->tail != 0))
+        wq_corrupt("tail tidak konsisten saat kosong");
+    return len;
+}
+
+/* 1 = queue aktif dan sehat; 0 = dipensiunkan; korupsi -> wq_corrupt(). */
+static int wq_require_active(const wos_waitq_t *wq)
+{
+    int st = wq_state(wq);
+    if (st == WQ_ST_DEAD) {
+        g_wq_retired_use++;
+        return 0;
+    }
+    if (st != WQ_ST_ACTIVE)
+        wq_corrupt("queue belum diinisialisasi atau magic asing");
+    (void)wq_walk(wq);
+    return 1;
+}
+
+int wos_waitq_init(wos_waitq_t *wq)
+{
+    if (wq == 0)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    int st = wq_state(wq);
+
+    if (st == -1)
+        wq_corrupt("magic asing pada init");
+    if (st == WQ_ST_DEAD) {
+        g_wq_retired_use++;
+        TASK_RESTORE(flags);
+        return 0; /* pensiun permanen */
+    }
+    if (st == WQ_ST_ACTIVE) {
+        if (wq->count != 0) {
+            TASK_RESTORE(flags);
+            return 0; /* masih ada waiter: tidak boleh di-reset */
+        }
+        if (wq->serial >= WOS_WAITQ_SERIAL_MAX) {
+            /* Serial tidak pernah wrap: queue dipensiunkan. */
+            wq->magic = WOS_WAITQ_DEAD;
+            wq->head = 0;
+            wq->tail = 0;
+            wq->count = 0;
+            TASK_RESTORE(flags);
+            return 0;
+        }
+        wq->serial++;
+        wq->head = 0;
+        wq->tail = 0;
+        wq->count = 0;
+        TASK_RESTORE(flags);
+        return 1;
+    }
+
+    /* Belum pernah diinisialisasi (zero-initialized). */
+    wq->serial = 1;
+    wq->head = 0;
+    wq->tail = 0;
+    wq->count = 0;
+    wq->magic = WOS_WAITQ_MAGIC;
+    TASK_RESTORE(flags);
+    return 1;
+}
+
+/* Menautkan waiter di ekor. IF=0. 1 = berhasil, 0 = queue pensiun. */
+static int wq_append_locked(task_slot_t *t, wos_waitq_t *wq)
+{
+    int st = wq_state(wq);
+    if (st == WQ_ST_DEAD) {
+        g_wq_retired_use++;
+        return 0;
+    }
+    if (st != WQ_ST_ACTIVE)
+        wq_corrupt("block pada queue belum diinisialisasi");
+    if (wq->count >= WOS_TASK_MAX)
+        wq_corrupt("count melebihi kapasitas");
+    if (t->wq != 0)
+        wq_corrupt("task sudah berada di wait queue");
+
+    uint8_t mark = slot_mark(t);
+    t->wq = wq;
+    t->wq_serial = wq->serial;
+    t->wq_next = 0;
+
+    if (wq->tail == 0) {
+        wq->head = mark;
+    } else {
+        g_tasks[wq->tail - 1u].wq_next = mark;
+    }
+    wq->tail = mark;
+    wq->count++;
+
+    /* Publikasi paling akhir: BLOCKED hanya setelah rantai siap. */
+    t->state = WOS_TASK_BLOCKED;
+    return 1;
+}
+
+/* Melepas waiter dari rantai. IF=0. */
+static void wq_unlink_locked(wos_waitq_t *wq, task_slot_t *t)
+{
+    uint8_t want = slot_mark(t);
+    uint8_t prev = 0;
+    uint8_t cur = wq->head;
+
+    while (cur != 0 && cur != want) {
+        prev = cur;
+        cur = g_tasks[cur - 1u].wq_next;
+    }
+    if (cur == 0)
+        wq_corrupt("waiter tidak ditemukan di rantai");
+    if (wq->count == 0)
+        wq_corrupt("unlink pada queue kosong");
+
+    uint8_t next = g_tasks[cur - 1u].wq_next;
+    if (prev == 0)
+        wq->head = next;
+    else
+        g_tasks[prev - 1u].wq_next = next;
+    if (wq->tail == cur)
+        wq->tail = prev;
+
+    g_tasks[cur - 1u].wq_next = 0;
+    wq->count--;
+}
+
+/* Unlink + bersihkan metadata + READY. IF=0. t wajib BLOCKED. */
+static void wake_locked(task_slot_t *t)
+{
+    wos_waitq_t *wq = t->wq;
+    wos_task_id_t id = t->id;
+
+    if (wq == 0)
+        wq_corrupt("BLOCKED tanpa wait queue");
+    if (wq_state(wq) != WQ_ST_ACTIVE)
+        wq_corrupt("BLOCKED pada queue tidak aktif");
+    if (t->wq_serial != wq->serial)
+        wq_corrupt("serial wait queue tidak cocok");
+
+    wq_unlink_locked(wq, t);
+    t->wq = 0;
+    t->wq_serial = 0;
+    t->wq_next = 0;
+
+    /* Urutan N7.7.1: unlink -> rq_push -> publikasi READY. */
+    if (!rq_push(id))
+        wq_corrupt("rq_push gagal saat wake");
+    t->state = WOS_TASK_READY;
+}
+
+int task_wake(wos_task_id_t id)
+{
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state != WOS_TASK_BLOCKED) {
+        TASK_RESTORE(flags);
+        return 0; /* ID basi atau wake ganda: no-op sah */
+    }
+    wake_locked(t);
+    TASK_RESTORE(flags);
+    return 1;
+}
+
+int task_wake_one(wos_waitq_t *wq)
+{
+    if (wq == 0)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    if (!wq_require_active(wq) || wq->head == 0) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    wake_locked(&g_tasks[wq->head - 1u]);
+    TASK_RESTORE(flags);
+    return 1;
+}
+
+int task_wake_all(wos_waitq_t *wq)
+{
+    if (wq == 0)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    if (!wq_require_active(wq)) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+
+    int n = 0;
+    while (wq->head != 0) {
+        wake_locked(&g_tasks[wq->head - 1u]);
+        n++;
+    }
+    TASK_RESTORE(flags);
+    return n;
+}
+
+/* Transisi RUNNING -> BLOCKED. IF=0, sudah divalidasi pemanggil. */
+static int block_commit_locked(task_slot_t *t, wos_waitq_t *wq)
+{
+    if (!wq_append_locked(t, wq))
+        return 0;
+    g_blocks++;
+#ifdef WOS_HOST_TEST
+    g_test_block_last_id = t->id;
+#endif
+    return 1;
+}
+
+int task_block_on(wos_waitq_t *wq)
+{
+    if (wq == 0)
+        return 0;
+    if (TASK_IN_ISR() || !g_in_task || !TASK_IF_ENABLED())
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(task_current_id());
+    if (t == 0 || t->state != WOS_TASK_RUNNING) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    if (!block_commit_locked(t, wq)) {
+        TASK_RESTORE(flags);
+        return 0; /* queue pensiun: tidak pernah tidur */
+    }
+
+    /* IF sengaja tidak dipulihkan: transisi + switch berjalan dengan
+     * interrupt mati. Kontrak task_switch_blocked(): masuk IF=0. */
+    task_switch_blocked(&t->ctx, &g_bootstrap_ctx);
+#ifdef WOS_HOST_TEST
+    /* Stub host tidak melakukan switch nyata, jadi IF dipulihkan di sini. */
+    TASK_RESTORE(flags);
+#endif
+    return 1; /* resume: IF=1 */
+}
+
+int task_wait_on(wos_waitq_t *wq, int (*pred)(void *), void *arg)
+{
+    if (wq == 0 || pred == 0)
+        return 0;
+    if (TASK_IN_ISR() || !g_in_task || !TASK_IF_ENABLED())
+        return 0;
+
+    for (;;) {
+        uint64_t flags = TASK_SAVE();
+        task_slot_t *t = slot_by_id(task_current_id());
+        if (t == 0 || t->state != WOS_TASK_RUNNING) {
+            TASK_RESTORE(flags);
+            return 0;
+        }
+        if (pred(arg)) {
+            TASK_RESTORE(flags);
+            return 1; /* kondisi benar-benar terpenuhi */
+        }
+        if (!block_commit_locked(t, wq)) {
+            TASK_RESTORE(flags);
+            return 0;
+        }
+        task_switch_blocked(&t->ctx, &g_bootstrap_ctx);
+#ifdef WOS_HOST_TEST
+        TASK_RESTORE(flags); /* stub host: pulihkan simulasi IF */
+#endif
+        /* Resume: evaluasi ulang. Wake bukan jaminan kondisi terpenuhi. */
+    }
+}
+
+#ifndef WOS_HOST_TEST
+/* --- N7.7.2 demo/diagnostik: wake dari ISR timer --- */
+
+static volatile uint64_t g_demo_wake_id;
+static volatile uint64_t g_demo_wake_tick;
+static volatile int g_demo_wake_armed;
+static volatile int g_demo_wake_fired;
+static volatile uint64_t g_demo_wake_fired_tick;
+
+void task_demo_arm_isr_wake(wos_task_id_t id, uint64_t tick)
+{
+    uint64_t flags = TASK_SAVE();
+    g_demo_wake_id = (uint64_t)id;
+    g_demo_wake_tick = tick ? tick : (timer_ticks() + 1);
+    g_demo_wake_fired = 0;
+    g_demo_wake_armed = 1;
+    TASK_RESTORE(flags);
+}
+
+void task_demo_isr_tick(void)
+{
+    if (!g_demo_wake_armed)
+        return;
+    if (timer_ticks() < g_demo_wake_tick)
+        return;
+
+    g_demo_wake_armed = 0;
+    /* Wake dari ISR: hanya transisi state, tidak ada context switch. */
+    g_demo_wake_fired = task_wake((wos_task_id_t)g_demo_wake_id) ? 1 : -1;
+    g_demo_wake_fired_tick = timer_ticks();
+}
+
+int task_demo_isr_wake_state(void)
+{
+    return g_demo_wake_fired;
+}
+
+uint64_t task_demo_isr_wake_tick(void)
+{
+    return g_demo_wake_fired_tick;
+}
+#endif /* !WOS_HOST_TEST */
 
 /* --- N7.6c.4: antrean event input untuk task --- */
 
@@ -1197,6 +1682,13 @@ int task_selftest(void)
 #endif /* !WOS_HOST_TEST */
 
 #ifdef WOS_HOST_TEST
+static int g_test_block_stay;
+
+void task_test_set_block_stub(int stay)
+{
+    g_test_block_stay = stay;
+}
+
 /* Host tidak menjalankan assembly. Stub ini hanya agar jalur penolakan
  * task_run_once() dapat diuji; pemanggilan yang lolos validasi tidak boleh
  * terjadi di test. */
@@ -1204,6 +1696,37 @@ void task_switch(wos_task_context_t *from, const wos_task_context_t *to)
 {
     (void)from;
     (void)to;
+}
+
+/*
+ * Stub N7.7.2. Host tidak dapat berpindah context, jadi stub ini
+ * MENSIMULASIKAN apa yang dilakukan bootstrap: task yang baru saja block
+ * langsung "dibangunkan" dan dikembalikan sebagai RUNNING. Ini hanya untuk
+ * menguji bookkeeping dan loop task_wait_on(); perilaku assembly, IF, dan
+ * urutan dispatch nyata hanya dibuktikan di QEMU.
+ */
+void task_switch_blocked(wos_task_context_t *from,
+                         const wos_task_context_t *to)
+{
+    (void)from;
+    (void)to;
+
+    if (g_test_block_stay)
+        return; /* biarkan BLOCKED; test akan wake sendiri */
+
+    task_slot_t *t = slot_by_id(g_test_block_last_id);
+    g_test_block_last_id = 0;
+    if (t == 0 || t->state != WOS_TASK_BLOCKED)
+        return;
+
+    wos_waitq_t *wq = t->wq;
+    if (wq != 0 && wq->magic == WOS_WAITQ_MAGIC) {
+        wq_unlink_locked(wq, t);
+        t->wq = 0;
+        t->wq_serial = 0;
+        t->wq_next = 0;
+    }
+    t->state = WOS_TASK_RUNNING;
 }
 
 int task_run_once(wos_task_id_t id)
@@ -1315,6 +1838,9 @@ void task_test_reset(void)
     g_inq_delivered = 0;
     g_inq_dropped = 0;
     memset(g_inq, 0, sizeof(g_inq));
+    g_wq_corruption = 0;
+    g_wq_retired_use = 0;
+    g_test_block_stay = 0;
     memset(&g_bootstrap_ctx, 0, sizeof(g_bootstrap_ctx));
     memset(&g_runtime, 0, sizeof(g_runtime));
 }

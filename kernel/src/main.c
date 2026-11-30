@@ -561,6 +561,224 @@ static void task_demo_deferred(void)
                    : 0;
 }
 
+/* --- N7.7.2: block/wake demo --- */
+
+static wos_waitq_t g_blk_wq_simple;
+static wos_waitq_t g_blk_wq_reblock;
+static wos_waitq_t g_blk_wq_isr;
+
+static volatile int g_blk_flag_simple;
+static volatile int g_blk_count_reblock;
+static volatile int g_blk_flag_isr;
+
+static int g_blk_init_ok;
+static int g_blk_simple_blocks;
+static int g_blk_simple_wakes;
+static int g_blk_simple_ran;
+static int g_blk_simple_if_before;
+static int g_blk_simple_if_after;
+static int g_blk_reblock_ran;
+static int g_blk_isr_blocks;
+static int g_blk_isr_ran;
+static int g_blk_isr_if_after;
+static int g_blk_isr_state;
+static int g_blk_slices;
+static int g_blk_invariants;
+static uint32_t g_blk_queued_after;
+static uint32_t g_blk_used_after;
+static uint64_t g_blk_stack_after;
+static uint64_t g_blk_blocks_total;
+static uint64_t g_blk_switch_violations;
+static uint64_t g_blk_hlt_before;
+static uint64_t g_blk_hlt_after;
+static int g_blk_hlt_ok;
+static int g_blk_ok;
+
+static wos_task_id_t g_blk_isr_id;
+
+static int blk_pred_simple(void *arg)
+{
+    (void)arg;
+    return g_blk_flag_simple != 0;
+}
+
+static int blk_pred_reblock(void *arg)
+{
+    (void)arg;
+    return g_blk_count_reblock >= 2;
+}
+
+static int blk_pred_isr(void *arg)
+{
+    (void)arg;
+    return g_blk_flag_isr != 0;
+}
+
+static void blk_wait_simple(void *arg)
+{
+    (void)arg;
+    g_blk_simple_if_before = irq_interrupts_enabled();
+    g_blk_simple_blocks++;
+    (void)task_wait_on(&g_blk_wq_simple, blk_pred_simple, 0);
+    g_blk_simple_if_after = irq_interrupts_enabled();
+    g_blk_simple_ran++;
+}
+
+static void blk_wake_simple(void *arg)
+{
+    (void)arg;
+    g_blk_flag_simple = 1;
+    g_blk_simple_wakes = task_wake_all(&g_blk_wq_simple);
+}
+
+static void blk_wait_reblock(void *arg)
+{
+    (void)arg;
+    (void)task_wait_on(&g_blk_wq_reblock, blk_pred_reblock, 0);
+    g_blk_reblock_ran++;
+}
+
+static void blk_wake_reblock(void *arg)
+{
+    (void)arg;
+    /* Wake pertama: predikat masih false -> waiter harus block lagi. */
+    g_blk_count_reblock = 1;
+    (void)task_wake_all(&g_blk_wq_reblock);
+    (void)task_yield();
+    /* Wake kedua: predikat benar. */
+    g_blk_count_reblock = 2;
+    (void)task_wake_all(&g_blk_wq_reblock);
+}
+
+static void blk_wait_isr(void *arg)
+{
+    (void)arg;
+    g_blk_isr_blocks++;
+    g_blk_isr_id = task_current_id();
+    (void)task_wait_on(&g_blk_wq_isr, blk_pred_isr, 0);
+    g_blk_isr_if_after = irq_interrupts_enabled();
+    g_blk_isr_ran++;
+}
+
+static void blk_arm_isr(void *arg)
+{
+    (void)arg;
+    g_blk_flag_isr = 1;
+    task_demo_arm_isr_wake(g_blk_isr_id, 0);
+}
+
+static int blk_run_pair(const char *n1, wos_task_entry_t e1, const char *n2,
+                        wos_task_entry_t e2, int max_slices)
+{
+    wos_task_id_t a = task_create(n1, e1, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t b = task_create(n2, e2, 0, WOS_TASK_STACK_MIN);
+    if (a == 0 || b == 0)
+        return -1;
+
+    int slices = 0;
+    while (slices < max_slices && task_dispatch())
+        slices++;
+    return slices;
+}
+
+static void dump_block(void)
+{
+    kputs("\n-- block/wake --\n");
+    kprintf_kv("blk_waitq_init_ok", g_blk_init_ok);
+    kprintf_kv("blk_simple_blocks", g_blk_simple_blocks);
+    kprintf_kv("blk_simple_wakes", g_blk_simple_wakes);
+    kprintf_kv("blk_simple_ran", g_blk_simple_ran);
+    kprintf_kv("blk_simple_if_before", g_blk_simple_if_before);
+    kprintf_kv("blk_simple_if_after", g_blk_simple_if_after);
+    kprintf_kv("blk_reblock_ran", g_blk_reblock_ran);
+    kprintf_kv("blk_isr_blocks", g_blk_isr_blocks);
+    kprintf_kv("blk_isr_ran", g_blk_isr_ran);
+    kprintf_kv("blk_isr_if_after", g_blk_isr_if_after);
+    kprintf_kv("blk_isr_wake_state", g_blk_isr_state);
+    kprintf_kv("blk_slices", g_blk_slices);
+    kprintf_kv("blk_blocks_total", g_blk_blocks_total);
+    kprintf_kv("blk_hlt_during_block", g_blk_hlt_after - g_blk_hlt_before);
+    kprintf_kv("blk_hlt_ok", g_blk_hlt_ok);
+    kprintf_kv("blk_queued_after", g_blk_queued_after);
+    kprintf_kv("blk_used_after", g_blk_used_after);
+    kprintf_kv("blk_stack_bytes_after", g_blk_stack_after);
+    kprintf_kv("blk_invariants", g_blk_invariants);
+    kprintf_kv("blk_wq_corruption", task_waitq_corruption());
+    kprintf_kv("blk_switch_contract_errors", task_switch_contract_errors());
+    kprintf_kv("blk_switch_violations", g_blk_switch_violations);
+    kprintf_kv("blk_ok", g_blk_ok);
+}
+
+static void task_demo_block(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_blk_ok = 0;
+        return;
+    }
+
+    wos_task_stats_t before;
+    task_get_stats(&before);
+
+    g_blk_init_ok = (wos_waitq_init(&g_blk_wq_simple) &&
+                     wos_waitq_init(&g_blk_wq_reblock) &&
+                     wos_waitq_init(&g_blk_wq_isr))
+                        ? 1
+                        : 0;
+
+    /* Pasangan 1: block sederhana, wake_all dari task lain. */
+    int s1 = blk_run_pair("blk-w1", blk_wait_simple, "blk-k1", blk_wake_simple,
+                          16);
+    /* Pasangan 2: wake pertama spurious, waiter harus block lagi. */
+    int s2 = blk_run_pair("blk-w2", blk_wait_reblock, "blk-k2",
+                          blk_wake_reblock, 24);
+    /* Pasangan 3: waiter block, task lain meng-arm ISR timer lalu keluar. */
+    int s3 = blk_run_pair("blk-w3", blk_wait_isr, "blk-k3", blk_arm_isr, 16);
+
+    g_blk_slices = s1 + s2 + s3;
+
+    /* Semua task lain sudah selesai; hanya blk-w3 yang BLOCKED. HLT harus
+     * dapat berjalan, dan wake dari ISR timer yang membangunkan task. */
+    idle_stats_t is0;
+    idle_get_stats(&is0);
+    g_blk_hlt_before = is0.hlt_count;
+
+    int spins = 0;
+    while (g_blk_isr_ran == 0 && spins < 20000) {
+        (void)idle_step();
+        (void)task_dispatch();
+        spins++;
+    }
+
+    idle_stats_t is1;
+    idle_get_stats(&is1);
+    g_blk_hlt_after = is1.hlt_count;
+    g_blk_hlt_ok = (g_blk_hlt_after > g_blk_hlt_before) ? 1 : 0;
+    g_blk_isr_state = task_demo_isr_wake_state();
+
+    wos_task_stats_t after;
+    task_get_stats(&after);
+    g_blk_blocks_total = after.blocks - before.blocks;
+    g_blk_switch_violations = after.switch_violations;
+    g_blk_queued_after = after.queued;
+    g_blk_used_after = after.used;
+    g_blk_stack_after = after.stack_bytes;
+    g_blk_invariants = task_check_invariants();
+
+    g_blk_ok = (g_blk_init_ok == 1 && g_blk_simple_blocks == 1 &&
+                g_blk_simple_wakes == 1 && g_blk_simple_ran == 1 &&
+                g_blk_simple_if_before == 1 && g_blk_simple_if_after == 1 &&
+                g_blk_reblock_ran == 1 && g_blk_isr_blocks == 1 &&
+                g_blk_isr_ran == 1 && g_blk_isr_if_after == 1 &&
+                g_blk_isr_state == 1 && g_blk_blocks_total == 4 &&
+                g_blk_hlt_ok == 1 && g_blk_queued_after == 0 &&
+                g_blk_used_after == 0 && g_blk_stack_after == 0 &&
+                g_blk_invariants == 0 && g_blk_switch_violations == 0 &&
+                task_waitq_corruption() == 0 &&
+                task_switch_contract_errors() == 0)
+                   ? 1
+                   : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -584,6 +802,7 @@ static void dump_task(void)
     kprintf_kv("task_reaped", st.reaped);
     kprintf_kv("task_canary_failures", st.canary_failures);
     kprintf_kv("task_queued", st.queued);
+    kprintf_kv("task_blocks", st.blocks);
     kprintf_kv("task_input_capacity", WOS_TASK_INPUT_CAPACITY);
     kprintf_kv("task_input_pending", task_input_pending());
     kprintf_kv("task_input_delivered", task_input_delivered());
@@ -867,6 +1086,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.6c.3: deferred work -> task, setelah snapshot boot tercetak. */
     task_demo_deferred();
     dump_deferred();
+
+    /* N7.7.2: block/wake + wait queue, setelah snapshot boot tercetak. */
+    task_demo_block();
+    dump_block();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

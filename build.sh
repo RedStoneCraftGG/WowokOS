@@ -182,6 +182,13 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_input.exe"
 
+    echo "== unit test host (wait queue) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \
+          "$ROOT/tests/test_waitq.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_waitq.exe"
+
     echo "== unit test host (loop idle) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_idle.exe" \
           "$ROOT/tests/test_idle.c" \
