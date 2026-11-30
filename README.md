@@ -1620,8 +1620,10 @@ typedef struct {
 
 - Kapasitas tetap **32 event**, alokasi statis, FIFO.
 - Penuh → event **baru** dibuang dan dihitung di `task_input_dropped()`; event
-  lama tidak ditimpa (drop-newest). Satu tombol menghasilkan dua event
-  (make + break), jadi 32 slot menampung 16 tombol terakhir.
+  lama yang belum dikonsumsi tetap dipertahankan (drop-newest). Antrean tidak
+  bergeser ke event yang lebih baru: selama isinya belum dikuras, ketikan
+  berikutnya ikut dibuang. Satu tombol menghasilkan dua event (make + break),
+  jadi 32 slot menampung 16 tombol yang belum dikonsumsi.
 - Shell tidak terpengaruh overflow ini: antrean shell punya kapasitas dan
   penghitungnya sendiri (64), dan tetap dilaporkan seperti baseline.
 

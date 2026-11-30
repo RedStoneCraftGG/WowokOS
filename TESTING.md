@@ -2026,7 +2026,7 @@ riwayat, buffer penuh, hist) tetap lulus, ditambah:
 demo/diagnostik untuk menguji API input task, bukan mekanisme input utama
 kernel; shell tetap konsumen utama lewat `input_get()`.
 
-## Keterbatasan yang diketahui (status N1–N7.6c.4)
+## Keterbatasan yang diketahui (status N1–N7.6c.4.1)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
