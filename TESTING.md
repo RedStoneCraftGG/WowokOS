@@ -2086,7 +2086,7 @@ agar test dapat memeriksa state). Karena itu test ini membuktikan
 ### Unit test host
 
 ```
-ok  289 lulus, 0 gagal (mutex + semaphore)
+ok  354 lulus, 0 gagal (mutex + semaphore)
 ```
 
 `tests/test_sync.c` me-link `sync.c` + `task.c` + `kwork.c`. Host tidak
@@ -2113,6 +2113,10 @@ diperiksa. Test ini membuktikan **bookkeeping**, bukan context switch.
 | S15 queue pensiun | fast path berhasil; jalur blocking → 0 tanpa menautkan waiter |
 | S16 audit | owner basi terdeteksi; `count > max` terdeteksi |
 | S17 kebocoran | 8 siklus; `created == reaped == 8`, stack 0, heap 0, invariant 0 |
+| S18 objek belum init | mutex/semaphore zero-initialized: semua operasi → 0 tanpa panic dan tanpa mutasi; objek tetap dapat di-init setelahnya |
+| S19 konteks init | bootstrap → 1; ISR → 0; callback → 0; objek tidak berubah saat ditolak |
+| S20 saturasi counter | `acquisitions`/`contentions`/`posts`/`waits`/`overflows` berhenti di `UINT32_MAX`; ownership, `count`, dan nilai balik tidak terpengaruh |
+| S21 konteks audit | audit dari ISR → `WOS_SYNC_AUDIT_CTX`; dari task/bootstrap → 0 |
 
 ### Bukti runtime QEMU
 
@@ -2124,12 +2128,22 @@ diperiksa. Test ini membuktikan **bookkeeping**, bukan context switch.
 | `sync_sem_posts` / `sync_sem_waits` | 4 / 4 | pasangan post/wait seimbang |
 | `sync_sem_overflows` | 0 | tidak ada overflow tak terduga |
 | `sync_isr_post_state` / `sync_isr_ran` | 1 / 1 | `post` dari ISR timer membangunkan waiter |
-| `sync_hlt_during_wait` | 1 | CPU HLT saat task menunggu token |
+| `sync_waiter_blocked` | 1 | waiter sudah BLOCKED sebelum ISR di-arm |
+| `sync_hlt_ok` | 1 | minimal satu HLT terjadi selama menunggu (deterministik: ISR di-arm 2 tick ke depan) |
 | `sync_mutex_audit` / `sync_sem_audit` / `sync_invariants` | 0 / 0 / 0 | tidak ada pelanggaran |
+
+### tcal
+
+Build `WOS_FAULT_TIMER_CALIB` tidak pernah `sti` (IF=0), sehingga demo sync
+tidak dapat berjalan. Demo menandai dirinya `sync_skipped = 1` dan
+`sync_ok = 0`; CI meng-assert keduanya, sementara boot normal meng-assert
+`sync_skipped = 0` dan `sync_ok = 1`. Dengan begitu "sengaja dilewati" dapat
+dibedakan dari "gagal inisialisasi" — kegagalan init pada boot normal tetap
+membuat CI gagal lewat `sync_init_ok = 1`.
 
 ### Total host test
 
-21 suite, 8396 assertion, 0 gagal.
+21 suite, 8461 assertion, 0 gagal.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.3.2)
 

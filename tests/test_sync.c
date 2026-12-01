@@ -729,6 +729,178 @@ static void test_no_leak(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+/* --------------------- F1: objek belum diinisialisasi ---------------- */
+
+static void test_uninitialized_objects(void)
+{
+    printf("[S18 objek belum diinisialisasi ditolak tanpa panic]\n");
+    env_reset();
+
+    /* Zero-initialized: magic queue 0. */
+    wos_mutex_t m;
+    memset(&m, 0, sizeof(m));
+    wos_sem_t s;
+    memset(&s, 0, sizeof(s));
+
+    /* Bootstrap: konteks sudah ditolak lebih dulu; uji dari task. */
+    wos_task_id_t a = begin_task("un-a");
+    CHECK(a != 0);
+
+    CHECK_EQ(wos_mutex_lock(&m), 0);
+    CHECK_EQ(wos_mutex_try_lock(&m), 0);
+    CHECK_EQ(wos_mutex_unlock(&m), 0);
+    CHECK_EQ(m.owner, 0); /* tidak ada mutasi */
+
+    CHECK_EQ(wos_sem_wait(&s), 0);     /* dulu panic di wq_append */
+    CHECK_EQ(wos_sem_try_wait(&s), 0);
+    CHECK_EQ(wos_sem_post(&s), 0);
+    CHECK_EQ(s.count, 0);
+    CHECK_EQ(s.posts, 0);
+    CHECK_EQ(s.overflows, 0);
+
+    /* Objek tetap dapat diinisialisasi setelahnya. */
+    CHECK_EQ(wos_mutex_init(&m), 1);
+    CHECK_EQ(wos_sem_init(&s, 1, 2), 1);
+    CHECK_EQ(wos_mutex_lock(&m), 1);
+    CHECK_EQ(wos_mutex_unlock(&m), 1);
+    CHECK_EQ(wos_sem_try_wait(&s), 1);
+
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+/* --------------------- F2: konteks inisialisasi ---------------------- */
+
+static wos_mutex_t g_init_mutex;
+static wos_sem_t g_init_sem;
+static int g_init_mutex_isr = -1;
+static int g_init_sem_isr = -1;
+static int g_init_mutex_cb = -1;
+static int g_init_sem_cb = -1;
+
+static void cb_init(void *ctx)
+{
+    (void)ctx;
+    g_init_mutex_cb = wos_mutex_init(&g_init_mutex);
+    g_init_sem_cb = wos_sem_init(&g_init_sem, 0, 2);
+}
+
+static void test_init_contexts(void)
+{
+    printf("[S19 init hanya dari bootstrap/task]\n");
+    env_reset();
+
+    memset(&g_init_mutex, 0, sizeof(g_init_mutex));
+    memset(&g_init_sem, 0, sizeof(g_init_sem));
+
+    /* Bootstrap: boleh. */
+    CHECK_EQ(wos_mutex_init(&g_init_mutex), 1);
+    CHECK_EQ(wos_sem_init(&g_init_sem, 0, 2), 1);
+
+    /* ISR: ditolak, objek tidak berubah. */
+    memset(&g_init_mutex, 0, sizeof(g_init_mutex));
+    memset(&g_init_sem, 0, sizeof(g_init_sem));
+    g_in_isr = 1;
+    g_init_mutex_isr = wos_mutex_init(&g_init_mutex);
+    g_init_sem_isr = wos_sem_init(&g_init_sem, 0, 2);
+    g_in_isr = 0;
+    CHECK_EQ(g_init_mutex_isr, 0);
+    CHECK_EQ(g_init_sem_isr, 0);
+    CHECK_EQ(g_init_mutex.wq.magic, 0);
+    CHECK_EQ(g_init_sem.wq.magic, 0);
+
+    /* Callback work queue: ditolak. */
+    CHECK_EQ(kwork_schedule(cb_init, 0), 1);
+    CHECK_EQ(kwork_run(1), 1);
+    CHECK_EQ(g_init_mutex_cb, 0);
+    CHECK_EQ(g_init_sem_cb, 0);
+    CHECK_EQ(g_init_mutex.wq.magic, 0);
+    CHECK_EQ(g_init_sem.wq.magic, 0);
+
+    /* Masih dapat diinisialisasi dari bootstrap setelahnya. */
+    CHECK_EQ(wos_mutex_init(&g_init_mutex), 1);
+    CHECK_EQ(wos_sem_init(&g_init_sem, 0, 2), 1);
+}
+
+/* --------------------- F4: saturasi counter -------------------------- */
+
+static void test_counter_saturation(void)
+{
+    printf("[S20 counter diagnostik saturasi, bukan wrap]\n");
+    env_reset();
+
+    wos_mutex_t m = WOS_MUTEX_INIT;
+    wos_sem_t s = { WOS_WAITQ_INIT, 0, 0, 0, 0, 0 };
+    CHECK_EQ(wos_mutex_init(&m), 1);
+    CHECK_EQ(wos_sem_init(&s, 0, 4), 1);
+
+    wos_task_id_t a = begin_task("sat-a");
+    CHECK(a != 0);
+
+    /* acquisitions saturasi, ownership tetap benar. */
+    m.acquisitions = 0xFFFFFFFFu;
+    CHECK_EQ(wos_mutex_lock(&m), 1);
+    CHECK_EQ(m.owner, a);
+    CHECK_EQ(m.acquisitions, 0xFFFFFFFFu);
+    CHECK_EQ(wos_mutex_unlock(&m), 1);
+
+    /* contentions saturasi. */
+    m.contentions = 0xFFFFFFFFu;
+    CHECK_EQ(wos_mutex_try_lock(&m), 1);
+    CHECK_EQ(m.contentions, 0xFFFFFFFFu);
+    CHECK_EQ(wos_mutex_unlock(&m), 1);
+
+    /* posts/waits saturasi; count tetap akurat. */
+    s.posts = 0xFFFFFFFFu;
+    s.waits = 0xFFFFFFFFu;
+    CHECK_EQ(wos_sem_post(&s), 1);
+    CHECK_EQ(s.count, 1);
+    CHECK_EQ(s.posts, 0xFFFFFFFFu);
+    CHECK_EQ(wos_sem_try_wait(&s), 1);
+    CHECK_EQ(s.count, 0);
+    CHECK_EQ(s.waits, 0xFFFFFFFFu);
+
+    /* overflows saturasi; post tetap ditolak saat penuh. */
+    s.overflows = 0xFFFFFFFFu;
+    CHECK_EQ(wos_sem_post(&s), 1);
+    CHECK_EQ(wos_sem_post(&s), 1);
+    CHECK_EQ(wos_sem_post(&s), 1);
+    CHECK_EQ(wos_sem_post(&s), 1);
+    CHECK_EQ(wos_sem_post(&s), 0); /* penuh */
+    CHECK_EQ(s.count, 4);
+    CHECK_EQ(s.overflows, 0xFFFFFFFFu);
+
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+/* --------------------- F5: konteks audit ----------------------------- */
+
+static void test_audit_context(void)
+{
+    printf("[S21 audit ditolak dari ISR]\n");
+    env_reset();
+
+    wos_mutex_t m = WOS_MUTEX_INIT;
+    wos_sem_t s = { WOS_WAITQ_INIT, 0, 0, 0, 0, 0 };
+    CHECK_EQ(wos_mutex_init(&m), 1);
+    CHECK_EQ(wos_sem_init(&s, 0, 2), 1);
+
+    CHECK_EQ(wos_mutex_audit(&m), 0);
+    CHECK_EQ(wos_sem_audit(&s), 0);
+
+    g_in_isr = 1;
+    CHECK_EQ(wos_mutex_audit(&m), WOS_SYNC_AUDIT_CTX);
+    CHECK_EQ(wos_sem_audit(&s), WOS_SYNC_AUDIT_CTX);
+    g_in_isr = 0;
+
+    /* Tetap berfungsi setelah konteks kembali normal. */
+    CHECK_EQ(wos_mutex_audit(&m), 0);
+    CHECK_EQ(wos_sem_audit(&s), 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -750,6 +922,10 @@ int main(void)
     test_sem_isr();
     test_retired_queue();
     test_audit();
+    test_uninitialized_objects();
+    test_init_contexts();
+    test_counter_saturation();
+    test_audit_context();
     test_no_leak();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

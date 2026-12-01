@@ -36,16 +36,21 @@
 typedef struct {
     wos_waitq_t wq;
     wos_task_id_t owner;
-    uint32_t acquisitions; /* diagnostik: lock berhasil */
-    uint32_t contentions;  /* diagnostik: lock yang harus menunggu */
+    /* Diagnostik, saturasi di UINT32_MAX (tidak pernah wrap) dan tidak
+     * memengaruhi ownership maupun nilai balik API. */
+    uint32_t acquisitions; /* lock berhasil */
+    uint32_t contentions;  /* lock yang harus menunggu */
 } wos_mutex_t;
 
 #define WOS_MUTEX_INIT { WOS_WAITQ_INIT, 0, 0, 0 }
 
 /*
- * 1 = siap dipakai. 0 = NULL, dipanggil dari callback work queue, queue
- * pensiun, atau objek masih aktif (owner != 0 atau masih ada waiter) sehingga
- * re-init akan membuang state.
+ * 1 = siap dipakai. 0 = NULL, dipanggil dari ISR atau callback work queue,
+ * queue pensiun, atau objek masih aktif (owner != 0 atau masih ada waiter)
+ * sehingga re-init akan membuang state.
+ *
+ * Konteks yang diizinkan: bootstrap dan task. ISR dan callback work queue
+ * ditolak karena init mengubah state objek.
  */
 int wos_mutex_init(wos_mutex_t *mutex);
 
@@ -71,6 +76,10 @@ int wos_mutex_unlock(wos_mutex_t *mutex);
 /*
  * Counting semaphore. 0 <= count <= max; binary semaphore = max 1.
  *
+ * Objek yang belum diinisialisasi (magic queue 0) ditolak oleh semua operasi
+ * dengan nilai balik 0, bukan panic. Queue pensiun tetap mengizinkan fast
+ * path dan menolak jalur blocking.
+ *
  * Setiap post yang berhasil menaikkan count dan memanggil task_wake_one()
  * TANPA SYARAT (no-op bila tidak ada waiter). Kondisi "hanya saat count
  * berubah 0->1" menyebabkan lost wake-up ketika dua post terjadi sebelum
@@ -80,14 +89,20 @@ typedef struct {
     wos_waitq_t wq;
     uint32_t count;
     uint32_t max;
+    /* Diagnostik, saturasi di UINT32_MAX. Konservasi token
+     * (initial + posts - waits == count) hanya berlaku sampai salah satu
+     * counter saturasi; saturasi tidak memengaruhi count maupun wake-up. */
     uint32_t posts;     /* post berhasil */
     uint32_t waits;     /* wait berhasil */
     uint32_t overflows; /* post ditolak karena count == max */
 } wos_sem_t;
 
 /*
- * 1 = siap. 0 = NULL, max == 0, initial > max, dipanggil dari callback,
- * queue pensiun, atau objek masih aktif (count != 0 atau ada waiter).
+ * 1 = siap. 0 = NULL, max == 0, initial > max, dipanggil dari ISR atau
+ * callback work queue, queue pensiun, atau objek masih aktif (count != 0
+ * atau ada waiter).
+ *
+ * Konteks yang diizinkan: bootstrap dan task.
  */
 int wos_sem_init(wos_sem_t *sem, uint32_t initial, uint32_t max);
 
@@ -107,7 +122,21 @@ int wos_sem_post(wos_sem_t *sem);
 
 /* --------------------------- diagnostik ------------------------------ */
 
-/* 0 = sehat; >0 = kode temuan (owner basi, count > max, queue rusak). */
+/* Nilai balik audit bila dipanggil dari konteks yang tidak diizinkan (ISR). */
+#define WOS_SYNC_AUDIT_CTX (-1)
+
+/*
+ * 0 = sehat; >0 = kode temuan (owner basi, count > max, queue rusak);
+ * WOS_SYNC_AUDIT_CTX bila dipanggil dari ISR.
+ *
+ * Konteks: task atau bootstrap, bukan ISR (audit memanggil
+ * task_check_invariants() yang memindai 32 slot dengan interrupt mati).
+ *
+ * Audit bersifat BEST-EFFORT, bukan snapshot atomik: bagian owner/count
+ * dibaca di dalam satu critical section, bagian queue diperiksa setelahnya,
+ * sehingga ISR dapat mengubah state di antara keduanya. Nilai baliknya untuk
+ * diagnostik, bukan untuk keputusan sinkronisasi.
+ */
 int wos_mutex_audit(const wos_mutex_t *mutex);
 int wos_sem_audit(const wos_sem_t *sem);
 

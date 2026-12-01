@@ -792,6 +792,9 @@ static volatile uint32_t g_sync_consumed;
 static volatile int g_sync_isr_ran;
 
 static int g_sync_init_ok;
+static int g_sync_skipped;
+static int g_sync_waiter_blocked;
+static int g_sync_hlt_ok;
 static int g_sync_isr_state;
 static int g_sync_mutex_audit;
 static int g_sync_sem_audit;
@@ -843,7 +846,9 @@ static void sync_isr_waiter(void *arg)
 static void sync_isr_arm(void *arg)
 {
     (void)arg;
-    wos_sem_demo_arm_isr_post(&g_sync_isr_sem, 0);
+    /* Target dua tick ke depan: menjamin minimal satu HLT terjadi setelah
+     * arm dan sebelum post, sehingga pengukuran HLT deterministik. */
+    wos_sem_demo_arm_isr_post(&g_sync_isr_sem, timer_ticks() + 2);
 }
 
 static int sync_run_until_idle(int max_slices)
@@ -858,6 +863,7 @@ static void dump_sync(void)
 {
     kputs("\n-- sync (mutex + semaphore) --\n");
     kprintf_kv("sync_init_ok", g_sync_init_ok);
+    kprintf_kv("sync_skipped", g_sync_skipped);
     kprintf_kv("sync_mutex_total", g_sync_counter);
     kprintf_kv("sync_mutex_locks", g_sync_locks);
     kprintf_kv("sync_mutex_contention", g_sync_mutex.contentions);
@@ -868,7 +874,9 @@ static void dump_sync(void)
     kprintf_kv("sync_sem_overflows", g_sync_sem.overflows);
     kprintf_kv("sync_isr_post_state", g_sync_isr_state);
     kprintf_kv("sync_isr_ran", g_sync_isr_ran);
+    kprintf_kv("sync_waiter_blocked", g_sync_waiter_blocked);
     kprintf_kv("sync_hlt_during_wait", g_sync_hlt_after - g_sync_hlt_before);
+    kprintf_kv("sync_hlt_ok", g_sync_hlt_ok);
     kprintf_kv("sync_mutex_audit", g_sync_mutex_audit);
     kprintf_kv("sync_sem_audit", g_sync_sem_audit);
     kprintf_kv("sync_invariants", g_sync_invariants);
@@ -878,9 +886,13 @@ static void dump_sync(void)
 static void task_demo_sync(void)
 {
     if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        /* Demo sengaja dilewati: lingkungan tidak menyediakan IF/timer.
+         * Dibedakan dari kegagalan init lewat sync_skipped. */
+        g_sync_skipped = 1;
         g_sync_ok = 0;
         return;
     }
+    g_sync_skipped = 0;
 
     g_sync_init_ok = (wos_mutex_init(&g_sync_mutex) &&
                       wos_sem_init(&g_sync_sem, 0, 8) &&
@@ -912,18 +924,32 @@ static void task_demo_sync(void)
     (void)sync_run_until_idle(512);
     g_sync_sem_left = g_sync_sem.count;
 
-    /* 3: post dari ISR timer membangunkan waiter. */
+    /* 3: post dari ISR timer. Waiter HARUS sudah BLOCKED sebelum ISR
+     * di-arm, supaya wake-up dan HLT diukur pada kondisi yang pasti. */
     wos_task_id_t w = task_create("sync-w", sync_isr_waiter, 0, WOS_TASK_STACK_MIN);
-    wos_task_id_t a = task_create("sync-a", sync_isr_arm, 0, WOS_TASK_STACK_MIN);
-    if (w == 0 || a == 0) {
+    if (w == 0) {
         g_sync_ok = 0;
         return;
     }
-    (void)sync_run_until_idle(8);
+    (void)sync_run_until_idle(8); /* W memblokir; tidak ada task READY */
+
+    wos_task_info_t wi;
+    g_sync_waiter_blocked =
+        (task_get_info(w, &wi) && wi.state == WOS_TASK_BLOCKED &&
+         g_sync_isr_sem.wq.count == 1)
+            ? 1
+            : 0;
 
     idle_stats_t is0;
     idle_get_stats(&is0);
     g_sync_hlt_before = is0.hlt_count;
+
+    wos_task_id_t a = task_create("sync-a", sync_isr_arm, 0, WOS_TASK_STACK_MIN);
+    if (a == 0) {
+        g_sync_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8); /* A meng-arm ISR lalu keluar */
 
     int spins = 0;
     while (!g_sync_isr_ran && spins < 20000) {
@@ -935,6 +961,7 @@ static void task_demo_sync(void)
     idle_stats_t is1;
     idle_get_stats(&is1);
     g_sync_hlt_after = is1.hlt_count;
+    g_sync_hlt_ok = (g_sync_hlt_after > g_sync_hlt_before) ? 1 : 0;
     g_sync_isr_state = wos_sem_demo_isr_state();
 
     g_sync_mutex_audit = wos_mutex_audit(&g_sync_mutex);
@@ -946,7 +973,8 @@ static void task_demo_sync(void)
                  g_sync_consumed == 4 && g_sync_sem_left == 0 &&
                  g_sync_sem.count == 0 && g_sync_sem.overflows == 0 &&
                  g_sync_isr_state == 1 && g_sync_isr_ran == 1 &&
-                 (g_sync_hlt_after > g_sync_hlt_before) &&
+                 g_sync_skipped == 0 && g_sync_waiter_blocked == 1 &&
+                 g_sync_hlt_ok == 1 &&
                  g_sync_mutex_audit == 0 && g_sync_sem_audit == 0 &&
                  g_sync_invariants == 0)
                     ? 1

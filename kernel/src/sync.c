@@ -38,6 +38,24 @@ extern int task_test_if_enabled(void);
 #endif
 
 /*
+ * 1 = objek siap dipakai: queue aktif atau dipensiunkan (fast path tetap
+ * boleh pada queue pensiun). 0 = belum diinisialisasi atau magic tidak
+ * dikenal. Dipanggil dengan IF=0 supaya pembacaan magic tersinkronisasi
+ * dengan wos_waitq_init().
+ */
+static int sync_obj_ready(const wos_waitq_t *wq)
+{
+    return wq->magic == WOS_WAITQ_MAGIC || wq->magic == WOS_WAITQ_DEAD;
+}
+
+/* Counter diagnostik saturasi: tidak pernah wrap, dan tidak pernah
+ * memengaruhi ownership, token, wake-up, atau nilai balik API. */
+static uint32_t sat_add(uint32_t v)
+{
+    return (v == 0xFFFFFFFFu) ? v : (v + 1u);
+}
+
+/*
  * ID task pemanggil yang benar-benar valid. task_current_id() saja tidak
  * cukup: nilainya dipakai sebagai owner, jadi harus dipastikan ID itu masih
  * menunjuk slot RUNNING yang hidup.
@@ -109,6 +127,10 @@ int wos_mutex_try_lock(wos_mutex_t *mutex)
         return 0;
 
     uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&mutex->wq)) { /* objek belum diinisialisasi */
+        SYNC_RESTORE(flags);
+        return 0;
+    }
     if (mutex->owner == me) { /* self-lock: tolak, jangan blokir */
         SYNC_RESTORE(flags);
         return 0;
@@ -135,18 +157,22 @@ int wos_mutex_lock(wos_mutex_t *mutex)
     int counted = 0;
     for (;;) {
         uint64_t flags = SYNC_SAVE();
+        if (!sync_obj_ready(&mutex->wq)) {
+            SYNC_RESTORE(flags);
+            return 0;
+        }
         if (mutex->owner == me) { /* self-lock: gagal tanpa menunggu */
             SYNC_RESTORE(flags);
             return 0;
         }
         if (mutex->owner == 0) {
             mutex->owner = me;
-            mutex->acquisitions++;
+            mutex->acquisitions = sat_add(mutex->acquisitions);
             SYNC_RESTORE(flags);
             return 1;
         }
         if (!counted) {
-            mutex->contentions++;
+            mutex->contentions = sat_add(mutex->contentions);
             counted = 1;
         }
         SYNC_RESTORE(flags);
@@ -160,7 +186,7 @@ int wos_mutex_lock(wos_mutex_t *mutex)
         flags = SYNC_SAVE();
         if (mutex->owner == 0) {
             mutex->owner = me;
-            mutex->acquisitions++;
+            mutex->acquisitions = sat_add(mutex->acquisitions);
             SYNC_RESTORE(flags);
             return 1;
         }
@@ -178,6 +204,10 @@ int wos_mutex_unlock(wos_mutex_t *mutex)
         return 0;
 
     uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&mutex->wq)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
     if (mutex->owner != me) { /* bukan owner, termasuk double unlock */
         SYNC_RESTORE(flags);
         return 0;
@@ -229,12 +259,16 @@ int wos_sem_try_wait(wos_sem_t *sem)
         return 0;
 
     uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&sem->wq)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
     if (sem->count == 0) {
         SYNC_RESTORE(flags);
         return 0;
     }
     sem->count--;
-    sem->waits++;
+    sem->waits = sat_add(sem->waits);
     SYNC_RESTORE(flags);
     return 1;
 }
@@ -246,9 +280,13 @@ int wos_sem_wait(wos_sem_t *sem)
 
     for (;;) {
         uint64_t flags = SYNC_SAVE();
+        if (!sync_obj_ready(&sem->wq)) {
+            SYNC_RESTORE(flags);
+            return 0;
+        }
         if (sem->count > 0) { /* fast path: tanpa wait queue */
             sem->count--;
-            sem->waits++;
+            sem->waits = sat_add(sem->waits);
             SYNC_RESTORE(flags);
             return 1;
         }
@@ -263,7 +301,7 @@ int wos_sem_wait(wos_sem_t *sem)
             continue;
         }
         sem->count--;
-        sem->waits++;
+        sem->waits = sat_add(sem->waits);
         SYNC_RESTORE(flags);
         return 1;
     }
@@ -275,13 +313,17 @@ int wos_sem_post(wos_sem_t *sem)
         return 0;
 
     uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&sem->wq)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
     if (sem->count >= sem->max) {
-        sem->overflows++;
+        sem->overflows = sat_add(sem->overflows);
         SYNC_RESTORE(flags);
         return 0;
     }
     sem->count++;
-    sem->posts++;
+    sem->posts = sat_add(sem->posts);
     /* Setiap post yang berhasil membangunkan satu waiter, bukan hanya pada
      * transisi 0->1: dua post sebelum waiter pertama berjalan harus tetap
      * membangunkan dua waiter. */
@@ -296,6 +338,12 @@ int wos_mutex_audit(const wos_mutex_t *mutex)
 {
     if (mutex == 0)
         return 1;
+    /* task_check_invariants() memindai 32 slot dengan interrupt mati dan
+     * didokumentasikan tidak untuk ISR. Audit adalah diagnostik best-effort,
+     * bukan snapshot atomik: bagian owner dibaca di dalam satu CS, bagian
+     * queue diperiksa setelahnya. */
+    if (SYNC_IN_ISR())
+        return WOS_SYNC_AUDIT_CTX;
 
     uint64_t flags = SYNC_SAVE();
     int err = 0;
@@ -317,6 +365,8 @@ int wos_sem_audit(const wos_sem_t *sem)
 {
     if (sem == 0)
         return 1;
+    if (SYNC_IN_ISR())
+        return WOS_SYNC_AUDIT_CTX;
 
     uint64_t flags = SYNC_SAVE();
     int err = 0;

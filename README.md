@@ -1763,13 +1763,16 @@ predikat di dalam critical section yang sama dengan transisi BLOCKED.
 
 | Fungsi | Konteks | Ringkas |
 |---|---|---|
-| `wos_mutex_init` / `wos_sem_init` | ISR/bootstrap/task (bukan callback) | 1 = siap |
+| `wos_mutex_init` / `wos_sem_init` | **bootstrap/task** (bukan ISR/callback) | 1 = siap |
 | `wos_mutex_try_lock` / `wos_mutex_lock` | **task saja** | 1 = didapat; `lock` menunggu tanpa batas |
 | `wos_mutex_unlock` | **task, owner** | 1 = dilepas + satu waiter dibangunkan |
 | `wos_sem_try_wait` / `wos_sem_wait` | **task saja** | 1 = token diambil |
 | `wos_sem_post` | **ISR/bootstrap/callback/task** | 1 = token ditambah |
 
-`wos_mutex_audit()` / `wos_sem_audit()` mengembalikan 0 bila sehat.
+`wos_mutex_audit()` / `wos_sem_audit()` mengembalikan 0 bila sehat,
+`WOS_SYNC_AUDIT_CTX` (-1) bila dipanggil dari ISR, dan kode >0 bila ada temuan.
+Audit bersifat **best-effort**, bukan snapshot atomik: bagian owner/count
+dibaca dalam satu critical section, bagian queue diperiksa setelahnya.
 
 ### Aturan perilaku
 
@@ -1801,13 +1804,20 @@ predikat di dalam critical section yang sama dengan transisi BLOCKED.
 
 ```
 -- sync (mutex + semaphore) --
+sync_init_ok = 1             sync_skipped = 0
 sync_mutex_total = 12        sync_mutex_locks = 12
 sync_mutex_contention = 2    sync_sem_consumed = 4
 sync_sem_left = 0            sync_sem_posts = 4
 sync_isr_post_state = 1      sync_isr_ran = 1
-sync_hlt_during_wait = 1     sync_invariants = 0
-sync_ok = 1
+sync_waiter_blocked = 1      sync_hlt_ok = 1
+sync_invariants = 0          sync_ok = 1
 ```
+
+Waiter dipastikan BLOCKED sebelum ISR di-arm, dan ISR di-arm untuk dua tick ke
+depan sehingga minimal satu HLT terjadi sebelum post — `sync_hlt_ok` karena itu
+deterministik, bukan bergantung timing. Pada build `tcal` (IF tidak tersedia)
+demo ditandai `sync_skipped = 1` dan `sync_ok = 0`, sehingga "dilewati" dapat
+dibedakan dari "gagal inisialisasi".
 
 Demo berjalan setelah dump boot, sehingga snapshot statistik sebelumnya tetap
 sah. Semua angka di atas berasal dari QEMU+OVMF; validasi hardware fisik dan
