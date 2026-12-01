@@ -127,7 +127,8 @@ INPUT_SCENARIO = [
 # N7.7.5.4: keyboard -> IPC. F1/F2/F3 tidak menghasilkan karakter (ch=0),
 # jadi tidak mengotori buffer baris shell, tetapi tetap menjadi event IRQ1.
 IPC_KBD_SCENARIO = [
-    # attach queue kapasitas 1 tanpa konsumen
+    # attach queue kapasitas 1 tanpa konsumen; percobaan kedua harus ditolak
+    ("type", "ipckbd"), ("key", "ret"),
     ("type", "ipckbd"), ("key", "ret"),
     # 3 tombol = 6 event; 1 tersimpan, 5 dibuang (deterministik: tak ada
     # konsumen yang menguras).
@@ -135,6 +136,8 @@ IPC_KBD_SCENARIO = [
     ("type", "ipckbd stat"), ("key", "ret"),
     # dua konsumen dibuat; masing-masing menguras sisa lalu BLOCKED
     ("type", "ipckbd run"), ("key", "ret"),
+    ("type", "ipckbd run"), ("key", "ret"),
+    # percobaan ketiga: kapasitas konsumen (2) sudah terpakai task hidup
     ("type", "ipckbd run"), ("key", "ret"),
     # IRQ1 menerbitkan event dan membangunkan receiver yang tertidur
     ("type", "ab"), ("key", "ret"),

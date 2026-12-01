@@ -81,6 +81,13 @@ typedef struct {
  *
  * `slots` wajib memenuhi precondition di atas (ukuran >= capacity, alignment
  * tipe, hidup selama queue dipakai).
+ *
+ * PRECONDITION KEPEMILIKAN: queue yang sedang dipakai subsistem lain -- mis.
+ * queue yang di-attach sebagai publisher input permanen lewat
+ * input_ipc_attach() -- TIDAK boleh di-init ulang, diganti storage-nya, atau
+ * diakhiri masa hidup storage-nya. IPC core tidak memiliki registry
+ * attachment dan TIDAK dapat mendeteksi hubungan tersebut; kontrak ini murni
+ * tanggung jawab pemanggil.
  */
 int wos_ipc_init(wos_ipc_t *q, wos_msg_t *slots, uint32_t capacity);
 

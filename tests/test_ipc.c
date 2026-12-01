@@ -1369,6 +1369,53 @@ static void test_block_fifo_and_leak(void)
     CHECK_EQ(wos_ipc_audit(&q), 0);
 }
 
+static void test_reinit_with_messages(void)
+{
+    printf("[P17 re-init queue aktif berisi pesan ditolak tanpa mutasi]\n");
+    env_reset();
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 4), 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 1, 2, 0x11);
+    CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+    mk_msg(&m, 2, 2, 0x22);
+    CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+    CHECK_EQ(q.count, 2);
+
+    uint32_t sent = q.sent;
+    uint32_t received = q.received;
+    uint32_t head = q.head;
+    uint32_t tail = q.tail;
+    uint32_t rx_serial = q.rx_wq.serial;
+    uint32_t tx_serial = q.tx_wq.serial;
+
+    /* Kedua queue aktif dan berisi pesan: init harus ditolak. */
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 0);
+
+    CHECK_EQ(q.count, 2);
+    CHECK_EQ(q.slots, g_slots); /* storage tidak diganti */
+    CHECK_EQ(q.capacity, 4);
+    CHECK_EQ(q.head, head);
+    CHECK_EQ(q.tail, tail);
+    CHECK_EQ(q.sent, sent);
+    CHECK_EQ(q.received, received);
+    CHECK_EQ(q.rx_wq.serial, rx_serial); /* wait queue tidak di-init ulang */
+    CHECK_EQ(q.tx_wq.serial, tx_serial);
+    CHECK_EQ(q.rx_wq.magic, WOS_WAITQ_MAGIC);
+
+    /* Pesan tetap utuh dan urut. */
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 1);
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 2);
+    CHECK_EQ(q.count, 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1389,6 +1436,7 @@ int main(void)
     test_audit_codes();
     test_corrupt_ring_no_oob();
     test_mixed_state_init();
+    test_reinit_with_messages();
     test_block_send_full();
     test_block_receive_empty();
     test_block_two_senders();

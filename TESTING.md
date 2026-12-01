@@ -2213,6 +2213,7 @@ ok  266 lulus, 0 gagal (IPC non-blocking)
 | P13 audit | kode 1 (belum siap), 3 (count > cap), 4 (indeks), 5 (penuh tapi head≠tail), 6 (count mismatch), 7 (len slot), `WOS_IPC_AUDIT_CTX` dari ISR |
 | P14 ring rusak | head 999 / count 9 / penuh dengan head≠tail → berhenti di panic, bukan akses `g_slots[999]` |
 | P15 konservasi | 64 ronde: `sent - received == count`, `count <= capacity`, audit 0 |
+| P17 re-init berisi pesan | kedua queue aktif + `count = 2`: init 0 tanpa mutasi (`slots`, capacity, head/tail, counter, serial wait queue tetap); pesan tetap utuh dan urut |
 | P16 mixed state | satu queue aktif + satu fresh → init 0 **tanpa mutasi**: `count`, `slots`, `capacity`, `head`, `tail`, `sent`, `received` utuh dan pesan lama masih dapat diterima; kedua arah campuran dan kasus `count == 0` juga ditolak; objek fresh/fresh tetap dapat di-init |
 
 Host hanya membuktikan bookkeeping; tidak ada context switch, ISR, atau HLT
@@ -2291,13 +2292,13 @@ sehingga ISR terbukti berjalan **sebelum** sender di-dispatch.
 ### Unit test host
 
 ```
-ok  108 lulus, 0 gagal (input -> ipc)
+ok  142 lulus, 0 gagal (input -> ipc)
 ```
 
 | Uji | Isi |
 |---|---|
 | K01 tanpa attachment | `publish` → 0; queue, `published`, dan `dropped` tidak berubah |
-| K02 attach tidak sah | NULL, `slots` NULL, capacity 0/65, queue pensiun, magic asing → 0 |
+| K02 attach tidak sah | NULL, `slots` NULL, capacity 0/65, queue pensiun, magic asing, **serta** `count > capacity`, `head`/`tail` di luar rentang, relasi modulo salah, penuh dengan `head != tail`, dan `len` slot rusak → 0 tanpa panic |
 | K03 attach + payload | attach valid, idempoten, queue kedua ditolak; `type`/`len`/payload utuh |
 | K04 copy semantics | sumber diubah setelah publish; isi queue tidak berubah |
 | K05 queue penuh | publish → 0, `dropped` naik, pesan lama utuh, FIFO terjaga |
@@ -2305,6 +2306,8 @@ ok  108 lulus, 0 gagal (input -> ipc)
 | K07 wake | receiver BLOCKED dibangunkan, payload benar, invariant 0 |
 | K09 dua receiver | dua waiter BLOCKED, dua publish → keduanya READY, FIFO per waiter |
 | K08 saturasi | `published`/`dropped` berhenti di `UINT32_MAX` |
+| K10 helper slot | hanya task hidup dihitung; ID basi (setelah reap / generation berbeda) dianggap mati |
+| K11 queue pensiun | artifisial: fast path RETIRED tetap menerima pesan, `wake_one` pada queue DEAD no-op, drop dihitung saat penuh |
 
 **Batas host:** IRQ1, EOI, dan context switch tidak dijalankan; host hanya
 membuktikan bookkeeping jalur publish.
@@ -2318,12 +2321,14 @@ membuktikan bookkeeping jalur publish.
 | `ready blocked=1`, `ready blocked=2` | konsumen benar-benar BLOCKED sebelum IRQ |
 | `ev ... ch=a/b`, make+break | IRQ1 menerbitkan dan membangunkan receiver |
 | `[ipckbd#1]` dan `[ipckbd#2]` | dua receiver masing-masing menerima |
+| `attached cap=1` tepat satu kali + `sudah terpasang` | attach kedua ditolak, attachment pertama utuh |
+| `consumer sudah maksimum` | kapasitas konsumen dihitung dari task hidup |
 | urutan `ready blocked=2` < event pertama | receiver tertidur **sebelum** IRQ |
 | `input_irq_matches = 1`, `input_overrun = 0` | akuntansi IRQ1/EOI seimbang |
 
 ### Total host test
 
-23 suite, 9316 assertion, 0 gagal.
+23 suite, 9371 assertion, 0 gagal.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.5.4)
 

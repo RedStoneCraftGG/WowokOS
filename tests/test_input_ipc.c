@@ -215,7 +215,42 @@ static void test_attach_invalid(void)
     CHECK_EQ(input_ipc_attach(&q), 0);
     q.tx_wq.magic = WOS_WAITQ_MAGIC;
 
+    /*
+     * Metadata ring tidak konsisten. Semua harus ditolak di sini, bukan
+     * menjadi panic di dalam IRQ1 pada publikasi pertama.
+     */
+    q.count = q.capacity + 1u; /* count > capacity */
+    CHECK_EQ(input_ipc_attach(&q), 0);
+    q.count = 0;
+
+    q.head = q.capacity; /* head di luar rentang */
+    CHECK_EQ(input_ipc_attach(&q), 0);
+    q.head = 0;
+
+    q.tail = q.capacity; /* tail di luar rentang */
+    CHECK_EQ(input_ipc_attach(&q), 0);
+    q.tail = 0;
+
+    q.count = 1; /* relasi count != (tail + cap - head) % cap */
+    CHECK_EQ(input_ipc_attach(&q), 0);
+    q.count = 0;
+
+    q.count = q.capacity; /* penuh tetapi head != tail */
+    q.tail = 1;
+    CHECK_EQ(input_ipc_attach(&q), 0);
+    q.count = 0;
+    q.tail = 0;
+
+    g_slots[0].len = WOS_IPC_PAYLOAD_MAX + 1u; /* len slot rusak */
+    q.count = 1;
+    q.tail = 1;
+    CHECK_EQ(input_ipc_attach(&q), 0);
+    g_slots[0].len = 0;
+    q.count = 0;
+    q.tail = 0;
+
     CHECK_EQ(input_ipc_attached(), 0); /* tidak ada yang menempel */
+    CHECK_EQ(wos_ipc_audit(&q), 0);    /* queue kembali sehat */
 }
 
 static void test_attach_and_deliver(void)
@@ -449,6 +484,76 @@ static void test_two_blocked_receivers(void)
     CHECK_EQ(g_live, 0);
 }
 
+static void test_task_alive_helper(void)
+{
+    printf("[K10 helper slot konsumen: hanya task hidup yang dihitung]\n");
+    env_reset();
+
+    CHECK_EQ(input_ipc_task_alive(0), 0);
+
+    wos_task_id_t a = begin_task("k10-a");
+    CHECK(a != 0);
+    CHECK_EQ(input_ipc_task_alive(a), 1);
+
+    wos_task_id_t stale = a;
+    end_current_task(a);
+    CHECK_EQ(input_ipc_task_alive(stale), 0); /* slot dapat dipakai ulang */
+
+    /* Task baru di slot yang sama: ID lama (generation berbeda) tetap mati. */
+    wos_task_id_t b = begin_task("k10-b");
+    CHECK(b != 0);
+    CHECK_EQ(input_ipc_task_alive(b), 1);
+    CHECK_EQ(input_ipc_task_alive(stale), 0);
+
+    end_current_task(b);
+    CHECK_EQ(g_live, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_retired_attached_publication(void)
+{
+    printf("[K11 publikasi ke queue ter-attach yang pensiun (artifisial)]\n");
+    env_reset();
+    drain_queue();
+
+    uint32_t pub0 = input_ipc_published();
+    uint32_t drop0 = input_ipc_dropped();
+
+    /*
+     * ARTIFISIAL: kedua wait queue dipensiunkan langsung lewat serial MAX.
+     * Ini BUKAN urutan yang didukung API normal (attach menolak queue
+     * pensiun); dipakai hanya untuk mengunci perilaku fast path RETIRED.
+     */
+    g_q.rx_wq.serial = WOS_WAITQ_SERIAL_MAX;
+    g_q.tx_wq.serial = WOS_WAITQ_SERIAL_MAX;
+    CHECK_EQ(wos_waitq_init(&g_q.rx_wq), 0);
+    CHECK_EQ(wos_waitq_init(&g_q.tx_wq), 0);
+    CHECK_EQ(g_q.rx_wq.magic, WOS_WAITQ_DEAD);
+    CHECK_EQ(g_q.tx_wq.magic, WOS_WAITQ_DEAD);
+
+    /* Fast path RETIRED tetap menerima pesan. */
+    kb_event_t e = ev_of(WOS_KEY_F3, 0, 0, 1);
+    CHECK_EQ(input_ipc_publish(&e), 1);
+    CHECK_EQ(input_ipc_published(), pub0 + 1);
+    CHECK_EQ(g_q.count, 1);
+
+    /* Wake pada queue DEAD adalah no-op: tidak ada waiter yang dibangunkan. */
+    CHECK_EQ(task_wake_one(&g_q.rx_wq), 0);
+    CHECK_EQ(g_q.rx_wq.count, 0);
+
+    /* Penuhi sampai kapasitas, lalu drop dihitung seperti biasa. */
+    for (int i = 1; i < QCAP; i++)
+        CHECK_EQ(input_ipc_publish(&e), 1);
+    CHECK_EQ(g_q.count, QCAP);
+    CHECK_EQ(input_ipc_publish(&e), 0);
+    CHECK_EQ(input_ipc_dropped(), drop0 + 1);
+    CHECK_EQ(g_q.count, QCAP); /* isi queue tidak berubah */
+
+    drain_queue();
+    CHECK_EQ(g_q.count, 0);
+    CHECK_EQ(g_live, 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -465,6 +570,8 @@ int main(void)
     test_wakes_blocked_receiver();
     test_two_blocked_receivers();
     test_saturation();
+    test_task_alive_helper();
+    test_retired_attached_publication();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

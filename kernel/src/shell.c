@@ -237,7 +237,6 @@ static wos_ipc_t g_kbd_q;
 static wos_msg_t g_kbd_slots[1]; /* kapasitas 1: drop mudah dipicu */
 #define IPCKBD_MAX_CONSUMERS 2
 static wos_task_id_t g_kbd_task[IPCKBD_MAX_CONSUMERS];
-static uint32_t g_kbd_consumers;
 
 /* Konsumen: menerima lewat blocking receive dan mencetak tiap event. */
 static void ipckbd_consumer(void *arg)
@@ -289,12 +288,25 @@ static void cmd_ipckbd(const char *args)
             kputs("[ipckbd] belum terpasang\n");
             return;
         }
-        if (g_kbd_consumers >= IPCKBD_MAX_CONSUMERS) {
+        /*
+         * Slot dipilih dari task yang masih HIDUP, bukan dari penghitung yang
+         * bisa basi: konsumen yang sudah TERMINATED/direap tidak lagi
+         * dihitung, dan slotnya dipakai ulang. Identitas tetap generation-safe
+         * lewat task_get_info().
+         */
+        int slot = -1;
+        for (uint32_t i = 0; i < IPCKBD_MAX_CONSUMERS; i++) {
+            if (!input_ipc_task_alive(g_kbd_task[i])) {
+                slot = (int)i;
+                break;
+            }
+        }
+        if (slot < 0) {
             kputs("[ipckbd] consumer sudah maksimum\n");
             return;
         }
 
-        uint32_t idx = g_kbd_consumers + 1u;
+        uint32_t idx = (uint32_t)slot + 1u;
         wos_task_id_t id = task_create("ipckbd", ipckbd_consumer,
                                        (void *)(uintptr_t)idx,
                                        WOS_TASK_STACK_MIN);
@@ -302,23 +314,26 @@ static void cmd_ipckbd(const char *args)
             kputs("[ipckbd] gagal membuat task\n");
             return;
         }
-        g_kbd_task[g_kbd_consumers] = id;
-        g_kbd_consumers++;
+        g_kbd_task[slot] = id;
 
-        /* Tunggu sampai konsumen benar-benar BLOCKED, supaya pembuktian
-         * "IRQ membangunkan receiver yang tertidur" deterministik. Shell
-         * berjalan di konteks bootstrap, jadi konsumen dijalankan lewat
+        /* Tunggu sampai seluruh konsumen HIDUP benar-benar BLOCKED, supaya
+         * pembuktian "IRQ membangunkan receiver yang tertidur" deterministik.
+         * Shell berjalan di konteks bootstrap, jadi konsumen dijalankan lewat
          * task_dispatch() (bukan task_yield yang hanya berlaku di task). */
         int blocked = 0;
         for (int i = 0; i < 16; i++) {
+            int live = 0;
             blocked = 0;
-            for (uint32_t k = 0; k < g_kbd_consumers; k++) {
+            for (uint32_t k = 0; k < IPCKBD_MAX_CONSUMERS; k++) {
+                if (!input_ipc_task_alive(g_kbd_task[k]))
+                    continue;
+                live++;
                 wos_task_info_t info;
                 if (task_get_info(g_kbd_task[k], &info) &&
                     info.state == WOS_TASK_BLOCKED)
                     blocked++;
             }
-            if (blocked == (int)g_kbd_consumers)
+            if (live > 0 && blocked == live)
                 break;
             if (!task_dispatch())
                 break;

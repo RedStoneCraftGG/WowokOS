@@ -42,15 +42,11 @@ static uint32_t sat_inc(uint32_t v)
 
 int input_ipc_attach(wos_ipc_t *q)
 {
-    if (q == 0 || q->slots == 0)
-        return 0;
-    if (q->capacity == 0 || q->capacity > WOS_IPC_CAPACITY_MAX)
-        return 0;
-    /* Wajib sudah diinisialisasi dan aktif; queue pensiun tidak diterima. */
-    if (q->rx_wq.magic != WOS_WAITQ_MAGIC || q->tx_wq.magic != WOS_WAITQ_MAGIC)
+    if (q == 0)
         return 0;
 
     uint64_t flags = IN_IPC_SAVE();
+
     if (g_q == q) {
         IN_IPC_RESTORE(flags);
         return 1; /* idempoten */
@@ -59,6 +55,30 @@ int input_ipc_attach(wos_ipc_t *q)
         IN_IPC_RESTORE(flags);
         return 0; /* sudah ada queue lain; tidak ada detach */
     }
+
+    /*
+     * Kedua wait queue wajib aktif: queue pensiun tidak boleh menerima
+     * publikasi karena wake pada queue DEAD adalah no-op, sehingga pesan
+     * menumpuk tanpa pernah membangunkan konsumen.
+     */
+    if (q->rx_wq.magic != WOS_WAITQ_MAGIC || q->tx_wq.magic != WOS_WAITQ_MAGIC) {
+        IN_IPC_RESTORE(flags);
+        return 0;
+    }
+
+    /*
+     * Validasi penuh (storage, capacity, metadata ring, len slot) memakai satu
+     * sumber kebenaran yang sudah ada: wos_ipc_audit(). Audit tidak memutasi
+     * apa pun dan tidak panic -- ia mengembalikan kode temuan -- sehingga queue
+     * rusak ditolak di sini, bukan menjadi panic di dalam IRQ1 pada publikasi
+     * pertama. Dipanggil di dalam critical section agar tidak ada interrupt
+     * yang melihat queue setengah tervalidasi.
+     */
+    if (wos_ipc_audit(q) != 0) {
+        IN_IPC_RESTORE(flags);
+        return 0;
+    }
+
     g_q = q;
     IN_IPC_RESTORE(flags);
     return 1;

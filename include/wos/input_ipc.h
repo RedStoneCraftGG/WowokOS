@@ -37,9 +37,13 @@ typedef struct {
 /*
  * 1 = queue terpasang (atau sudah terpasang ke queue yang sama), 0 = ditolak.
  *
- * Syarat: `q` dan `q->slots` tidak NULL, capacity 1..WOS_IPC_CAPACITY_MAX, dan
- * kedua wait queue sudah aktif (objek sudah diinisialisasi lewat
- * wos_ipc_init()). Queue pensiun ditolak.
+ * Syarat: `q` dan `q->slots` tidak NULL, capacity 1..WOS_IPC_CAPACITY_MAX,
+ * kedua wait queue aktif (objek sudah diinisialisasi lewat wos_ipc_init()),
+ * DAN seluruh metadata ring konsisten (count/head/tail, termasuk relasi
+ * `count == (tail + capacity - head) % capacity` atau `head == tail` saat
+ * penuh). Validasi memakai wos_ipc_audit(), jadi queue yang rusak ditolak di
+ * sini -- bukan panic di dalam IRQ1 pada publikasi pertama. Queue pensiun
+ * ditolak.
  *
  * Attachment bersifat permanen: tidak ada detach, dan queue lain ditolak
  * selama satu queue masih terpasang. Queue + storage wajib berumur statis
@@ -58,6 +62,22 @@ int input_ipc_publish(const kb_event_t *ev);
 int input_ipc_attached(void);
 uint32_t input_ipc_published(void); /* saturasi di UINT32_MAX */
 uint32_t input_ipc_dropped(void);   /* saturasi di UINT32_MAX */
+
+/*
+ * Helper bookkeeping demo `ipckbd`: 1 bila `id` masih menunjuk task yang hidup
+ * (generation cocok dan belum TERMINATED). Dipakai untuk memulihkan slot
+ * konsumen yang sudah mati; bukan bagian dari kontrak IPC.
+ */
+static inline int input_ipc_task_alive(wos_task_id_t id)
+{
+    if (id == 0)
+        return 0;
+
+    wos_task_info_t info;
+    if (!task_get_info(id, &info))
+        return 0;
+    return info.state != WOS_TASK_TERMINATED;
+}
 
 #ifdef WOS_HOST_TEST
 /* Hook test: menetapkan penghitung untuk menguji saturasi. */

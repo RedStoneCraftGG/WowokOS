@@ -2163,10 +2163,16 @@ Queue penuh **tidak** mengubah pengiriman keyboard ke shell: event tetap masuk
 ### Lifetime dan konkurensi
 
 - Queue + storage wajib berumur statis dan tidak boleh di-init ulang, dibebaskan,
-  atau dipakai ulang selama terpasang.
+  atau dipakai ulang selama terpasang. `wos_ipc_init()` **tidak** dapat
+  mendeteksi hubungan attachment (lihat precondition kepemilikan di `ipc.h`).
 - Attachment bersifat permanen: tidak ada detach, dan queue kedua ditolak.
 - Pointer queue dipublikasikan di bawah `irq_save()`; IRQ1 tidak dapat menyela
   saat itu, sehingga tidak ada pointer setengah jadi yang terlihat.
+- Sebelum pointer dipublikasikan, `input_ipc_attach()` memvalidasi queue lewat
+  `wos_ipc_audit()`: storage, capacity, kedua magic, dan metadata ring
+  (`count`/`head`/`tail`, relasi modulo, `head == tail` saat penuh, `len` slot).
+  Queue rusak ditolak di sini, bukan menjadi panic di dalam IRQ1 pada
+  publikasi pertama.
 
 ### Demo
 
@@ -2177,6 +2183,11 @@ ipckbd stat       # q=<isi queue> pub=<terbit> drop=<dibuang>
 ```
 
 Setiap event dicetak sebagai `[ipckbd#<n>] ev key=.. ch=.. mods=.. down=..`.
+
+Slot konsumen dihitung dari **task yang masih hidup** (`task_get_info()` +
+generation), bukan penghitung yang bisa basi: konsumen yang TERMINATED/direap
+melepas slotnya, dan percobaan melebihi batas (2) ditolak dengan
+`consumer sudah maksimum`.
 
 ### Bukti runtime (QEMU+OVMF, QMP send-key)
 

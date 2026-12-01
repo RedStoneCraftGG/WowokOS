@@ -51,9 +51,12 @@ echo "== assert =="
 grep -q "keyboard = siap" "$NORM" || fail "keyboard tidak terdeteksi"
 ok "keyboard terdeteksi"
 
-# --- attach ---
+# --- attach + duplikat ---
 grep -q "\[ipckbd\] attached cap=1" "$NORM" || fail "queue IPC tidak ter-attach"
-ok "queue IPC ter-attach (kapasitas 1)"
+n_att=$(grep -c "\[ipckbd\] attached cap=1" "$NORM")
+[ "$n_att" -eq 1 ] || fail "attach terjadi $n_att kali (harus tepat 1)"
+grep -q "\[ipckbd\] sudah terpasang" "$NORM" || fail "attach kedua tidak ditolak"
+ok "queue IPC ter-attach sekali; percobaan kedua ditolak (attachment utuh)"
 
 # --- drop saat queue penuh, tanpa konsumen ---
 stat1=$(grep -m1 "\[ipckbd\] stat " "$NORM" || true)
@@ -74,6 +77,11 @@ for want in "ch=a mods=0 down=1" "key=20 ch=. mods=0 down=0" "ch=b mods=0 down=1
     grep -q "\[ipckbd#[0-9]\] ev .*$want" "$NORM" || fail "event '$want' tidak diterima konsumen"
 done
 ok "IRQ1 menerbitkan event dan membangunkan receiver (a/b, make+break)"
+
+# --- kapasitas konsumen memakai task hidup ---
+grep -q "\[ipckbd\] consumer sudah maksimum" "$NORM" \
+    || fail "percobaan konsumen ketiga tidak ditolak"
+ok "konsumen ketiga ditolak: kapasitas dihitung dari task hidup"
 
 # --- dua receiver: keduanya menerima event ---
 grep -q "\[ipckbd#1\] ev " "$NORM" || fail "konsumen #1 tidak menerima event"
