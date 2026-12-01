@@ -31,6 +31,7 @@
 #include "wos/ps2.h"
 #include "wos/shell.h"
 #include "wos/string.h"
+#include "wos/ipc.h"
 #include "wos/sync.h"
 #include "wos/task.h"
 #include "wos/terminal.h"
@@ -1196,6 +1197,117 @@ static void task_demo_event(void)
                   : 0;
 }
 
+/* --- N7.7.5.2: IPC non-blocking demo --- */
+
+static wos_ipc_t g_ipc_q;
+static wos_msg_t g_ipc_slots[8];
+
+static volatile uint32_t g_ipc_sent;
+static volatile uint32_t g_ipc_received;
+static volatile uint32_t g_ipc_order_ok;
+static volatile uint32_t g_ipc_payload_ok;
+
+static int g_ipc_init_ok;
+static int g_ipc_skipped;
+static uint32_t g_ipc_count_left;
+static int g_ipc_audit;
+static int g_ipc_invariants;
+static int g_ipc_ok;
+
+static void ipc_producer(void *arg)
+{
+    (void)arg;
+    for (uint32_t i = 1; i <= 3; i++) {
+        wos_msg_t m;
+        memset(&m, 0, sizeof(m));
+        m.type = 100 + i;
+        m.len = 4;
+        m.data[0] = (uint8_t)i;
+        m.data[1] = (uint8_t)(i + 1);
+        m.data[2] = (uint8_t)(i + 2);
+        m.data[3] = (uint8_t)(i + 3);
+        if (wos_ipc_try_send(&g_ipc_q, &m))
+            g_ipc_sent++;
+        (void)task_yield();
+    }
+}
+
+static void ipc_consumer(void *arg)
+{
+    (void)arg;
+    uint32_t expect = 1;
+    int spins = 0;
+
+    while (g_ipc_received < 3 && spins < 32) {
+        wos_msg_t out;
+        if (wos_ipc_try_receive(&g_ipc_q, &out)) {
+            if (out.type == 100 + expect)
+                g_ipc_order_ok++;
+            if (out.len == 4 && out.data[0] == expect &&
+                out.data[3] == (uint8_t)(expect + 3))
+                g_ipc_payload_ok++;
+            expect++;
+            g_ipc_received++;
+        } else {
+            (void)task_yield();
+        }
+        spins++;
+    }
+}
+
+static void dump_ipc(void)
+{
+    kputs("\n-- ipc (non-blocking) --\n");
+    kprintf_kv("ipc_init_ok", g_ipc_init_ok);
+    kprintf_kv("ipc_skipped", g_ipc_skipped);
+    kprintf_kv("ipc_sent", g_ipc_sent);
+    kprintf_kv("ipc_received", g_ipc_received);
+    kprintf_kv("ipc_order_ok", g_ipc_order_ok);
+    kprintf_kv("ipc_payload_ok", g_ipc_payload_ok);
+    kprintf_kv("ipc_count_left", g_ipc_count_left);
+    kprintf_kv("ipc_queue_sent", g_ipc_q.sent);
+    kprintf_kv("ipc_queue_received", g_ipc_q.received);
+    kprintf_kv("ipc_audit", g_ipc_audit);
+    kprintf_kv("ipc_invariants", g_ipc_invariants);
+    kprintf_kv("ipc_ok", g_ipc_ok);
+}
+
+static void task_demo_ipc(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_ipc_skipped = 1;
+        g_ipc_ok = 0;
+        return;
+    }
+    g_ipc_skipped = 0;
+
+    g_ipc_init_ok = wos_ipc_init(&g_ipc_q, g_ipc_slots, 8);
+    if (!g_ipc_init_ok) {
+        g_ipc_ok = 0;
+        return;
+    }
+
+    wos_task_id_t p = task_create("ipc-p", ipc_producer, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t c = task_create("ipc-c", ipc_consumer, 0, WOS_TASK_STACK_MIN);
+    if (p == 0 || c == 0) {
+        g_ipc_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(128);
+
+    g_ipc_count_left = g_ipc_q.count;
+    g_ipc_audit = wos_ipc_audit(&g_ipc_q);
+    g_ipc_invariants = task_check_invariants();
+
+    g_ipc_ok = (g_ipc_sent == 3 && g_ipc_received == 3 &&
+                g_ipc_order_ok == 3 && g_ipc_payload_ok == 3 &&
+                g_ipc_count_left == 0 && g_ipc_q.sent == 3 &&
+                g_ipc_q.received == 3 && g_ipc_audit == 0 &&
+                g_ipc_invariants == 0)
+                   ? 1
+                   : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -1515,6 +1627,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.4.2: manual-reset event. */
     task_demo_event();
     dump_event();
+
+    /* N7.7.5.2: IPC non-blocking. */
+    task_demo_ipc();
+    dump_ipc();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

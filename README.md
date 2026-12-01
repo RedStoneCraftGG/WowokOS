@@ -1898,6 +1898,106 @@ ev_two_signals = 1     ev_two_wakes = 2      ev_ok = 1
 - Queue pensiun: `signal` menyalakan level tetapi tidak dapat membangunkan.
 - QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
 
+## N7.7.5.2: IPC queue non-blocking
+
+Bounded message queue dengan storage milik pemanggil. Tahap ini **hanya
+non-blocking**; `send`/`receive` yang memblokir ditambahkan pada N7.7.5.3 dan
+integrasi ISR pada N7.7.5.4.
+
+```c
+#define WOS_IPC_CAPACITY_MAX 64
+#define WOS_IPC_PAYLOAD_MAX 32
+
+typedef struct __attribute__((aligned(8))) {
+    uint32_t type;   /* opaque bagi kernel */
+    uint32_t len;    /* 0..32 */
+    uint8_t  data[WOS_IPC_PAYLOAD_MAX];
+} wos_msg_t;         /* 40 byte */
+
+typedef struct {
+    wos_waitq_t rx_wq, tx_wq;
+    wos_msg_t *slots; uint32_t capacity;
+    uint32_t head, tail, count;
+    uint32_t sent, received, waits_rx, waits_tx;
+} wos_ipc_t;
+```
+
+| Fungsi | Konteks | Ringkas |
+|---|---|---|
+| `wos_ipc_init(q, slots, cap)` | bootstrap/task | 1 = siap; 0 = NULL, cap di luar 1..64, ISR/callback, queue pensiun/sibuk |
+| `wos_ipc_try_send(q, msg)` | semua (lihat catatan ISR) | 1 = masuk; 0 = penuh, `len > 32`, belum siap |
+| `wos_ipc_try_receive(q, out)` | semua | 1 = satu pesan disalin; 0 = kosong, belum siap |
+| `wos_ipc_audit(q)` | task/bootstrap | 0 sehat, >0 temuan, `WOS_IPC_AUDIT_CTX` dari ISR |
+
+### Kapasitas, pesan, dan ownership
+
+- Kapasitas 1..64; **mailbox = kapasitas 1**.
+- Pesan 40 byte; `len` menyatakan byte payload yang bermakna. Byte di atas
+  `len` pada `out->data` **tidak diubah** saat receive.
+- Storage `wos_msg_t slots[N]` disediakan pemanggil dan harus hidup selama
+  queue dipakai. Kernel tidak menyimpan pointer payload pengirim: `send`
+  menyalin, sehingga buffer pengirim bebas dipakai ulang segera setelahnya.
+- `len == 0` sah (payload kosong). `len > 32` ditolak tanpa mutasi.
+- Overlap `msg`/`out` dengan `q`, `q->slots`, atau slot yang sedang diakses
+  adalah kesalahan pemanggil dan tidak didukung.
+- Validitas alamat selain NULL adalah tanggung jawab pemanggil.
+
+### Inisialisasi transaksional
+
+`wos_ipc_init()` melakukan **pre-flight** kedua wait queue di dalam critical
+section yang sama dengan commit:
+
+| Keadaan queue | Diterima? |
+|---|---|
+| `magic == 0` (fresh) | ya |
+| `magic == MAGIC`, `count == 0`, `serial < WOS_WAITQ_SERIAL_MAX` | ya |
+| `magic == MAGIC`, `count != 0` (ada waiter) | tidak |
+| `magic == DEAD` atau magic asing | tidak |
+| `serial == WOS_WAITQ_SERIAL_MAX` | tidak (akan pensiun) |
+
+Karena semua jalur kegagalan `wos_waitq_init()` tersaring lebih dulu, kegagalan
+tidak pernah meninggalkan queue yang sudah di-init: **tidak ada partial
+initialization**. Objek yang gagal tetap tidak siap dan semua operasi menolak.
+Zero-initialization wajib; tidak ada initializer macro karena `slots` harus
+disediakan pemanggil.
+
+### Readiness
+
+Aktif hanya bila `slots != NULL`, `1 <= capacity <= 64`, dan **kedua** queue
+`MAGIC`. Kedua queue `DEAD` berarti retired: `try_*` tetap berjalan (fast path
+tidak menyentuh wait queue), sedangkan operasi yang harus memblokir akan
+ditolak pada N7.7.5.3. Keadaan campuran atau magic asing → tidak siap, semua
+operasi mengembalikan 0.
+
+### Invariant ring
+
+- `count == capacity` ⟺ `head == tail` (penuh).
+- `count < capacity` ⟹ `count == (tail + capacity - head) % capacity`.
+- `head < capacity`, `tail < capacity`, `count <= capacity`.
+
+Indeks memakai `if (++idx == capacity) idx = 0;` — tanpa modulo dan tanpa
+overflow. Sebelum storage diakses, state ring divalidasi; ring rusak berhenti
+di panic (kebijakan corruption kernel), bukan akses di luar array.
+
+### Bukti runtime
+
+```
+-- ipc (non-blocking) --
+ipc_sent = 3          ipc_received = 3
+ipc_order_ok = 3      ipc_payload_ok = 3
+ipc_count_left = 0    ipc_queue_sent = 3
+ipc_queue_received = 3  ipc_audit = 0
+ipc_invariants = 0    ipc_ok = 1
+```
+
+### Batasan
+
+- Belum ada blocking `send`/`receive` (N7.7.5.3), belum ada integrasi ISR (N7.7.5.4).
+- `try_send` aman dipanggil dari ISR (tanpa block, tanpa alokasi, O(1)), tetapi
+  jalur ISR belum diuji sampai N7.7.5.4.
+- Tanpa `close`/`destroy`/`peek`/timeout.
+- `waits_rx`/`waits_tx` baru bermakna pada N7.7.5.3.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

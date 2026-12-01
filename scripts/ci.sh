@@ -144,6 +144,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-waitq.log") (wait queue + blocki
     || { cat "$CI/test-sync.log"; fail "unit test mutex/semaphore gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-sync.log") (mutex + semaphore)"
 
+"$ROOT/build/test_ipc.exe" > "$CI/test-ipc.log" 2>&1 \
+    || { cat "$CI/test-ipc.log"; fail "unit test IPC gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-ipc.log") (IPC non-blocking)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -472,6 +476,21 @@ grep -q "ev_audit = 0" "$NORM" || fail "audit event melaporkan temuan"
 grep -q "ev_invariants = 0" "$NORM" || fail "invariant dilanggar setelah demo event"
 grep -q "ev_ok = 1" "$NORM" || fail "demo event gagal"
 ok "event: 2 waiter dari satu signal, signal ISR, reset+signal ulang, HLT, invariant 0"
+
+# N7.7.5.2: IPC non-blocking.
+grep -q "ipc_init_ok = 1" "$NORM" || fail "queue IPC gagal diinisialisasi"
+grep -q "ipc_skipped = 0" "$NORM" || fail "demo IPC dilewati pada boot normal"
+grep -q "ipc_sent = 3" "$NORM" || fail "producer tidak mengirim 3 pesan"
+grep -q "ipc_received = 3" "$NORM" || fail "consumer tidak menerima 3 pesan"
+grep -q "ipc_order_ok = 3" "$NORM" || fail "urutan FIFO pesan salah"
+grep -q "ipc_payload_ok = 3" "$NORM" || fail "payload pesan tidak utuh"
+grep -q "ipc_count_left = 0" "$NORM" || fail "masih ada pesan tersisa di queue"
+grep -q "ipc_queue_sent = 3" "$NORM" || fail "counter sent queue bukan 3"
+grep -q "ipc_queue_received = 3" "$NORM" || fail "counter received queue bukan 3"
+grep -q "ipc_audit = 0" "$NORM" || fail "audit IPC melaporkan temuan"
+grep -q "ipc_invariants = 0" "$NORM" || fail "invariant dilanggar setelah demo IPC"
+grep -q "ipc_ok = 1" "$NORM" || fail "demo IPC gagal"
+ok "ipc: 3 pesan FIFO, payload utuh, counter konsisten, audit dan invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
 
@@ -644,6 +663,8 @@ grep -q "sync_ok = 0" "$CNORM" || fail "tcal: demo sync berjalan tanpa IF=1"
 grep -q "sync_skipped = 1" "$CNORM" || fail "tcal: demo sync tidak ditandai dilewati"
 grep -q "ev_skipped = 1" "$CNORM" || fail "tcal: demo event tidak ditandai dilewati"
 grep -q "ev_ok = 0" "$CNORM" || fail "tcal: demo event berjalan tanpa IF=1"
+grep -q "ipc_skipped = 1" "$CNORM" || fail "tcal: demo IPC tidak ditandai dilewati"
+grep -q "ipc_ok = 0" "$CNORM" || fail "tcal: demo IPC berjalan tanpa IF=1"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"

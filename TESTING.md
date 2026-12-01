@@ -2188,7 +2188,52 @@ ok  572 lulus, 0 gagal (mutex + semaphore)
 
 21 suite, 8679 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.7.4.2)
+## N7.7.5.2 — IPC queue non-blocking
+
+### Unit test host
+
+```
+ok  227 lulus, 0 gagal (IPC non-blocking)
+```
+
+| Uji | Isi |
+|---|---|
+| P01 init | NULL q/slots; capacity 0, 65, `UINT32_MAX` ditolak; 1 dan 64 diterima |
+| P02 zero-init | semua operasi 0, audit 1, tanpa mutasi |
+| P03 init transaksional | tx `serial = MAX` → init 0, `rx_wq.magic` tetap 0, `slots` tetap NULL; setelah dipulihkan init berhasil |
+| P04 batas serial | `MAX-1` → init 1 dan serial naik ke MAX; re-init berikutnya ditolak tanpa memensiunkan |
+| P05 FIFO + copy | tiga pesan, urutan dan payload benar; buffer pengirim diubah setelah send tidak memengaruhi queue |
+| P06 len | 0 (byte di atas len tidak diubah), 32, 33 ditolak |
+| P07 kapasitas 1 | `head == tail` saat kosong dan penuh; kirim kedua ditolak |
+| P08 kapasitas 8 | kosong, sebagian (3), penuh (8); `head == tail` hanya saat kosong/penuh |
+| P09 wraparound | cap 4: penuh → ambil 2 → isi 2; urutan tetap 12, 13, 20, 21 |
+| P10 readiness | aktif/aktif normal; campuran → semua 0 dan audit 1; pensiun/pensiun → `try_*` tetap jalan |
+| P11 re-init dengan waiter | waiter pada `rx_wq` dan pada `tx_wq` → init 0, queue dan storage tidak berubah |
+| P12 counter | `sent`/`received` konsisten; saturasi tidak mengubah operasi |
+| P13 audit | kode 1 (belum siap), 3 (count > cap), 4 (indeks), 5 (penuh tapi head≠tail), 6 (count mismatch), 7 (len slot), `WOS_IPC_AUDIT_CTX` dari ISR |
+| P14 ring rusak | head 999 / count 9 / penuh dengan head≠tail → berhenti di panic, bukan akses `g_slots[999]` |
+| P15 konservasi | 64 ronde: `sent - received == count`, `count <= capacity`, audit 0 |
+
+Host hanya membuktikan bookkeeping; tidak ada context switch, ISR, atau HLT
+yang diuji di sini.
+
+### Bukti runtime QEMU
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `ipc_sent` / `ipc_received` | 3 / 3 | producer mengirim tiga, consumer menerima tiga |
+| `ipc_order_ok` / `ipc_payload_ok` | 3 / 3 | urutan FIFO dan isi payload benar |
+| `ipc_count_left` | 0 | queue terkuras |
+| `ipc_queue_sent` / `ipc_queue_received` | 3 / 3 | counter internal konsisten |
+| `ipc_audit` / `ipc_invariants` | 0 / 0 | tidak ada pelanggaran |
+
+Tidak ada klaim blocking, HLT, atau integrasi ISR pada tahap ini.
+
+### Total host test
+
+22 suite, 8906 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.7.5.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
