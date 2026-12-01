@@ -151,4 +151,68 @@ void wos_sem_demo_isr_tick(void);
 int wos_sem_demo_isr_state(void); /* 0 belum, 1 berhasil, -1 ditolak */
 #endif
 
+/* --------------------------- manual-reset event ----------------------- */
+
+/*
+ * Event manual-reset: level "signaled" bertahan sampai di-reset eksplisit.
+ *
+ *   signal() : signaled = 1, lalu membangunkan SEMUA waiter (wake-all pada
+ *              setiap pemanggilan yang berhasil, bukan hanya transisi 0->1)
+ *   reset()  : signaled = 0, tidak membangunkan siapa pun
+ *   wait()   : menunggu sampai signaled != 0; TIDAK mengonsumsi level
+ *   try_wait(): cek level tanpa menunggu dan tanpa mengonsumsi
+ *
+ * Semantik LEVEL-TRIGGERED: task_wait_on() mengevaluasi ulang predikat setelah
+ * resume, sehingga signal() yang diikuti reset() sebelum waiter yang
+ * dibangunkan berjalan akan membuat waiter itu kembali BLOCKED. Ini disengaja.
+ *
+ * Event tidak memiliki owner dan tidak menghitung token. Untuk bangun
+ * sekali-kali (auto-reset) gunakan counting semaphore dengan max 1.
+ */
+typedef struct {
+    wos_waitq_t wq;
+    uint32_t signaled; /* 0/1 */
+    /* Diagnostik, saturasi di UINT32_MAX. */
+    uint32_t signals;
+    uint32_t resets;
+    uint32_t wakes; /* total waiter yang dibangunkan */
+} wos_event_t;
+
+#define WOS_EVENT_INIT { WOS_WAITQ_INIT, 0, 0, 0, 0 }
+
+/*
+ * 1 = siap. 0 = NULL, dipanggil dari ISR/callback, queue pensiun, atau event
+ * masih aktif (signaled != 0 atau masih ada waiter).
+ *
+ * Konteks yang diizinkan: bootstrap dan task.
+ */
+int wos_event_init(wos_event_t *ev);
+
+/*
+ * 1 = level dinyalakan. 0 = NULL atau objek belum diinisialisasi.
+ * Boleh dari ISR, bootstrap, callback, dan task; tidak melakukan context
+ * switch, hanya transisi state + wake-all.
+ */
+int wos_event_signal(wos_event_t *ev);
+
+/* 1 = level dimatikan. 0 = NULL atau objek belum diinisialisasi. Semua konteks. */
+int wos_event_reset(wos_event_t *ev);
+
+/* 1 = level menyala, 0 = tidak menyala / konteks salah. Task saja. */
+int wos_event_try_wait(wos_event_t *ev);
+
+/* 1 = level menyala (langsung atau setelah menunggu). Task saja. */
+int wos_event_wait(wos_event_t *ev);
+
+/* 0 = sehat; >0 = temuan; WOS_SYNC_AUDIT_CTX dari ISR. */
+int wos_event_audit(const wos_event_t *ev);
+
+#ifndef WOS_HOST_TEST
+/* Demo/diagnostik: minta handler timer memanggil wos_event_signal() pada
+ * tick tertentu. Tidak dipakai jalur produksi. */
+void wos_event_demo_arm_isr_signal(wos_event_t *ev, uint64_t tick);
+void wos_event_demo_isr_tick(void);
+int wos_event_demo_isr_state(void);
+#endif
+
 #endif /* WOS_SYNC_H */

@@ -981,6 +981,221 @@ static void task_demo_sync(void)
                     : 0;
 }
 
+/* --- N7.7.4.2: manual-reset event demo --- */
+
+static wos_event_t g_ev_two;
+static wos_event_t g_ev_isr;
+static wos_event_t g_ev_reset;
+
+static volatile int g_ev_ran_a;
+static volatile int g_ev_ran_b;
+static volatile int g_ev_ran_isr;
+static volatile int g_ev_ran_reset;
+
+static int g_ev_init_ok;
+static int g_ev_skipped;
+static int g_ev_two_blocked;
+static int g_ev_two_ready;
+static int g_ev_waiter_blocked;
+static int g_ev_isr_state;
+static int g_ev_reset_blocks;
+static int g_ev_reset_ok;
+static int g_ev_hlt_ok;
+static int g_ev_audit;
+static int g_ev_invariants;
+static int g_ev_ok;
+static uint64_t g_ev_hlt_before;
+static uint64_t g_ev_hlt_after;
+
+static void ev_waiter_a(void *arg)
+{
+    (void)arg;
+    if (wos_event_wait(&g_ev_two))
+        g_ev_ran_a = 1;
+}
+
+static void ev_waiter_b(void *arg)
+{
+    (void)arg;
+    if (wos_event_wait(&g_ev_two))
+        g_ev_ran_b = 1;
+}
+
+static void ev_signaler(void *arg)
+{
+    (void)arg;
+    (void)wos_event_signal(&g_ev_two);
+}
+
+static void ev_waiter_isr(void *arg)
+{
+    (void)arg;
+    if (wos_event_wait(&g_ev_isr))
+        g_ev_ran_isr = 1;
+}
+
+static void ev_arm_isr(void *arg)
+{
+    (void)arg;
+    /* Dua tick ke depan: menjamin minimal satu HLT sebelum signal. */
+    wos_event_demo_arm_isr_signal(&g_ev_isr, timer_ticks() + 2);
+}
+
+static void ev_waiter_reset(void *arg)
+{
+    (void)arg;
+    if (wos_event_wait(&g_ev_reset))
+        g_ev_ran_reset = 1;
+}
+
+static void ev_reset_cycle(void *arg)
+{
+    (void)arg;
+    /* Signal lalu reset sebelum waiter sempat berjalan: waiter harus
+     * kembali BLOCKED (level-triggered), lalu signal kedua membebaskannya. */
+    (void)wos_event_signal(&g_ev_reset);
+    (void)wos_event_reset(&g_ev_reset);
+    (void)task_yield();
+    (void)wos_event_signal(&g_ev_reset);
+}
+
+static void dump_event(void)
+{
+    kputs("\n-- event (manual-reset) --\n");
+    kprintf_kv("ev_init_ok", g_ev_init_ok);
+    kprintf_kv("ev_skipped", g_ev_skipped);
+    kprintf_kv("ev_two_blocked", g_ev_two_blocked);
+    kprintf_kv("ev_two_ready", g_ev_two_ready);
+    kprintf_kv("ev_two_ran", g_ev_ran_a + g_ev_ran_b);
+    kprintf_kv("ev_waiter_blocked", g_ev_waiter_blocked);
+    kprintf_kv("ev_isr_signal_state", g_ev_isr_state);
+    kprintf_kv("ev_isr_ran", g_ev_ran_isr);
+    kprintf_kv("ev_reset_blocks", g_ev_reset_blocks);
+    kprintf_kv("ev_reset_ran", g_ev_ran_reset);
+    kprintf_kv("ev_hlt_ok", g_ev_hlt_ok);
+    kprintf_kv("ev_signals", g_ev_two.signals);
+    kprintf_kv("ev_wakes", g_ev_two.wakes);
+    kprintf_kv("ev_audit", g_ev_audit);
+    kprintf_kv("ev_invariants", g_ev_invariants);
+    kprintf_kv("ev_ok", g_ev_ok);
+}
+
+static void task_demo_event(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_ev_skipped = 1;
+        g_ev_ok = 0;
+        return;
+    }
+    g_ev_skipped = 0;
+
+    g_ev_init_ok = (wos_event_init(&g_ev_two) &&
+                    wos_event_init(&g_ev_isr) &&
+                    wos_event_init(&g_ev_reset))
+                       ? 1
+                       : 0;
+    if (!g_ev_init_ok) {
+        g_ev_ok = 0;
+        return;
+    }
+
+    /* 1: dua waiter, satu signal membangunkan keduanya. */
+    wos_task_id_t a = task_create("ev-a", ev_waiter_a, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t b = task_create("ev-b", ev_waiter_b, 0, WOS_TASK_STACK_MIN);
+    if (a == 0 || b == 0) {
+        g_ev_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8);
+    g_ev_two_blocked = (g_ev_two.wq.count == 2) ? 1 : 0;
+
+    wos_task_id_t sg = task_create("ev-s", ev_signaler, 0, WOS_TASK_STACK_MIN);
+    if (sg == 0) {
+        g_ev_ok = 0;
+        return;
+    }
+    (void)task_dispatch(); /* S: signal, lalu keluar */
+    g_ev_two_ready = (int)task_ready_count();
+    (void)sync_run_until_idle(16); /* A dan B lanjut */
+
+    /* 2: signal dari ISR timer. */
+    wos_task_id_t w = task_create("ev-w", ev_waiter_isr, 0, WOS_TASK_STACK_MIN);
+    if (w == 0) {
+        g_ev_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8);
+
+    wos_task_info_t wi;
+    g_ev_waiter_blocked =
+        (task_get_info(w, &wi) && wi.state == WOS_TASK_BLOCKED &&
+         g_ev_isr.wq.count == 1)
+            ? 1
+            : 0;
+
+    idle_stats_t is0;
+    idle_get_stats(&is0);
+    g_ev_hlt_before = is0.hlt_count;
+
+    wos_task_id_t arm = task_create("ev-arm", ev_arm_isr, 0, WOS_TASK_STACK_MIN);
+    if (arm == 0) {
+        g_ev_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8); /* arm signal, lalu keluar */
+
+    int spins = 0;
+    while (!g_ev_ran_isr && spins < 20000) {
+        (void)idle_step();
+        (void)task_dispatch();
+        spins++;
+    }
+
+    idle_stats_t is1;
+    idle_get_stats(&is1);
+    g_ev_hlt_after = is1.hlt_count;
+    g_ev_hlt_ok = (g_ev_hlt_after > g_ev_hlt_before) ? 1 : 0;
+    g_ev_isr_state = wos_event_demo_isr_state();
+
+    /* 3: reset sebelum waiter berjalan -> re-block, lalu signal ulang. */
+    wos_task_stats_t st0;
+    task_get_stats(&st0);
+
+    wos_task_id_t r = task_create("ev-r", ev_waiter_reset, 0, WOS_TASK_STACK_MIN);
+    if (r == 0) {
+        g_ev_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8);
+
+    wos_task_id_t t = task_create("ev-t", ev_reset_cycle, 0, WOS_TASK_STACK_MIN);
+    if (t == 0) {
+        g_ev_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(16);
+
+    wos_task_stats_t st1;
+    task_get_stats(&st1);
+    g_ev_reset_blocks = (int)(st1.blocks - st0.blocks);
+    g_ev_reset_ok = (g_ev_ran_reset == 1 && g_ev_reset_blocks == 2) ? 1 : 0;
+
+    g_ev_audit = wos_event_audit(&g_ev_two);
+    if (wos_event_audit(&g_ev_isr) != 0 || wos_event_audit(&g_ev_reset) != 0)
+        g_ev_audit = 1;
+    g_ev_invariants = task_check_invariants();
+
+    g_ev_ok = (g_ev_two_blocked == 1 && g_ev_two_ready == 2 &&
+               g_ev_ran_a == 1 && g_ev_ran_b == 1 &&
+               g_ev_waiter_blocked == 1 && g_ev_isr_state == 1 &&
+               g_ev_ran_isr == 1 && g_ev_hlt_ok == 1 && g_ev_reset_ok == 1 &&
+               g_ev_two.wq.count == 0 && g_ev_isr.wq.count == 0 &&
+               g_ev_reset.wq.count == 0 && g_ev_audit == 0 &&
+               g_ev_invariants == 0)
+                  ? 1
+                  : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -1296,6 +1511,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.3.2: mutex + counting semaphore. */
     task_demo_sync();
     dump_sync();
+
+    /* N7.7.4.2: manual-reset event. */
+    task_demo_event();
+    dump_event();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

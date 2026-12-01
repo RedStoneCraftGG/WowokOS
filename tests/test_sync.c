@@ -901,6 +901,401 @@ static void test_audit_context(void)
     CHECK_EQ(wos_sem_audit(&s), 0);
 }
 
+/* --------------------- N7.7.4.2: manual-reset event ------------------ */
+
+static void test_event_init(void)
+{
+    printf("[E01 init dan re-init event]\n");
+    env_reset();
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(0), 0);
+    CHECK_EQ(wos_event_init(&ev), 1);
+    CHECK_EQ(ev.signaled, 0);
+    CHECK_EQ(ev.signals, 0);
+
+    /* Re-init saat bersih: boleh, counter direset. */
+    ev.signals = 5;
+    CHECK_EQ(wos_event_init(&ev), 1);
+    CHECK_EQ(ev.signals, 0);
+
+    /* Re-init saat signaled: ditolak, level tidak hilang. */
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(wos_event_init(&ev), 0);
+    CHECK_EQ(ev.signaled, 1);
+    CHECK_EQ(wos_event_reset(&ev), 1);
+
+    CHECK_EQ(wos_event_audit(&ev), 0);
+}
+
+static void test_event_uninitialized(void)
+{
+    printf("[E02 objek belum diinisialisasi ditolak]\n");
+    env_reset();
+
+    wos_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+
+    wos_task_id_t a = begin_task("ev-un");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_signal(&ev), 0);
+    CHECK_EQ(wos_event_reset(&ev), 0);
+    CHECK_EQ(wos_event_try_wait(&ev), 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    CHECK_EQ(ev.signaled, 0);
+    CHECK_EQ(ev.signals, 0);
+    end_current_task(a);
+
+    /* Masih dapat diinisialisasi. */
+    CHECK_EQ(wos_event_init(&ev), 1);
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.signaled, 1);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_event_signal_before_wait(void)
+{
+    printf("[E03 signal sebelum wait: waiter langsung lolos]\n");
+    env_reset();
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.signaled, 1);
+
+    wos_task_id_t a = begin_task("ev-sbw");
+    CHECK(a != 0);
+
+    wos_task_stats_t s0, s1;
+    task_get_stats(&s0);
+    CHECK_EQ(wos_event_wait(&ev), 1); /* tidak menunggu */
+    task_get_stats(&s1);
+    CHECK_EQ(s1.blocks, s0.blocks);
+    CHECK_EQ(ev.wq.count, 0);
+    CHECK_EQ(wos_event_try_wait(&ev), 1);
+
+    end_current_task(a);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_event_wait_before_signal(void)
+{
+    printf("[E04 wait sebelum signal]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    wos_task_id_t a = begin_task("ev-wbs");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0); /* menunggu */
+    CHECK_EQ(ev.wq.count, 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    task_test_end_run();
+
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.wq.count, 0);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_event_try_wait(&ev), 1);
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_event_many_waiters(void)
+{
+    printf("[E05 satu signal membangunkan semua waiter]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    wos_task_id_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        ids[i] = begin_task("ev-many");
+        CHECK(ids[i] != 0);
+        CHECK_EQ(wos_event_wait(&ev), 0);
+        task_test_end_run();
+    }
+    CHECK_EQ(ev.wq.count, 3);
+    CHECK_EQ(task_ready_count(), 0);
+
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.wq.count, 0);
+    CHECK_EQ(task_ready_count(), 3);
+    CHECK_EQ(ev.wakes, 3);
+
+    for (int i = 0; i < 3; i++) {
+        CHECK_EQ(task_dispatch(), 1);
+        wos_task_id_t cur = task_current_id();
+        CHECK_EQ(wos_event_try_wait(&ev), 1); /* level tetap menyala */
+        end_current_task(cur);
+    }
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_event_repeat_and_reset(void)
+{
+    printf("[E06 signal berulang dan reset]\n");
+    env_reset();
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(wos_event_signal(&ev), 1); /* idempoten */
+    CHECK_EQ(ev.signaled, 1);
+    CHECK_EQ(ev.signals, 2);
+
+    CHECK_EQ(wos_event_reset(&ev), 1);
+    CHECK_EQ(ev.signaled, 0);
+    CHECK_EQ(ev.resets, 1);
+    CHECK_EQ(wos_event_try_wait(&ev), 0);
+
+    /* Wait setelah reset harus memblokir lagi. */
+    task_test_set_block_stub(1);
+    wos_task_id_t a = begin_task("ev-rs");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    CHECK_EQ(ev.wq.count, 1);
+    task_test_end_run();
+
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_event_reset_before_resume(void)
+{
+    printf("[E07 reset sebelum waiter berjalan -> re-block]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    wos_task_id_t a = begin_task("ev-rbr");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    task_test_end_run();
+
+    /* Signal lalu reset sebelum waiter dijalankan. */
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(wos_event_reset(&ev), 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY); /* sudah dibangunkan */
+
+    /* Saat waiter berjalan, predikat false -> harus blokir lagi. */
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    CHECK_EQ(ev.wq.count, 1);
+    task_test_end_run();
+
+    /* Signal ulang membebaskannya. */
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_event_try_wait(&ev), 1);
+    wos_task_id_t cur = task_current_id();
+    end_current_task(cur);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_event_isr(void)
+{
+    printf("[E08 signal dari ISR dan matriks konteks]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    /* Bootstrap: wait/try_wait ditolak, signal/reset boleh. */
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    CHECK_EQ(wos_event_try_wait(&ev), 0);
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(wos_event_reset(&ev), 1);
+
+    wos_task_id_t a = begin_task("ev-isr");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    task_test_end_run();
+
+    g_in_isr = 1;
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    CHECK_EQ(wos_event_try_wait(&ev), 0);
+    CHECK_EQ(wos_event_signal(&ev), 1); /* signal dari ISR boleh */
+    g_in_isr = 0;
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    CHECK_EQ(task_dispatch(), 1);
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_event_retired(void)
+{
+    printf("[E09 queue pensiun]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+    ev.wq.serial = WOS_WAITQ_SERIAL_MAX;
+    CHECK_EQ(wos_waitq_init(&ev.wq), 0);
+    CHECK_EQ(ev.wq.magic, WOS_WAITQ_DEAD);
+
+    wos_task_id_t a = begin_task("ev-ret");
+    CHECK(a != 0);
+
+    /* Fast path tetap berjalan; wake tidak mungkin. */
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.signaled, 1);
+    CHECK_EQ(wos_event_try_wait(&ev), 1);
+    CHECK_EQ(wos_event_reset(&ev), 1);
+    CHECK_EQ(wos_event_try_wait(&ev), 0);
+
+    /* Blocking path wajib gagal jelas. */
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    CHECK_EQ(ev.wq.count, 0);
+    end_current_task(a);
+}
+
+static void test_event_release_waiter(void)
+{
+    printf("[E10 task_release saat menunggu event]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    wos_task_id_t a = begin_task("ev-rel");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    task_test_end_run();
+    CHECK_EQ(ev.wq.count, 1);
+
+    CHECK_EQ(task_release(a), 1);
+    CHECK_EQ(ev.wq.count, 0);
+    CHECK_EQ(ev.wq.head, 0);
+    CHECK_EQ(ev.wq.tail, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_event_saturation(void)
+{
+    printf("[E11 saturasi counter event]\n");
+    env_reset();
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    ev.signals = 0xFFFFFFFFu;
+    ev.resets = 0xFFFFFFFFu;
+    ev.wakes = 0xFFFFFFFFu;
+
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.signals, 0xFFFFFFFFu);
+    CHECK_EQ(ev.signaled, 1);
+
+    CHECK_EQ(wos_event_reset(&ev), 1);
+    CHECK_EQ(ev.resets, 0xFFFFFFFFu);
+    CHECK_EQ(ev.signaled, 0);
+
+    /* wakes saturasi saat ada waiter nyata. */
+    task_test_set_block_stub(1);
+    wos_task_id_t a = begin_task("ev-sat");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    task_test_end_run();
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.wakes, 0xFFFFFFFFu);
+    CHECK_EQ(ev.signaled, 1);
+
+    CHECK_EQ(task_dispatch(), 1);
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_event_audit(void)
+{
+    printf("[E12 audit event]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+    CHECK_EQ(wos_event_audit(&ev), 0);
+    CHECK_EQ(wos_event_audit(0), 1);
+
+    g_in_isr = 1;
+    CHECK_EQ(wos_event_audit(&ev), WOS_SYNC_AUDIT_CTX);
+    g_in_isr = 0;
+
+    /* Level bukan boolean. */
+    ev.signaled = 2;
+    CHECK_EQ(wos_event_audit(&ev), 1);
+    ev.signaled = 0;
+
+    /* Level menyala sementara waiter masih tertaut: tidak konsisten. */
+    wos_task_id_t a = begin_task("ev-aud");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    task_test_end_run();
+    ev.signaled = 1; /* dipaksa */
+    CHECK_EQ(wos_event_audit(&ev), 2);
+    ev.signaled = 0;
+
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_event_no_leak(void)
+{
+    printf("[E13 siklus event tanpa kebocoran]\n");
+    env_reset();
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+
+    for (int i = 0; i < 8; i++) {
+        wos_task_id_t a = begin_task("ev-nl");
+        CHECK(a != 0);
+        CHECK_EQ(wos_event_signal(&ev), 1);
+        CHECK_EQ(wos_event_wait(&ev), 1); /* level menyala */
+        CHECK_EQ(wos_event_reset(&ev), 1);
+        end_current_task(a);
+    }
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.queued, 0);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(ev.signaled, 0);
+    CHECK_EQ(ev.wq.count, 0);
+    CHECK_EQ(g_live, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -926,6 +1321,19 @@ int main(void)
     test_init_contexts();
     test_counter_saturation();
     test_audit_context();
+    test_event_init();
+    test_event_uninitialized();
+    test_event_signal_before_wait();
+    test_event_wait_before_signal();
+    test_event_many_waiters();
+    test_event_repeat_and_reset();
+    test_event_reset_before_resume();
+    test_event_isr();
+    test_event_retired();
+    test_event_release_waiter();
+    test_event_saturation();
+    test_event_audit();
+    test_event_no_leak();
     test_no_leak();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

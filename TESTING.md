@@ -2145,7 +2145,49 @@ membuat CI gagal lewat `sync_init_ok = 1`.
 
 21 suite, 8461 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.7.3.2)
+## N7.7.4.2 — manual-reset event
+
+### Unit test host
+
+```
+ok  549 lulus, 0 gagal (mutex + semaphore)
+```
+
+| Uji | Isi |
+|---|---|
+| E01 init | NULL ditolak; re-init bersih boleh; re-init saat signaled ditolak tanpa menghilangkan level |
+| E02 belum init | signal/reset/try_wait/wait → 0 tanpa panic dan tanpa mutasi |
+| E03 signal sebelum wait | waiter langsung lolos, tanpa transisi BLOCKED |
+| E04 wait sebelum signal | BLOCKED + terdaftar; signal membangunkan |
+| E05 banyak waiter | satu signal membangunkan tiga waiter; level tetap menyala |
+| E06 signal berulang + reset | signal idempoten (`signals = 2`); reset mematikan level; wait memblokir lagi |
+| E07 reset sebelum resume | waiter dibangunkan lalu **re-block** saat level sudah 0; signal ulang membebaskan |
+| E08 konteks + ISR | wait/try_wait ditolak dari bootstrap/ISR; signal dari ISR membangunkan |
+| E09 queue pensiun | signal tetap menyalakan level; `try_wait` jalan; `wait` gagal jelas |
+| E10 release waiter | `task_release` melepas waiter dari rantai, queue konsisten |
+| E11 saturasi | `signals`/`resets`/`wakes` berhenti di `UINT32_MAX` |
+| E12 audit | sehat 0; ISR → `WOS_SYNC_AUDIT_CTX`; `signaled = 2` → 1; level menyala dengan waiter → 2 |
+| E13 kebocoran | 8 siklus signal/wait/reset; stack 0, heap 0, invariant 0 |
+
+### Bukti runtime QEMU
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `ev_two_blocked` | 1 | dua waiter benar-benar BLOCKED sebelum signal |
+| `ev_two_ready` / `ev_two_ran` | 2 / 2 | satu signal membangunkan dan melanjutkan keduanya |
+| `ev_waiter_blocked` | 1 | waiter BLOCKED sebelum ISR di-arm |
+| `ev_isr_signal_state` / `ev_isr_ran` | 1 / 1 | `signal` dari ISR timer membangunkan waiter |
+| `ev_reset_blocks` | 2 | reset sebelum resume memaksa satu re-block nyata |
+| `ev_reset_ran` | 1 | signal ulang membebaskan waiter |
+| `ev_hlt_ok` | 1 | minimal satu HLT saat menunggu (ISR di-arm 2 tick ke depan) |
+| `ev_signals` / `ev_wakes` | 1 / 2 | satu signal, dua waiter dibangunkan |
+| `ev_audit` / `ev_invariants` | 0 / 0 | tidak ada pelanggaran |
+
+### Total host test
+
+21 suite, 8656 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.7.4.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

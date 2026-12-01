@@ -257,6 +257,7 @@ static void timer_irq_handler(const wos_regs_t *r)
      */
     task_demo_isr_tick();
     wos_sem_demo_isr_tick();
+    wos_event_demo_isr_tick();
 }
 
 static void fail(timer_state_t *st, int reason)

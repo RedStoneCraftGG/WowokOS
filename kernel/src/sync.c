@@ -55,6 +55,12 @@ static uint32_t sat_add(uint32_t v)
     return (v == 0xFFFFFFFFu) ? v : (v + 1u);
 }
 
+/* Saturasi penambahan n (dipakai untuk menghitung waiter yang dibangunkan). */
+static uint32_t sat_add_n(uint32_t v, uint32_t n)
+{
+    return (v > (0xFFFFFFFFu - n)) ? 0xFFFFFFFFu : (v + n);
+}
+
 /*
  * ID task pemanggil yang benar-benar valid. task_current_id() saja tidak
  * cukup: nilainya dipakai sebagai owner, jadi harus dipastikan ID itu masih
@@ -380,6 +386,164 @@ int wos_sem_audit(const wos_sem_t *sem)
         return err;
     return (task_check_invariants() != 0) ? 3 : 0;
 }
+
+/* --------------------------- manual-reset event ----------------------- */
+
+static int event_is_set(void *arg)
+{
+    return ((const wos_event_t *)arg)->signaled != 0;
+}
+
+int wos_event_init(wos_event_t *ev)
+{
+    if (ev == 0)
+        return 0;
+    if (SYNC_IN_ISR() || kwork_in_callback())
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    int fresh = (ev->wq.magic == 0);
+    /* Jangan membuang level atau waiter yang masih aktif. */
+    if (!fresh && (ev->signaled != 0 || ev->wq.count != 0)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+
+    int ok = wos_waitq_init(&ev->wq);
+    if (ok) {
+        ev->signaled = 0;
+        ev->signals = 0;
+        ev->resets = 0;
+        ev->wakes = 0;
+    }
+    SYNC_RESTORE(flags);
+    return ok;
+}
+
+int wos_event_signal(wos_event_t *ev)
+{
+    if (ev == 0)
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&ev->wq)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    ev->signaled = 1;
+    ev->signals = sat_add(ev->signals);
+    /* Selalu wake-all, bukan hanya pada transisi 0->1: dua signal sebelum
+     * waiter pertama berjalan tidak boleh meninggalkan waiter kedua tidur. */
+    int n = task_wake_all(&ev->wq);
+    if (n > 0)
+        ev->wakes = sat_add_n(ev->wakes, (uint32_t)n);
+    SYNC_RESTORE(flags);
+    return 1;
+}
+
+int wos_event_reset(wos_event_t *ev)
+{
+    if (ev == 0)
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&ev->wq)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    ev->signaled = 0;
+    ev->resets = sat_add(ev->resets);
+    /* Tidak membangunkan siapa pun: waiter tetap menunggu level berikutnya. */
+    SYNC_RESTORE(flags);
+    return 1;
+}
+
+int wos_event_try_wait(wos_event_t *ev)
+{
+    if (ev == 0 || !sync_task_ctx())
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (!sync_obj_ready(&ev->wq)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    int set = (ev->signaled != 0);
+    SYNC_RESTORE(flags);
+    return set; /* manual-reset: tidak mengonsumsi level */
+}
+
+int wos_event_wait(wos_event_t *ev)
+{
+    if (ev == 0 || !sync_task_ctx())
+        return 0;
+
+    /* Tolak objek belum diinisialisasi sebelum menyentuh wait queue. */
+    uint64_t flags = SYNC_SAVE();
+    int ready = sync_obj_ready(&ev->wq);
+    SYNC_RESTORE(flags);
+    if (!ready)
+        return 0;
+
+    /* Predikat dievaluasi ulang setelah resume (level-triggered). */
+    return task_wait_on(&ev->wq, event_is_set, ev);
+}
+
+int wos_event_audit(const wos_event_t *ev)
+{
+    if (ev == 0)
+        return 1;
+    if (SYNC_IN_ISR())
+        return WOS_SYNC_AUDIT_CTX;
+
+    uint64_t flags = SYNC_SAVE();
+    int err = 0;
+    if (ev->signaled > 1)
+        err = 1; /* level bukan boolean */
+    else if (ev->signaled != 0 && ev->wq.count != 0)
+        err = 2; /* level menyala tetapi masih ada waiter tertaut */
+    SYNC_RESTORE(flags);
+
+    if (err != 0)
+        return err;
+    return (task_check_invariants() != 0) ? 3 : 0;
+}
+
+#ifndef WOS_HOST_TEST
+/* --- demo/diagnostik: signal dari ISR timer --- */
+
+static wos_event_t *volatile g_demo_ev;
+static volatile uint64_t g_demo_ev_tick;
+static volatile int g_demo_ev_armed;
+static volatile int g_demo_ev_state;
+
+void wos_event_demo_arm_isr_signal(wos_event_t *ev, uint64_t tick)
+{
+    uint64_t flags = SYNC_SAVE();
+    g_demo_ev = ev;
+    g_demo_ev_tick = tick ? tick : (timer_ticks() + 1);
+    g_demo_ev_state = 0;
+    g_demo_ev_armed = 1;
+    SYNC_RESTORE(flags);
+}
+
+void wos_event_demo_isr_tick(void)
+{
+    if (!g_demo_ev_armed)
+        return;
+    if (timer_ticks() < g_demo_ev_tick)
+        return;
+
+    g_demo_ev_armed = 0;
+    /* Hanya set level + wake: tidak ada context switch di ISR. */
+    g_demo_ev_state = wos_event_signal(g_demo_ev) ? 1 : -1;
+}
+
+int wos_event_demo_isr_state(void)
+{
+    return g_demo_ev_state;
+}
+#endif /* !WOS_HOST_TEST */
 
 #ifndef WOS_HOST_TEST
 /* --- demo/diagnostik: post dari ISR timer --- */

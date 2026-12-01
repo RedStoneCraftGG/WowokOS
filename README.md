@@ -1823,6 +1823,81 @@ Demo berjalan setelah dump boot, sehingga snapshot statistik sebelumnya tetap
 sah. Semua angka di atas berasal dari QEMU+OVMF; validasi hardware fisik dan
 VMware UEFI belum dilakukan.
 
+## N7.7.4.2: manual-reset event
+
+Event manual-reset adalah **kondisi sticky**: level `signaled` bertahan sampai
+di-reset eksplisit. Ini satu-satunya primitif yang tidak dapat dinyatakan
+dengan mutex maupun semaphore — broadcast tanpa konsumsi dan tanpa owner.
+
+```c
+typedef struct {
+    wos_waitq_t wq;
+    uint32_t signaled;   /* 0/1 */
+    uint32_t signals, resets, wakes;  /* diagnostik, saturasi */
+} wos_event_t;
+
+#define WOS_EVENT_INIT { WOS_WAITQ_INIT, 0, 0, 0, 0 }
+```
+
+| Fungsi | Konteks | Ringkas |
+|---|---|---|
+| `wos_event_init` | bootstrap/task | 1 = siap; 0 = NULL / ISR / callback / queue pensiun / masih aktif |
+| `wos_event_signal` | **semua** (termasuk ISR) | 1 = level dinyalakan + `wake_all` |
+| `wos_event_reset` | **semua** | 1 = level dimatikan, tanpa wake |
+| `wos_event_try_wait` | task saja | 1 = level menyala (tidak mengonsumsi) |
+| `wos_event_wait` | task saja | 1 = level menyala, langsung atau setelah menunggu |
+| `wos_event_audit` | task/bootstrap | 0 sehat, >0 temuan, `WOS_SYNC_AUDIT_CTX` dari ISR |
+
+### Semantik level-triggered
+
+`wait` memakai `task_wait_on()` dengan predikat `signaled != 0`, dan predikat
+itu **dievaluasi ulang setelah resume**. Konsekuensinya:
+
+- `signal()` membangunkan **semua** waiter; level tetap menyala, jadi waiter
+  berikutnya langsung lolos.
+- Signal tanpa waiter tetap tersimpan — tidak ada lost wake-up.
+- `signal()` **selalu** memanggil `wake_all`, bukan hanya pada transisi 0→1.
+- **`signal()` lalu `reset()` sebelum waiter berjalan membuat waiter kembali
+  BLOCKED.** Ini disengaja (level, bukan edge) dan diuji di host maupun QEMU.
+
+### Perbedaan dengan semaphore
+
+| Aspek | Event manual-reset | Counting semaphore |
+|---|---|---|
+| Level/token | level bertahan | token dikonsumsi |
+| Wake | semua waiter | satu waiter per post |
+| Owner | tidak ada | tidak ada |
+| Penggunaan | kondisi "siap" yang bertahan | antrean sumber daya |
+
+Untuk bangun sekali-kali (auto-reset), gunakan `wos_sem_init(&s, 1, 1)` —
+karena itu auto-reset tidak diimplementasikan terpisah.
+
+### Critical section dan ISR
+
+`signal` dan `reset` memakai pola `irq_save`/`irq_restore` yang sama dengan
+`sync.c`: set level, perbarui counter, panggil `task_wake_all()`, lalu pulihkan
+IF pemanggil. Tidak ada `sti` tanpa syarat, dan `task_wake_all()` tidak
+melakukan context switch sehingga aman dari ISR. `wait`/`try_wait` menolak
+konteks ISR, bootstrap, dan callback.
+
+### Bukti runtime
+
+```
+-- event (manual-reset) --
+ev_two_blocked = 1     ev_two_ready = 2      ev_two_ran = 2
+ev_waiter_blocked = 1  ev_isr_signal_state = 1  ev_isr_ran = 1
+ev_reset_blocks = 2    ev_reset_ran = 1      ev_hlt_ok = 1
+ev_signals = 1         ev_wakes = 2          ev_ok = 1
+```
+
+### Batasan
+
+- Tidak ada timeout, `wait_any`, multi-bit, atau prioritas.
+- Tidak ada auto-reset (gunakan semaphore `max = 1`).
+- Broadcast membangunkan sampai 31 task sekaligus tanpa prioritas.
+- Queue pensiun: `signal` menyalakan level tetapi tidak dapat membangunkan.
+- QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
