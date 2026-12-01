@@ -1753,6 +1753,66 @@ blk_switch_contract_errors = 0   blk_ok = 1
 Demo dijalankan setelah dump boot, sehingga snapshot N7.6 (created 9, reaped 7,
 yields 10, switch 34) tetap sah pada titik cetaknya.
 
+## N7.7.3.2: mutex dan counting semaphore
+
+Dibangun di atas wait queue N7.7.2 tanpa mengubahnya. Fast path memakai satu
+critical section; jalur menunggu memakai `task_wait_on()` yang mengevaluasi
+predikat di dalam critical section yang sama dengan transisi BLOCKED.
+
+### API
+
+| Fungsi | Konteks | Ringkas |
+|---|---|---|
+| `wos_mutex_init` / `wos_sem_init` | ISR/bootstrap/task (bukan callback) | 1 = siap |
+| `wos_mutex_try_lock` / `wos_mutex_lock` | **task saja** | 1 = didapat; `lock` menunggu tanpa batas |
+| `wos_mutex_unlock` | **task, owner** | 1 = dilepas + satu waiter dibangunkan |
+| `wos_sem_try_wait` / `wos_sem_wait` | **task saja** | 1 = token diambil |
+| `wos_sem_post` | **ISR/bootstrap/callback/task** | 1 = token ditambah |
+
+`wos_mutex_audit()` / `wos_sem_audit()` mengembalikan 0 bila sehat.
+
+### Aturan perilaku
+
+- **Non-recursive.** `lock`/`try_lock` saat `owner == current` mengembalikan 0
+  tanpa menunggu (self-lock ditolak, bukan deadlock).
+- **Tanpa ownership handoff.** `unlock` mengosongkan owner lalu membangunkan
+  satu waiter; waiter bersaing lagi seperti task lain.
+- **Owner adalah `wos_task_id_t`** (bergeneration); ID 0 tidak pernah menjadi
+  owner. Unlock non-owner dan double unlock mengembalikan 0.
+- **Task tidak boleh `task_exit()` saat memegang mutex.** Tidak ada cleanup
+  otomatis; mutex akan terkunci selamanya.
+- **Semaphore**: `0 <= count <= max`; binary = `max == 1`. Setiap `post` yang
+  berhasil memanggil `task_wake_one()` (no-op bila kosong) — bukan hanya pada
+  transisi 0→1. Overflow (`count == max`) mengembalikan 0, `count` tetap, dan
+  `overflows` bertambah.
+- **Konservasi token**: `initial + posts - waits == count` selama tidak ada
+  re-init; diuji dengan nilai terbatas, bukan sebagai invariant tanpa batas.
+
+### Lifecycle objek
+
+- Objek statis/tertanam; hidup selama ada waiter.
+- Re-init hanya bila objek tidak aktif: mutex menolak bila `owner != 0` atau
+  masih ada waiter; semaphore menolak bila `count != 0` atau masih ada waiter.
+- Queue yang **pensiun** (serial mencapai maksimum) tidak dihidupkan kembali.
+  Operasi fast path tetap berhasil (tidak menyentuh queue), operasi yang harus
+  memblokir mengembalikan 0.
+
+### Bukti runtime
+
+```
+-- sync (mutex + semaphore) --
+sync_mutex_total = 12        sync_mutex_locks = 12
+sync_mutex_contention = 2    sync_sem_consumed = 4
+sync_sem_left = 0            sync_sem_posts = 4
+sync_isr_post_state = 1      sync_isr_ran = 1
+sync_hlt_during_wait = 1     sync_invariants = 0
+sync_ok = 1
+```
+
+Demo berjalan setelah dump boot, sehingga snapshot statistik sebelumnya tetap
+sah. Semua angka di atas berasal dari QEMU+OVMF; validasi hardware fisik dan
+VMware UEFI belum dilakukan.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

@@ -31,6 +31,7 @@
 #include "wos/ps2.h"
 #include "wos/shell.h"
 #include "wos/string.h"
+#include "wos/sync.h"
 #include "wos/task.h"
 #include "wos/terminal.h"
 #include "wos/timer.h"
@@ -779,6 +780,179 @@ static void task_demo_block(void)
                    : 0;
 }
 
+/* --- N7.7.3.2: mutex + semaphore demo --- */
+
+static wos_mutex_t g_sync_mutex;
+static wos_sem_t g_sync_sem;
+static wos_sem_t g_sync_isr_sem;
+
+static volatile uint32_t g_sync_counter;
+static volatile uint32_t g_sync_locks;
+static volatile uint32_t g_sync_consumed;
+static volatile int g_sync_isr_ran;
+
+static int g_sync_init_ok;
+static int g_sync_isr_state;
+static int g_sync_mutex_audit;
+static int g_sync_sem_audit;
+static int g_sync_invariants;
+static int g_sync_ok;
+static uint64_t g_sync_hlt_before;
+static uint64_t g_sync_hlt_after;
+static uint32_t g_sync_sem_left;
+
+/* Mutex melindungi counter; yield di dalam CS memaksa kontensi nyata. */
+static void sync_mutex_task(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 4; i++) {
+        (void)wos_mutex_lock(&g_sync_mutex);
+        g_sync_counter++;
+        g_sync_locks++;
+        (void)task_yield();
+        (void)wos_mutex_unlock(&g_sync_mutex);
+    }
+}
+
+static void sync_producer(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 4; i++) {
+        (void)wos_sem_post(&g_sync_sem);
+        (void)task_yield();
+    }
+}
+
+static void sync_consumer(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 4; i++) {
+        (void)wos_sem_wait(&g_sync_sem);
+        g_sync_consumed++;
+        (void)task_yield();
+    }
+}
+
+static void sync_isr_waiter(void *arg)
+{
+    (void)arg;
+    if (wos_sem_wait(&g_sync_isr_sem))
+        g_sync_isr_ran = 1;
+}
+
+static void sync_isr_arm(void *arg)
+{
+    (void)arg;
+    wos_sem_demo_arm_isr_post(&g_sync_isr_sem, 0);
+}
+
+static int sync_run_until_idle(int max_slices)
+{
+    int n = 0;
+    while (n < max_slices && task_dispatch())
+        n++;
+    return n;
+}
+
+static void dump_sync(void)
+{
+    kputs("\n-- sync (mutex + semaphore) --\n");
+    kprintf_kv("sync_init_ok", g_sync_init_ok);
+    kprintf_kv("sync_mutex_total", g_sync_counter);
+    kprintf_kv("sync_mutex_locks", g_sync_locks);
+    kprintf_kv("sync_mutex_contention", g_sync_mutex.contentions);
+    kprintf_kv("sync_sem_consumed", g_sync_consumed);
+    kprintf_kv("sync_sem_left", g_sync_sem_left);
+    kprintf_kv("sync_sem_posts", g_sync_sem.posts);
+    kprintf_kv("sync_sem_waits", g_sync_sem.waits);
+    kprintf_kv("sync_sem_overflows", g_sync_sem.overflows);
+    kprintf_kv("sync_isr_post_state", g_sync_isr_state);
+    kprintf_kv("sync_isr_ran", g_sync_isr_ran);
+    kprintf_kv("sync_hlt_during_wait", g_sync_hlt_after - g_sync_hlt_before);
+    kprintf_kv("sync_mutex_audit", g_sync_mutex_audit);
+    kprintf_kv("sync_sem_audit", g_sync_sem_audit);
+    kprintf_kv("sync_invariants", g_sync_invariants);
+    kprintf_kv("sync_ok", g_sync_ok);
+}
+
+static void task_demo_sync(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_sync_ok = 0;
+        return;
+    }
+
+    g_sync_init_ok = (wos_mutex_init(&g_sync_mutex) &&
+                      wos_sem_init(&g_sync_sem, 0, 8) &&
+                      wos_sem_init(&g_sync_isr_sem, 0, 4))
+                         ? 1
+                         : 0;
+    if (!g_sync_init_ok) {
+        g_sync_ok = 0;
+        return;
+    }
+
+    /* 1: mutex melindungi counter, 3 task x 4 increment. */
+    wos_task_id_t t1 = task_create("sync-m1", sync_mutex_task, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t t2 = task_create("sync-m2", sync_mutex_task, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t t3 = task_create("sync-m3", sync_mutex_task, 0, WOS_TASK_STACK_MIN);
+    if (t1 == 0 || t2 == 0 || t3 == 0) {
+        g_sync_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(512);
+
+    /* 2: producer/consumer counting semaphore. */
+    wos_task_id_t p1 = task_create("sync-p", sync_producer, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t c1 = task_create("sync-c", sync_consumer, 0, WOS_TASK_STACK_MIN);
+    if (p1 == 0 || c1 == 0) {
+        g_sync_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(512);
+    g_sync_sem_left = g_sync_sem.count;
+
+    /* 3: post dari ISR timer membangunkan waiter. */
+    wos_task_id_t w = task_create("sync-w", sync_isr_waiter, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t a = task_create("sync-a", sync_isr_arm, 0, WOS_TASK_STACK_MIN);
+    if (w == 0 || a == 0) {
+        g_sync_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8);
+
+    idle_stats_t is0;
+    idle_get_stats(&is0);
+    g_sync_hlt_before = is0.hlt_count;
+
+    int spins = 0;
+    while (!g_sync_isr_ran && spins < 20000) {
+        (void)idle_step();
+        (void)task_dispatch();
+        spins++;
+    }
+
+    idle_stats_t is1;
+    idle_get_stats(&is1);
+    g_sync_hlt_after = is1.hlt_count;
+    g_sync_isr_state = wos_sem_demo_isr_state();
+
+    g_sync_mutex_audit = wos_mutex_audit(&g_sync_mutex);
+    g_sync_sem_audit = wos_sem_audit(&g_sync_sem);
+    g_sync_invariants = task_check_invariants();
+
+    g_sync_ok = (g_sync_counter == 12 && g_sync_locks == 12 &&
+                 g_sync_mutex.owner == 0 && g_sync_mutex.wq.count == 0 &&
+                 g_sync_consumed == 4 && g_sync_sem_left == 0 &&
+                 g_sync_sem.count == 0 && g_sync_sem.overflows == 0 &&
+                 g_sync_isr_state == 1 && g_sync_isr_ran == 1 &&
+                 (g_sync_hlt_after > g_sync_hlt_before) &&
+                 g_sync_mutex_audit == 0 && g_sync_sem_audit == 0 &&
+                 g_sync_invariants == 0)
+                    ? 1
+                    : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -1090,6 +1264,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.2: block/wake + wait queue, setelah snapshot boot tercetak. */
     task_demo_block();
     dump_block();
+
+    /* N7.7.3.2: mutex + counting semaphore. */
+    task_demo_sync();
+    dump_sync();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

@@ -21,6 +21,7 @@
 #include "wos/irqres.h"
 #include "wos/kwork.h"
 #include "wos/log.h"
+#include "wos/sync.h"
 #include "wos/task.h"
 #include "wos/string.h"
 #include "wos/timer.h"
@@ -255,6 +256,7 @@ static void timer_irq_handler(const wos_regs_t *r)
      * setelah EOI supaya urutan EOI tidak berubah.
      */
     task_demo_isr_tick();
+    wos_sem_demo_isr_tick();
 }
 
 static void fail(timer_state_t *st, int reason)

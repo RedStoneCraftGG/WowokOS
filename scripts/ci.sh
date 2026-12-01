@@ -140,6 +140,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-task-input.log") (antrean input 
     || { cat "$CI/test-waitq.log"; fail "unit test wait queue gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-waitq.log") (wait queue + blocking)"
 
+"$ROOT/build/test_sync.exe" > "$CI/test-sync.log" 2>&1 \
+    || { cat "$CI/test-sync.log"; fail "unit test mutex/semaphore gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-sync.log") (mutex + semaphore)"
+
 # ---------------------------------------------------------------- #
 step "boot positif"
 LOG="$CI/serial.log"
@@ -429,6 +433,24 @@ grep -q "blk_switch_contract_errors = 0" "$NORM" || fail "task_switch_blocked di
 grep -q "blk_switch_violations = 0" "$NORM" || fail "interrupt masuk di tengah context switch"
 grep -q "blk_ok = 1" "$NORM" || fail "demo block/wake gagal"
 ok "block: 4 transisi BLOCKED, wake dari task dan ISR, HLT saat tertidur, invariant 0"
+
+# N7.7.3.2: mutex dan counting semaphore.
+grep -q "sync_init_ok = 1" "$NORM" || fail "mutex/semaphore gagal diinisialisasi"
+grep -q "sync_mutex_total = 12" "$NORM" || fail "counter mutex tidak 12 (ada update hilang)"
+grep -q "sync_mutex_locks = 12" "$NORM" || fail "jumlah lock bukan 12"
+grep -q "sync_sem_consumed = 4" "$NORM" || fail "konsumen tidak mengambil 4 token"
+grep -q "sync_sem_left = 0" "$NORM" || fail "token tersisa setelah konsumsi"
+grep -q "sync_sem_posts = 4" "$NORM" || fail "jumlah post bukan 4"
+grep -q "sync_sem_waits = 4" "$NORM" || fail "jumlah wait bukan 4"
+grep -q "sync_sem_overflows = 0" "$NORM" || fail "ada overflow semaphore"
+grep -q "sync_isr_post_state = 1" "$NORM" || fail "post dari ISR ditolak"
+grep -q "sync_isr_ran = 1" "$NORM" || fail "waiter tidak bangun dari post ISR"
+grep -q "sync_hlt_during_wait = 1" "$NORM" || fail "CPU tidak HLT saat menunggu token"
+grep -q "sync_mutex_audit = 0" "$NORM" || fail "audit mutex melaporkan temuan"
+grep -q "sync_sem_audit = 0" "$NORM" || fail "audit semaphore melaporkan temuan"
+grep -q "sync_invariants = 0" "$NORM" || fail "invariant dilanggar setelah demo sync"
+grep -q "sync_ok = 1" "$NORM" || fail "demo mutex/semaphore gagal"
+ok "sync: 12 increment terlindungi, 4 token, post ISR, HLT, audit dan invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
 
@@ -597,6 +619,8 @@ grep -q "task_demo_ok = 0" "$CNORM" || fail "tcal: demo scheduler berjalan tanpa
 grep -q "def_callback_ran = 0" "$CNORM" || fail "tcal: callback deferred berjalan tanpa IF=1"
 grep -q "blk_ok = 0" "$CNORM" || fail "tcal: demo block berjalan tanpa IF=1"
 grep -q "blk_blocks_total = 0" "$CNORM" || fail "tcal: ada transisi BLOCKED tanpa IF=1"
+grep -q "sync_ok = 0" "$CNORM" || fail "tcal: demo sync berjalan tanpa IF=1"
+grep -q "sync_init_ok = 0" "$CNORM" || fail "tcal: mutex/semaphore diinisialisasi tanpa IF=1"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"

@@ -2081,7 +2081,57 @@ agar test dapat memeriksa state). Karena itu test ini membuktikan
 
 20 suite, 8107 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.7.2)
+## N7.7.3.2 — mutex dan counting semaphore
+
+### Unit test host
+
+```
+ok  289 lulus, 0 gagal (mutex + semaphore)
+```
+
+`tests/test_sync.c` me-link `sync.c` + `task.c` + `kwork.c`. Host tidak
+menjalankan assembly; stub `task_switch_blocked()` mensimulasikan bootstrap
+dan `task_test_set_block_stub(1)` membiarkan task BLOCKED agar state dapat
+diperiksa. Test ini membuktikan **bookkeeping**, bukan context switch.
+
+| Uji | Isi |
+|---|---|
+| S01 init mutex | NULL ditolak; re-init bersih boleh; re-init saat dimiliki ditolak tanpa membuang owner |
+| S02 try_lock | bebas → 1; self-lock → 0; task lain → 0 dengan owner tetap |
+| S03 lock/unlock | happy path; double unlock → 0; non-owner unlock → 0 |
+| S04 self-lock | `lock` → 0 tanpa transisi BLOCKED (`blocks` tidak berubah) |
+| S05 kontensi | A memegang, B menunggu; unlock membangunkan tepat satu; B mengambil sendiri |
+| S06 dua waiter | unlock hanya membangunkan head; waiter kedua tetap BLOCKED |
+| S07 konteks | bootstrap, ISR, dan IF=0 ditolak untuk lock/try/unlock |
+| S08 callback | `lock` dari callback work queue → 0 |
+| S09 init sem | `max == 0`, `initial > max` ditolak; re-init saat ada token ditolak |
+| S10 fast path | `try_wait`/`wait` tanpa block; `waits` bertambah |
+| S11 overflow | `post` saat penuh → 0, `count` tetap, `overflows` bertambah |
+| S12 wait memblokir | BLOCKED + terdaftar; `post` dari bootstrap membangunkan |
+| **S13 CE1** | dua waiter, dua `post` sebelum keduanya berjalan → keduanya READY, queue kosong |
+| S14 ISR | `post` dari ISR → 1 dan membangunkan; `wait`/`try_wait` dari ISR → 0 |
+| S15 queue pensiun | fast path berhasil; jalur blocking → 0 tanpa menautkan waiter |
+| S16 audit | owner basi terdeteksi; `count > max` terdeteksi |
+| S17 kebocoran | 8 siklus; `created == reaped == 8`, stack 0, heap 0, invariant 0 |
+
+### Bukti runtime QEMU
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `sync_mutex_total` / `sync_mutex_locks` | 12 / 12 | 3 task × 4 increment, tidak ada update hilang |
+| `sync_mutex_contention` | 2 | lock benar-benar harus menunggu |
+| `sync_sem_consumed` / `sync_sem_left` | 4 / 0 | konservasi token |
+| `sync_sem_posts` / `sync_sem_waits` | 4 / 4 | pasangan post/wait seimbang |
+| `sync_sem_overflows` | 0 | tidak ada overflow tak terduga |
+| `sync_isr_post_state` / `sync_isr_ran` | 1 / 1 | `post` dari ISR timer membangunkan waiter |
+| `sync_hlt_during_wait` | 1 | CPU HLT saat task menunggu token |
+| `sync_mutex_audit` / `sync_sem_audit` / `sync_invariants` | 0 / 0 / 0 | tidak ada pelanggaran |
+
+### Total host test
+
+21 suite, 8396 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.7.3.2)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

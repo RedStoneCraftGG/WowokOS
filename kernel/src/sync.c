@@ -1,0 +1,368 @@
+/*
+ * WowokOS Next - mutex dan counting semaphore (N7.7.3.2)
+ *
+ * Dibangun di atas wait queue N7.7.2 tanpa mengubahnya:
+ *   - fast path: satu critical section (cli/popfq) untuk cek + klaim
+ *   - jalur menunggu: task_wait_on() mengevaluasi predikat di dalam critical
+ *     section yang sama dengan transisi BLOCKED
+ *
+ * Modul ini TIDAK menambah context switch, scheduler, atau mekanisme wake
+ * baru. Semua aturan konteks mengikuti N7.7.2: block hanya dari task RUNNING
+ * dengan IF=1, wake boleh dari mana saja.
+ */
+#include "wos/sync.h"
+
+#include "wos/kwork.h"
+#include "wos/task.h"
+
+#ifdef WOS_HOST_TEST
+extern uint64_t task_test_irq_save(void);
+extern void task_test_irq_restore(uint64_t flags);
+extern int task_test_in_interrupt(void);
+extern int task_test_if_enabled(void);
+
+#define SYNC_SAVE() task_test_irq_save()
+#define SYNC_RESTORE(f) task_test_irq_restore(f)
+#define SYNC_IN_ISR() task_test_in_interrupt()
+#define SYNC_IF_ENABLED() task_test_if_enabled()
+#else
+#include "wos/io.h"
+#include "wos/irq.h"
+#include "wos/irq_dispatch.h"
+#include "wos/timer.h"
+
+#define SYNC_SAVE() irq_save()
+#define SYNC_RESTORE(f) irq_restore(f)
+#define SYNC_IN_ISR() irq_in_interrupt_context()
+#define SYNC_IF_ENABLED() irq_interrupts_enabled()
+#endif
+
+/*
+ * ID task pemanggil yang benar-benar valid. task_current_id() saja tidak
+ * cukup: nilainya dipakai sebagai owner, jadi harus dipastikan ID itu masih
+ * menunjuk slot RUNNING yang hidup.
+ */
+static wos_task_id_t sync_current_task(void)
+{
+    wos_task_id_t id = task_current_id();
+    if (id == 0)
+        return 0;
+
+    wos_task_info_t info;
+    if (!task_get_info(id, &info))
+        return 0;
+    if (info.state != WOS_TASK_RUNNING)
+        return 0;
+    return id;
+}
+
+/* Konteks task yang sah untuk operasi blocking/ownership. */
+static int sync_task_ctx(void)
+{
+    if (SYNC_IN_ISR() || !SYNC_IF_ENABLED())
+        return 0;
+    return sync_current_task() != 0;
+}
+
+/* ------------------------------- mutex ------------------------------- */
+
+static int mutex_free(void *arg)
+{
+    return ((const wos_mutex_t *)arg)->owner == 0;
+}
+
+int wos_mutex_init(wos_mutex_t *mutex)
+{
+    if (mutex == 0)
+        return 0;
+    /* Init mengubah state objek: tidak sah dari callback yang berjalan di
+     * tengah worker, dan tidak perlu dari ISR. */
+    if (SYNC_IN_ISR() || kwork_in_callback())
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    int fresh = (mutex->wq.magic == 0);
+    /* Re-init hanya bila objek tidak sedang dipakai: jangan membuang owner
+     * atau waiter yang masih aktif. */
+    if (!fresh && (mutex->owner != 0 || mutex->wq.count != 0)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+
+    int ok = wos_waitq_init(&mutex->wq);
+    if (ok) {
+        mutex->owner = 0;
+        mutex->acquisitions = 0;
+        mutex->contentions = 0;
+    }
+    SYNC_RESTORE(flags);
+    return ok;
+}
+
+int wos_mutex_try_lock(wos_mutex_t *mutex)
+{
+    if (mutex == 0 || !sync_task_ctx())
+        return 0;
+
+    wos_task_id_t me = sync_current_task();
+    if (me == 0)
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (mutex->owner == me) { /* self-lock: tolak, jangan blokir */
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    if (mutex->owner != 0) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    mutex->owner = me;
+    mutex->acquisitions++;
+    SYNC_RESTORE(flags);
+    return 1;
+}
+
+int wos_mutex_lock(wos_mutex_t *mutex)
+{
+    if (mutex == 0 || !sync_task_ctx())
+        return 0;
+
+    wos_task_id_t me = sync_current_task();
+    if (me == 0)
+        return 0;
+
+    int counted = 0;
+    for (;;) {
+        uint64_t flags = SYNC_SAVE();
+        if (mutex->owner == me) { /* self-lock: gagal tanpa menunggu */
+            SYNC_RESTORE(flags);
+            return 0;
+        }
+        if (mutex->owner == 0) {
+            mutex->owner = me;
+            mutex->acquisitions++;
+            SYNC_RESTORE(flags);
+            return 1;
+        }
+        if (!counted) {
+            mutex->contentions++;
+            counted = 1;
+        }
+        SYNC_RESTORE(flags);
+
+        /* Predikat dievaluasi di dalam CS yang sama dengan transisi BLOCKED. */
+        if (!task_wait_on(&mutex->wq, mutex_free, mutex))
+            return 0; /* queue pensiun / konteks berubah: tidak pernah menunggu */
+
+        /* Kembali dengan predikat benar di dalam CS. Klaim segera; tidak ada
+         * task lain yang dapat berjalan di antara keduanya. */
+        flags = SYNC_SAVE();
+        if (mutex->owner == 0) {
+            mutex->owner = me;
+            mutex->acquisitions++;
+            SYNC_RESTORE(flags);
+            return 1;
+        }
+        SYNC_RESTORE(flags); /* defensif: ulangi */
+    }
+}
+
+int wos_mutex_unlock(wos_mutex_t *mutex)
+{
+    if (mutex == 0 || !sync_task_ctx())
+        return 0;
+
+    wos_task_id_t me = sync_current_task();
+    if (me == 0)
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (mutex->owner != me) { /* bukan owner, termasuk double unlock */
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    mutex->owner = 0;
+    /* Bangunkan satu waiter; tanpa handoff, ia bersaing lagi. */
+    (void)task_wake_one(&mutex->wq);
+    SYNC_RESTORE(flags);
+    return 1;
+}
+
+/* ---------------------------- semaphore ------------------------------ */
+
+static int sem_has_token(void *arg)
+{
+    return ((const wos_sem_t *)arg)->count > 0;
+}
+
+int wos_sem_init(wos_sem_t *sem, uint32_t initial, uint32_t max)
+{
+    if (sem == 0 || max == 0 || initial > max)
+        return 0;
+    if (SYNC_IN_ISR() || kwork_in_callback())
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    int fresh = (sem->wq.magic == 0);
+    /* Jangan membuang token atau waiter yang masih aktif. */
+    if (!fresh && (sem->count != 0 || sem->wq.count != 0)) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+
+    int ok = wos_waitq_init(&sem->wq);
+    if (ok) {
+        sem->count = initial;
+        sem->max = max;
+        sem->posts = 0;
+        sem->waits = 0;
+        sem->overflows = 0;
+    }
+    SYNC_RESTORE(flags);
+    return ok;
+}
+
+int wos_sem_try_wait(wos_sem_t *sem)
+{
+    if (sem == 0 || !sync_task_ctx())
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (sem->count == 0) {
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    sem->count--;
+    sem->waits++;
+    SYNC_RESTORE(flags);
+    return 1;
+}
+
+int wos_sem_wait(wos_sem_t *sem)
+{
+    if (sem == 0 || !sync_task_ctx())
+        return 0;
+
+    for (;;) {
+        uint64_t flags = SYNC_SAVE();
+        if (sem->count > 0) { /* fast path: tanpa wait queue */
+            sem->count--;
+            sem->waits++;
+            SYNC_RESTORE(flags);
+            return 1;
+        }
+        SYNC_RESTORE(flags);
+
+        if (!task_wait_on(&sem->wq, sem_has_token, sem))
+            return 0;
+
+        flags = SYNC_SAVE();
+        if (sem->count == 0) { /* defensif: token diambil pihak lain */
+            SYNC_RESTORE(flags);
+            continue;
+        }
+        sem->count--;
+        sem->waits++;
+        SYNC_RESTORE(flags);
+        return 1;
+    }
+}
+
+int wos_sem_post(wos_sem_t *sem)
+{
+    if (sem == 0)
+        return 0;
+
+    uint64_t flags = SYNC_SAVE();
+    if (sem->count >= sem->max) {
+        sem->overflows++;
+        SYNC_RESTORE(flags);
+        return 0;
+    }
+    sem->count++;
+    sem->posts++;
+    /* Setiap post yang berhasil membangunkan satu waiter, bukan hanya pada
+     * transisi 0->1: dua post sebelum waiter pertama berjalan harus tetap
+     * membangunkan dua waiter. */
+    (void)task_wake_one(&sem->wq);
+    SYNC_RESTORE(flags);
+    return 1;
+}
+
+/* --------------------------- diagnostik ------------------------------ */
+
+int wos_mutex_audit(const wos_mutex_t *mutex)
+{
+    if (mutex == 0)
+        return 1;
+
+    uint64_t flags = SYNC_SAVE();
+    int err = 0;
+    if (mutex->owner != 0) {
+        wos_task_info_t info;
+        if (!task_get_info(mutex->owner, &info))
+            err = 1; /* owner basi: mutex terkunci permanen */
+        else if (info.state == WOS_TASK_UNUSED)
+            err = 1;
+    }
+    SYNC_RESTORE(flags);
+
+    if (err != 0)
+        return err;
+    return (task_check_invariants() != 0) ? 2 : 0;
+}
+
+int wos_sem_audit(const wos_sem_t *sem)
+{
+    if (sem == 0)
+        return 1;
+
+    uint64_t flags = SYNC_SAVE();
+    int err = 0;
+    if (sem->count > sem->max)
+        err = 1;
+    else if (sem->max == 0)
+        err = 2; /* belum diinisialisasi atau rusak */
+    SYNC_RESTORE(flags);
+
+    if (err != 0)
+        return err;
+    return (task_check_invariants() != 0) ? 3 : 0;
+}
+
+#ifndef WOS_HOST_TEST
+/* --- demo/diagnostik: post dari ISR timer --- */
+
+static wos_sem_t *volatile g_demo_sem;
+static volatile uint64_t g_demo_tick;
+static volatile int g_demo_armed;
+static volatile int g_demo_state;
+
+void wos_sem_demo_arm_isr_post(wos_sem_t *sem, uint64_t tick)
+{
+    uint64_t flags = SYNC_SAVE();
+    g_demo_sem = sem;
+    g_demo_tick = tick ? tick : (timer_ticks() + 1);
+    g_demo_state = 0;
+    g_demo_armed = 1;
+    SYNC_RESTORE(flags);
+}
+
+void wos_sem_demo_isr_tick(void)
+{
+    if (!g_demo_armed)
+        return;
+    if (timer_ticks() < g_demo_tick)
+        return;
+
+    g_demo_armed = 0;
+    /* Hanya menambah token + wake: tidak ada context switch di ISR. */
+    g_demo_state = wos_sem_post(g_demo_sem) ? 1 : -1;
+}
+
+int wos_sem_demo_isr_state(void)
+{
+    return g_demo_state;
+}
+#endif /* !WOS_HOST_TEST */

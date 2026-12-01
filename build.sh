@@ -58,7 +58,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task sync"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -181,6 +181,14 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_input.exe"
+
+    echo "== unit test host (mutex + semaphore) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_sync.exe" \
+          "$ROOT/tests/test_sync.c" \
+          "$ROOT/kernel/src/sync.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_sync.exe"
 
     echo "== unit test host (wait queue) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \
