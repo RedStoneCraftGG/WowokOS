@@ -7,6 +7,8 @@
 #include "wos/console.h"
 #include "wos/cpu.h"
 #include "wos/input.h"
+#include "wos/input_ipc.h"
+#include "wos/ipc.h"
 #include "wos/idle.h"
 #include "wos/io.h"
 #include "wos/irq.h"
@@ -22,7 +24,7 @@
 
 static const char *const g_cmds[] = { "help", "echo",   "clear", "cpu", "mem",
                                       "hist", "irq",    "work",  "idle",
-                                      "inputtask", "version", 0 };
+                                      "inputtask", "ipckbd", "version", 0 };
 
 static linein_t g_li;
 static const wos_bootinfo_t *g_bi;
@@ -229,6 +231,124 @@ static void cmd_irq(void)
     }
 }
 
+/* --- N7.7.5.4: keyboard -> IPC demo --- */
+
+static wos_ipc_t g_kbd_q;
+static wos_msg_t g_kbd_slots[1]; /* kapasitas 1: drop mudah dipicu */
+#define IPCKBD_MAX_CONSUMERS 2
+static wos_task_id_t g_kbd_task[IPCKBD_MAX_CONSUMERS];
+static uint32_t g_kbd_consumers;
+
+/* Konsumen: menerima lewat blocking receive dan mencetak tiap event. */
+static void ipckbd_consumer(void *arg)
+{
+    uint32_t idx = (uint32_t)(uintptr_t)arg;
+
+    for (;;) {
+        wos_msg_t m;
+        if (!wos_ipc_receive(&g_kbd_q, &m)) {
+            kputs("[ipckbd] consumer berhenti\n");
+            return;
+        }
+
+        wos_ipc_kbd_t k;
+        memcpy(&k, m.data, sizeof(k));
+
+        kputs("[ipckbd#");
+        kputdec(idx);
+        kputs("] ev key=");
+        kputdec(k.key);
+        kputs(" ch=");
+        if (k.ch != 0)
+            kputc(k.ch);
+        else
+            kputc('.');
+        kputs(" mods=");
+        kputdec(k.mods);
+        kputs(" down=");
+        kputdec(k.pressed);
+        kputs("\n");
+    }
+}
+
+static void cmd_ipckbd(const char *args)
+{
+    if (eq(args, "stat")) {
+        kputs("[ipckbd] stat q=");
+        kputdec(g_kbd_q.count);
+        kputs(" pub=");
+        kputdec(input_ipc_published());
+        kputs(" drop=");
+        kputdec(input_ipc_dropped());
+        kputs("\n");
+        return;
+    }
+
+    if (eq(args, "run")) {
+        if (!input_ipc_attached()) {
+            kputs("[ipckbd] belum terpasang\n");
+            return;
+        }
+        if (g_kbd_consumers >= IPCKBD_MAX_CONSUMERS) {
+            kputs("[ipckbd] consumer sudah maksimum\n");
+            return;
+        }
+
+        uint32_t idx = g_kbd_consumers + 1u;
+        wos_task_id_t id = task_create("ipckbd", ipckbd_consumer,
+                                       (void *)(uintptr_t)idx,
+                                       WOS_TASK_STACK_MIN);
+        if (id == 0) {
+            kputs("[ipckbd] gagal membuat task\n");
+            return;
+        }
+        g_kbd_task[g_kbd_consumers] = id;
+        g_kbd_consumers++;
+
+        /* Tunggu sampai konsumen benar-benar BLOCKED, supaya pembuktian
+         * "IRQ membangunkan receiver yang tertidur" deterministik. Shell
+         * berjalan di konteks bootstrap, jadi konsumen dijalankan lewat
+         * task_dispatch() (bukan task_yield yang hanya berlaku di task). */
+        int blocked = 0;
+        for (int i = 0; i < 16; i++) {
+            blocked = 0;
+            for (uint32_t k = 0; k < g_kbd_consumers; k++) {
+                wos_task_info_t info;
+                if (task_get_info(g_kbd_task[k], &info) &&
+                    info.state == WOS_TASK_BLOCKED)
+                    blocked++;
+            }
+            if (blocked == (int)g_kbd_consumers)
+                break;
+            if (!task_dispatch())
+                break;
+        }
+
+        kputs("[ipckbd] ready blocked=");
+        kputdec(blocked);
+        kputs(" q=");
+        kputdec(g_kbd_q.count);
+        kputs("\n");
+        return;
+    }
+
+    /* Tanpa argumen: inisialisasi + attach, tanpa konsumen. */
+    if (input_ipc_attached()) {
+        kputs("[ipckbd] sudah terpasang\n");
+        return;
+    }
+    memset(&g_kbd_q, 0, sizeof(g_kbd_q));
+    if (!wos_ipc_init(&g_kbd_q, g_kbd_slots, 1)) {
+        kputs("[ipckbd] init gagal\n");
+        return;
+    }
+    if (!input_ipc_attach(&g_kbd_q)) {
+        kputs("[ipckbd] attach gagal\n");
+        return;
+    }
+    kputs("[ipckbd] attached cap=1\n");
+}
+
 static void exec_line(const char *line)
 {
     char cmd[16];
@@ -248,7 +368,7 @@ static void exec_line(const char *line)
         return;
 
     if (eq(cmd, "help")) {
-        kputs("perintah: help echo clear cpu mem hist irq work idle inputtask version\n");
+        kputs("perintah: help echo clear cpu mem hist irq work idle inputtask ipckbd version\n");
     } else if (eq(cmd, "echo")) {
         kputs(args);
         kputs("\n");
@@ -269,6 +389,8 @@ static void exec_line(const char *line)
         cmd_idle();
     } else if (eq(cmd, "inputtask")) {
         cmd_input_task();
+    } else if (eq(cmd, "ipckbd")) {
+        cmd_ipckbd(args);
     } else if (eq(cmd, "version")) {
         kputs("WowokOS Next - N7.5d keyboard IRQ1\n");
     } else {

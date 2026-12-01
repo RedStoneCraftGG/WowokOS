@@ -2286,7 +2286,46 @@ sehingga ISR terbukti berjalan **sebelum** sender di-dispatch.
 
 22 suite, 9208 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.7.5.3)
+## N7.7.5.4 — keyboard IRQ1 -> IPC
+
+### Unit test host
+
+```
+ok  108 lulus, 0 gagal (input -> ipc)
+```
+
+| Uji | Isi |
+|---|---|
+| K01 tanpa attachment | `publish` → 0; queue, `published`, dan `dropped` tidak berubah |
+| K02 attach tidak sah | NULL, `slots` NULL, capacity 0/65, queue pensiun, magic asing → 0 |
+| K03 attach + payload | attach valid, idempoten, queue kedua ditolak; `type`/`len`/payload utuh |
+| K04 copy semantics | sumber diubah setelah publish; isi queue tidak berubah |
+| K05 queue penuh | publish → 0, `dropped` naik, pesan lama utuh, FIFO terjaga |
+| K06 konteks ISR | `publish` dari ISR berhasil, tidak ada transisi BLOCKED |
+| K07 wake | receiver BLOCKED dibangunkan, payload benar, invariant 0 |
+| K09 dua receiver | dua waiter BLOCKED, dua publish → keduanya READY, FIFO per waiter |
+| K08 saturasi | `published`/`dropped` berhenti di `UINT32_MAX` |
+
+**Batas host:** IRQ1, EOI, dan context switch tidak dijalankan; host hanya
+membuktikan bookkeeping jalur publish.
+
+### Bukti runtime QEMU+OVMF (QMP send-key)
+
+| Assert | Arti |
+|---|---|
+| `[ipckbd] attached cap=1` | queue terpasang |
+| `stat q=1` + `drop>=4` | queue penuh, event dibuang dan dihitung |
+| `ready blocked=1`, `ready blocked=2` | konsumen benar-benar BLOCKED sebelum IRQ |
+| `ev ... ch=a/b`, make+break | IRQ1 menerbitkan dan membangunkan receiver |
+| `[ipckbd#1]` dan `[ipckbd#2]` | dua receiver masing-masing menerima |
+| urutan `ready blocked=2` < event pertama | receiver tertidur **sebelum** IRQ |
+| `input_irq_matches = 1`, `input_overrun = 0` | akuntansi IRQ1/EOI seimbang |
+
+### Total host test
+
+23 suite, 9316 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.7.5.4)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

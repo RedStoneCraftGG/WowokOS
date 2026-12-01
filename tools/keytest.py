@@ -84,7 +84,7 @@ def type_text(q, text, delay):
         time.sleep(delay)
 
 
-SCENARIO = [
+INPUT_SCENARIO = [
     # N7.6c.4: task pembaca input. Dijalankan PERTAMA supaya antrean tap masih
     # utuh (kapasitas 32 event) dan hitungan event deterministik: "inputtask"
     # 9 tombol + Enter = 10 tombol = 20 event (make + break).
@@ -124,6 +124,30 @@ SCENARIO = [
     ("type", "irq"), ("key", "ret"),
 ]
 
+# N7.7.5.4: keyboard -> IPC. F1/F2/F3 tidak menghasilkan karakter (ch=0),
+# jadi tidak mengotori buffer baris shell, tetapi tetap menjadi event IRQ1.
+IPC_KBD_SCENARIO = [
+    # attach queue kapasitas 1 tanpa konsumen
+    ("type", "ipckbd"), ("key", "ret"),
+    # 3 tombol = 6 event; 1 tersimpan, 5 dibuang (deterministik: tak ada
+    # konsumen yang menguras).
+    ("key", "f1"), ("key", "f2"), ("key", "f3"),
+    ("type", "ipckbd stat"), ("key", "ret"),
+    # dua konsumen dibuat; masing-masing menguras sisa lalu BLOCKED
+    ("type", "ipckbd run"), ("key", "ret"),
+    ("type", "ipckbd run"), ("key", "ret"),
+    # IRQ1 menerbitkan event dan membangunkan receiver yang tertidur
+    ("type", "ab"), ("key", "ret"),
+    ("type", "ipckbd stat"), ("key", "ret"),
+    # akuntansi IRQ1/EOI setelah publikasi
+    ("type", "irq"), ("key", "ret"),
+]
+
+SCENARIOS = {
+    "input": INPUT_SCENARIO,
+    "ipc-kbd": IPC_KBD_SCENARIO,
+}
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -137,6 +161,7 @@ def main():
     ap.add_argument("--boot-timeout", type=float, default=90)
     ap.add_argument("--key-delay", type=float, default=0.05)
     ap.add_argument("--step-delay", type=float, default=0.15)
+    ap.add_argument("--scenario", choices=sorted(SCENARIOS), default="input")
     ap.add_argument("--screenshot")
     args = ap.parse_args()
 
@@ -162,9 +187,10 @@ def main():
             return 1
         time.sleep(0.4)
 
+        scenario = SCENARIOS[args.scenario]
         q = Qmp(args.qmp_port)
         try:
-            for kind, val in SCENARIO:
+            for kind, val in scenario:
                 if kind == "type":
                     type_text(q, val, args.key_delay)
                 elif kind == "send":
@@ -173,7 +199,7 @@ def main():
                     q.sendkey([val])
                 time.sleep(args.step_delay)
             keys_sent = 0
-            for step in SCENARIO:
+            for step in scenario:
                 if step[0] == "type":
                     keys_sent += len(step[1])
                 elif step[0] == "send":

@@ -2018,10 +2018,10 @@ ipc_invariants = 0    ipc_ok = 1
 
 ### Batasan
 
-- `send`/`receive` blocking tersedia pada N7.7.5.3; integrasi ISR (jalur `try_send`
-  dari handler) menyusul di N7.7.5.4.
-- `try_send` aman dipanggil dari ISR (tanpa block, tanpa alokasi, O(1)), tetapi
-  jalur ISR belum diuji sampai N7.7.5.4.
+- `send`/`receive` blocking tersedia pada N7.7.5.3; integrasi IRQ1 nyata
+  (jalur `try_send` dari handler) tersedia pada N7.7.5.4.
+- `try_send` aman dipanggil dari ISR (tanpa block, tanpa alokasi, O(1)); jalur
+  IRQ1 diuji di QEMU pada N7.7.5.4.
 - Tanpa `close`/`destroy`/`peek`/timeout.
 - `waits_rx`/`waits_tx` diisi oleh `receive`/`send` blocking (N7.7.5.3).
 
@@ -2111,6 +2111,90 @@ karena penuh).
   baru boleh menyerobot (barging) dan waiter lama kembali ke ekor.
 - Blocking dari ISR/bootstrap/callback tidak didukung (memakai `try_*`).
 - Queue pensiun: fast path jalan, operasi yang perlu menunggu gagal.
+- QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
+
+## N7.7.5.4: keyboard IRQ1 -> IPC
+
+IRQ1 (dan jalur polling) menerbitkan setiap event keyboard ke queue IPC yang
+di-attach secara opsional. Tanpa attachment, modul ini **no-op total**: shell,
+task input tap, dan akuntansi IRQ tidak berubah.
+
+```c
+int input_ipc_attach(wos_ipc_t *q);
+int input_ipc_publish(const kb_event_t *ev);
+int input_ipc_attached(void);
+uint32_t input_ipc_published(void);
+uint32_t input_ipc_dropped(void);
+```
+
+| Fungsi | Konteks | Ringkas |
+|---|---|---|
+| `input_ipc_attach` | bootstrap/task | 1 = terpasang; 0 = NULL, queue belum aktif, capacity tidak sah, atau sudah ada queue lain |
+| `input_ipc_publish` | **ISR dan task** | 1 = pesan masuk; 0 = tanpa attachment, NULL, atau queue penuh (dihitung drop) |
+
+### Kontrak pesan
+
+```c
+#define WOS_IPC_TYPE_KBD 0x4B424431u   /* 'KBD1' */
+
+typedef struct {
+    uint16_t key;    /* WOS_KEY_* */
+    char     ch;     /* 0 bila tombol tidak menghasilkan karakter */
+    uint8_t  mods;   /* WOS_MOD_* */
+    uint8_t  pressed;/* 1 = make, 0 = break */
+} wos_ipc_kbd_t;     /* 6 byte; len pesan = sizeof */
+```
+
+Seluruh informasi `kb_event_t` dipertahankan, jadi konsumen dapat membedakan
+make/break, modifier, dan tombol non-karakter (F1, panah). Payload jauh di bawah
+`WOS_IPC_PAYLOAD_MAX` (32). Salinan penuh: produsen boleh memakai ulang buffer
+lokal segera setelah `input_ipc_publish()` kembali.
+
+### Drop accounting
+
+`input_ipc_dropped()` menghitung percobaan publikasi yang gagal **hanya ketika
+sebuah queue terpasang** dan **hanya** ketika queue penuh. Tanpa attachment
+tidak ada penghitungan sama sekali. Penghitung dimiliki subsistem input, bukan
+`wos_ipc_t`, dan saturasi di `UINT32_MAX`.
+
+Queue penuh **tidak** mengubah pengiriman keyboard ke shell: event tetap masuk
+`kbq_push` dan tap task seperti sebelumnya; hanya salinan IPC yang dibuang.
+
+### Lifetime dan konkurensi
+
+- Queue + storage wajib berumur statis dan tidak boleh di-init ulang, dibebaskan,
+  atau dipakai ulang selama terpasang.
+- Attachment bersifat permanen: tidak ada detach, dan queue kedua ditolak.
+- Pointer queue dipublikasikan di bawah `irq_save()`; IRQ1 tidak dapat menyela
+  saat itu, sehingga tidak ada pointer setengah jadi yang terlihat.
+
+### Demo
+
+```
+ipckbd            # init + attach queue kapasitas 1 (tanpa konsumen)
+ipckbd run        # buat konsumen (maksimum 2), tunggu sampai BLOCKED
+ipckbd stat       # q=<isi queue> pub=<terbit> drop=<dibuang>
+```
+
+Setiap event dicetak sebagai `[ipckbd#<n>] ev key=.. ch=.. mods=.. down=..`.
+
+### Bukti runtime (QEMU+OVMF, QMP send-key)
+
+| Bukti | Nilai |
+|---|---|
+| Attach | `[ipckbd] attached cap=1` |
+| Drop saat penuh | `q=1` + `drop>=4` (tanpa konsumen, F1/F2/F3) |
+| Receiver BLOCKED sebelum IRQ | `[ipckbd] ready blocked=1` lalu `blocked=2` |
+| IRQ1 membangunkan receiver | `[ipckbd#n] ev ... ch=a/b`, make+break |
+| Urutan | baris `ready blocked=2` < baris event pertama |
+| Dua receiver | `[ipckbd#1]` dan `[ipckbd#2]` sama-sama menerima |
+| Akuntansi IRQ1 | `input_irq_matches = 1`, `input_overrun = 0` |
+
+### Batasan
+
+- Hanya `try_send` dari ISR; blocking IPC tetap task-only.
+- Queue penuh = drop, tanpa backpressure ke driver.
+- Satu attachment permanen; tidak ada detach/close.
 - QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
 
 ## Deviasi dan batasan yang perlu diketahui

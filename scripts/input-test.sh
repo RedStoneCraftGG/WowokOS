@@ -71,7 +71,7 @@ ok "caps lock menghasilkan CAPS"
 grep -q "^abcyz$" "$NORM" || fail "backspace tidak bekerja"
 ok "backspace (abcX -> abcyz)"
 
-grep -q "perintah: help echo clear cpu mem hist irq work idle inputtask version" "$NORM" \
+grep -q "perintah: help echo clear cpu mem hist irq work idle inputtask ipckbd version" "$NORM" \
     || fail "tab completion tidak menghasilkan help"
 ok "tab completion (he + Tab -> help)"
 

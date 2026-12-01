@@ -14,6 +14,7 @@
 #include "wos/apic_hw.h"
 #include "wos/idt.h"
 #include "wos/input.h"
+#include "wos/input_ipc.h"
 #include "wos/io.h"
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
@@ -227,6 +228,7 @@ static void input_irq1_handler(const wos_regs_t *r)
         if (kb_decode(&g_state, b, &ev)) {
             kbq_push(&g_queue, &ev);
             input_task_fanout(&ev);
+            input_ipc_publish(&ev);
         }
     }
 
@@ -363,6 +365,7 @@ void input_poll(void)
         if (kb_decode(&g_state, byte, &ev)) {
             kbq_push(&g_queue, &ev);
             input_task_fanout(&ev);
+            input_ipc_publish(&ev);
         }
     }
 }
