@@ -204,7 +204,12 @@ int wos_event_try_wait(wos_event_t *ev);
 /* 1 = level menyala (langsung atau setelah menunggu). Task saja. */
 int wos_event_wait(wos_event_t *ev);
 
-/* 0 = sehat; >0 = temuan; WOS_SYNC_AUDIT_CTX dari ISR. */
+/*
+ * 0 = sehat; 4 = objek belum diinisialisasi (bukan "sehat"); 1 = level bukan
+ * boolean; 2 = level menyala tetapi masih ada waiter tertaut; 3 = invariant
+ * task/wait queue rusak; WOS_SYNC_AUDIT_CTX bila dipanggil dari ISR.
+ * Best-effort, bukan snapshot atomik.
+ */
 int wos_event_audit(const wos_event_t *ev);
 
 #ifndef WOS_HOST_TEST

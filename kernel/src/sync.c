@@ -498,7 +498,9 @@ int wos_event_audit(const wos_event_t *ev)
 
     uint64_t flags = SYNC_SAVE();
     int err = 0;
-    if (ev->signaled > 1)
+    if (!sync_obj_ready(&ev->wq))
+        err = 4; /* belum diinisialisasi / magic tidak dikenal: bukan "sehat" */
+    else if (ev->signaled > 1)
         err = 1; /* level bukan boolean */
     else if (ev->signaled != 0 && ev->wq.count != 0)
         err = 2; /* level menyala tetapi masih ada waiter tertaut */

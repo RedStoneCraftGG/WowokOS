@@ -2150,7 +2150,7 @@ membuat CI gagal lewat `sync_init_ok = 1`.
 ### Unit test host
 
 ```
-ok  549 lulus, 0 gagal (mutex + semaphore)
+ok  572 lulus, 0 gagal (mutex + semaphore)
 ```
 
 | Uji | Isi |
@@ -2161,13 +2161,14 @@ ok  549 lulus, 0 gagal (mutex + semaphore)
 | E04 wait sebelum signal | BLOCKED + terdaftar; signal membangunkan |
 | E05 banyak waiter | satu signal membangunkan tiga waiter; level tetap menyala |
 | E06 signal berulang + reset | signal idempoten (`signals = 2`); reset mematikan level; wait memblokir lagi |
-| E07 reset sebelum resume | waiter dibangunkan lalu **re-block** saat level sudah 0; signal ulang membebaskan |
+| E07 reset lalu wait baru | **host**: panggilan `wait` baru setelah reset memblokir lagi. **QEMU** (`ev_reset_blocks = 2`) yang membuktikan re-block pada waiter yang sudah dibangunkan |
 | E08 konteks + ISR | wait/try_wait ditolak dari bootstrap/ISR; signal dari ISR membangunkan |
-| E09 queue pensiun | signal tetap menyalakan level; `try_wait` jalan; `wait` gagal jelas |
+| E09 queue pensiun | signal tetap menyalakan level; `try_wait` dan `wait` (level menyala) jalan lewat fast path; `wait` saat level 0 gagal jelas |
 | E10 release waiter | `task_release` melepas waiter dari rantai, queue konsisten |
 | E11 saturasi | `signals`/`resets`/`wakes` berhenti di `UINT32_MAX` |
-| E12 audit | sehat 0; ISR → `WOS_SYNC_AUDIT_CTX`; `signaled = 2` → 1; level menyala dengan waiter → 2 |
+| E12 audit | objek belum init → 4; sehat 0; ISR → `WOS_SYNC_AUDIT_CTX`; `signaled = 2` → 1; level menyala dengan waiter → 2 |
 | E13 kebocoran | 8 siklus signal/wait/reset; stack 0, heap 0, invariant 0 |
+| E14 re-init dengan waiter | re-init ditolak; queue, level, counter, dan status BLOCKED tidak berubah; signal berikutnya tetap membangunkan waiter |
 
 ### Bukti runtime QEMU
 
@@ -2180,12 +2181,12 @@ ok  549 lulus, 0 gagal (mutex + semaphore)
 | `ev_reset_blocks` | 2 | reset sebelum resume memaksa satu re-block nyata |
 | `ev_reset_ran` | 1 | signal ulang membebaskan waiter |
 | `ev_hlt_ok` | 1 | minimal satu HLT saat menunggu (ISR di-arm 2 tick ke depan) |
-| `ev_signals` / `ev_wakes` | 1 / 2 | satu signal, dua waiter dibangunkan |
+| `ev_two_signals` / `ev_two_wakes` | 1 / 2 | counter event **dua-waiter** saja: satu signal, dua waiter dibangunkan |
 | `ev_audit` / `ev_invariants` | 0 / 0 | tidak ada pelanggaran |
 
 ### Total host test
 
-21 suite, 8656 assertion, 0 gagal.
+21 suite, 8679 assertion, 0 gagal.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.4.2)
 

@@ -1887,7 +1887,7 @@ konteks ISR, bootstrap, dan callback.
 ev_two_blocked = 1     ev_two_ready = 2      ev_two_ran = 2
 ev_waiter_blocked = 1  ev_isr_signal_state = 1  ev_isr_ran = 1
 ev_reset_blocks = 2    ev_reset_ran = 1      ev_hlt_ok = 1
-ev_signals = 1         ev_wakes = 2          ev_ok = 1
+ev_two_signals = 1     ev_two_wakes = 2      ev_ok = 1
 ```
 
 ### Batasan

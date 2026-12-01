@@ -1076,7 +1076,7 @@ static void test_event_repeat_and_reset(void)
 
 static void test_event_reset_before_resume(void)
 {
-    printf("[E07 reset sebelum waiter berjalan -> re-block]\n");
+    printf("[E07 reset lalu wait baru: memblokir lagi (host)]\n");
     env_reset();
     task_test_set_block_stub(1);
 
@@ -1096,7 +1096,10 @@ static void test_event_reset_before_resume(void)
     CHECK_EQ(task_get_info(a, &info), 1);
     CHECK_EQ(info.state, WOS_TASK_READY); /* sudah dibangunkan */
 
-    /* Saat waiter berjalan, predikat false -> harus blokir lagi. */
+    /* BATASAN HOST: panggilan di bawah adalah panggilan wait BARU dari task
+     * yang sudah dilanjutkan, bukan resume di dalam loop task_wait_on().
+     * Re-block pada waiter yang sebelumnya dibangunkan dibuktikan di QEMU
+     * lewat ev_reset_blocks = 2. */
     CHECK_EQ(task_dispatch(), 1);
     CHECK_EQ(wos_event_wait(&ev), 0);
     CHECK_EQ(ev.wq.count, 1);
@@ -1166,6 +1169,9 @@ static void test_event_retired(void)
     CHECK_EQ(wos_event_signal(&ev), 1);
     CHECK_EQ(ev.signaled, 1);
     CHECK_EQ(wos_event_try_wait(&ev), 1);
+    /* Level menyala: wait lolos lewat predikat tanpa menyentuh queue pensiun. */
+    CHECK_EQ(wos_event_wait(&ev), 1);
+    CHECK_EQ(ev.wq.count, 0);
     CHECK_EQ(wos_event_reset(&ev), 1);
     CHECK_EQ(wos_event_try_wait(&ev), 0);
 
@@ -1239,6 +1245,11 @@ static void test_event_audit(void)
     env_reset();
     task_test_set_block_stub(1);
 
+    /* Objek belum diinisialisasi tidak boleh dilaporkan sehat. */
+    wos_event_t zero;
+    memset(&zero, 0, sizeof(zero));
+    CHECK_EQ(wos_event_audit(&zero), 4);
+
     wos_event_t ev = WOS_EVENT_INIT;
     CHECK_EQ(wos_event_init(&ev), 1);
     CHECK_EQ(wos_event_audit(&ev), 0);
@@ -1296,6 +1307,46 @@ static void test_event_no_leak(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+static void test_event_reinit_with_waiter(void)
+{
+    printf("[E14 re-init ditolak saat waiter terdaftar]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_event_t ev = WOS_EVENT_INIT;
+    CHECK_EQ(wos_event_init(&ev), 1);
+    ev.signals = 3; /* penanda: re-init yang ditolak tidak boleh mereset counter */
+
+    wos_task_id_t a = begin_task("ev-rw");
+    CHECK(a != 0);
+    CHECK_EQ(wos_event_wait(&ev), 0);
+    task_test_end_run();
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(ev.wq.count, 1);
+
+    /* Re-init harus gagal tanpa mengubah queue, level, counter, atau waiter. */
+    CHECK_EQ(wos_event_init(&ev), 0);
+    CHECK_EQ(ev.wq.count, 1);
+    CHECK_EQ(ev.signaled, 0);
+    CHECK_EQ(ev.signals, 3);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* Waiter tetap dapat dilanjutkan setelah penolakan. */
+    CHECK_EQ(wos_event_signal(&ev), 1);
+    CHECK_EQ(ev.wq.count, 0);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+    CHECK_EQ(task_dispatch(), 1);
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1333,6 +1384,7 @@ int main(void)
     test_event_release_waiter();
     test_event_saturation();
     test_event_audit();
+    test_event_reinit_with_waiter();
     test_event_no_leak();
     test_no_leak();
 

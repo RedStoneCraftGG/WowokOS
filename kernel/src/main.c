@@ -1073,8 +1073,8 @@ static void dump_event(void)
     kprintf_kv("ev_reset_blocks", g_ev_reset_blocks);
     kprintf_kv("ev_reset_ran", g_ev_ran_reset);
     kprintf_kv("ev_hlt_ok", g_ev_hlt_ok);
-    kprintf_kv("ev_signals", g_ev_two.signals);
-    kprintf_kv("ev_wakes", g_ev_two.wakes);
+    kprintf_kv("ev_two_signals", g_ev_two.signals);
+    kprintf_kv("ev_two_wakes", g_ev_two.wakes);
     kprintf_kv("ev_audit", g_ev_audit);
     kprintf_kv("ev_invariants", g_ev_invariants);
     kprintf_kv("ev_ok", g_ev_ok);
