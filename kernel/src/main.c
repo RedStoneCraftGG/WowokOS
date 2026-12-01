@@ -1548,6 +1548,230 @@ static void task_demo_ipc_block(void)
                    : 0;
 }
 
+/* --- N7.7.5.6: stress IPC multi-producer / multi-consumer --- */
+
+#define STRESS_PROD 2
+#define STRESS_CONS 2
+#define STRESS_PER_PROD 4
+#define STRESS_TOTAL (STRESS_PROD * STRESS_PER_PROD)
+#define STRESS_TYPE_BASE 0x5000u
+#define STRESS_TYPE_TOKEN 0x5FFFu
+
+static wos_ipc_t g_stress_q;
+static wos_msg_t g_stress_slots[2]; /* kapasitas 2: cepat penuh */
+
+static volatile uint32_t g_stress_sent[STRESS_PROD];
+static volatile uint32_t g_stress_recv[STRESS_PROD];
+static volatile uint32_t g_stress_cons[STRESS_CONS];
+static volatile uint32_t g_stress_next[STRESS_PROD];
+static volatile uint32_t g_stress_seen[STRESS_PROD];
+static volatile uint32_t g_stress_bad;
+static volatile uint32_t g_stress_fifo_bad;
+static volatile uint32_t g_stress_dup;
+
+static int g_stress_init_ok;
+static int g_stress_skipped;
+static int g_stress_blocked;
+static int g_stress_full;
+static int g_stress_fifo_ok;
+static int g_stress_ok;
+static int g_stress_invariants;
+static int g_stress_audit;
+static uint32_t g_stress_tokens;
+static uint32_t g_stress_count_left;
+static uint32_t g_stress_qsent;
+static uint32_t g_stress_qrecv;
+static uint64_t g_stress_used;
+static uint64_t g_stress_stack;
+static uint64_t g_stress_queued;
+
+/* Produsen: 4 pesan, identitas (prod, seq) di type dan payload. */
+static void stress_producer(void *arg)
+{
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+
+    for (uint32_t seq = 1; seq <= STRESS_PER_PROD; seq++) {
+        wos_msg_t m;
+        memset(&m, 0, sizeof(m));
+        m.type = STRESS_TYPE_BASE + id * 16u + seq;
+        m.len = 2;
+        m.data[0] = (uint8_t)id;
+        m.data[1] = (uint8_t)seq;
+
+        if (wos_ipc_send(&g_stress_q, &m))
+            g_stress_sent[id]++;
+        else
+            g_stress_bad++;
+    }
+}
+
+/* Konsumen: verifikasi identitas, FIFO per produsen, dan tanpa duplikat. */
+static void stress_consumer(void *arg)
+{
+    uint32_t cid = (uint32_t)(uintptr_t)arg;
+
+    for (;;) {
+        wos_msg_t m;
+        if (!wos_ipc_receive(&g_stress_q, &m))
+            return; /* queue pensiun */
+
+        if (m.type == STRESS_TYPE_TOKEN)
+            return; /* token berhenti */
+
+        uint32_t prod = m.data[0];
+        uint32_t seq = m.data[1];
+
+        if (m.len != 2 || prod >= STRESS_PROD || seq < 1 ||
+            seq > STRESS_PER_PROD ||
+            m.type != STRESS_TYPE_BASE + prod * 16u + seq) {
+            g_stress_bad++;
+            continue;
+        }
+
+        if (seq != g_stress_next[prod] + 1u)
+            g_stress_fifo_bad++;
+        g_stress_next[prod] = seq;
+
+        uint32_t bit = 1u << seq;
+        if (g_stress_seen[prod] & bit)
+            g_stress_dup++;
+        g_stress_seen[prod] |= bit;
+
+        g_stress_recv[prod]++;
+        g_stress_cons[cid]++;
+
+        /* Beri konsumen lain giliran: tanpa ini satu konsumen dapat menguras
+         * kedua slot sekaligus dan konsumen lain tidak pernah kebagian. */
+        (void)task_yield();
+    }
+}
+
+static void dump_ipc_stress(void)
+{
+    uint32_t sent = g_stress_sent[0] + g_stress_sent[1];
+    uint32_t recv = g_stress_recv[0] + g_stress_recv[1];
+
+    kputs("\n-- ipc stress (2 produsen / 2 konsumen) --\n");
+    kprintf_kv("ipc_stress_init_ok", g_stress_init_ok);
+    kprintf_kv("ipc_stress_skipped", g_stress_skipped);
+    kprintf_kv("ipc_stress_blocked", g_stress_blocked);
+    kprintf_kv("ipc_stress_full", g_stress_full);
+    kprintf_kv("ipc_stress_sent", sent);
+    kprintf_kv("ipc_stress_received", recv);
+    kprintf_kv("ipc_stress_consumers",
+               (g_stress_cons[0] > 0) + (g_stress_cons[1] > 0));
+    kprintf_kv("ipc_stress_c0", g_stress_cons[0]);
+    kprintf_kv("ipc_stress_c1", g_stress_cons[1]);
+    kprintf_kv("ipc_stress_fifo_ok", g_stress_fifo_ok);
+    kprintf_kv("ipc_stress_dup", g_stress_dup);
+    kprintf_kv("ipc_stress_bad", g_stress_bad);
+    kprintf_kv("ipc_stress_tokens", g_stress_tokens);
+    kprintf_kv("ipc_stress_count_left", g_stress_count_left);
+    kprintf_kv("ipc_stress_qsent", g_stress_qsent);
+    kprintf_kv("ipc_stress_qrecv", g_stress_qrecv);
+    kprintf_kv("ipc_stress_used", g_stress_used);
+    kprintf_kv("ipc_stress_stack", g_stress_stack);
+    kprintf_kv("ipc_stress_queued", g_stress_queued);
+    kprintf_kv("ipc_stress_invariants", g_stress_invariants);
+    kprintf_kv("ipc_stress_audit", g_stress_audit);
+    kprintf_kv("ipc_stress_ok", g_stress_ok);
+}
+
+static void task_demo_ipc_stress(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_stress_skipped = 1;
+        g_stress_ok = 0;
+        return;
+    }
+    g_stress_skipped = 0;
+
+    g_stress_init_ok = wos_ipc_init(&g_stress_q, g_stress_slots, 2);
+    if (!g_stress_init_ok) {
+        g_stress_ok = 0;
+        return;
+    }
+
+    /* Fase 1: dua produsen mengisi queue kapasitas 2 sampai keduanya penuh. */
+    wos_task_id_t p0 = task_create("st-p0", stress_producer,
+                                   (void *)(uintptr_t)0, WOS_TASK_STACK_MIN);
+    wos_task_id_t p1 = task_create("st-p1", stress_producer,
+                                   (void *)(uintptr_t)1, WOS_TASK_STACK_MIN);
+    if (p0 == 0 || p1 == 0) {
+        g_stress_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(256);
+
+    wos_task_info_t i0, i1;
+    g_stress_blocked = (task_get_info(p0, &i0) && i0.state == WOS_TASK_BLOCKED &&
+                        task_get_info(p1, &i1) && i1.state == WOS_TASK_BLOCKED)
+                           ? 1
+                           : 0;
+    g_stress_full = (g_stress_q.count == 2 && g_stress_q.tx_wq.count == 2) ? 1 : 0;
+
+    /* Fase 2: dua konsumen bergabung; sisa pesan mengalir lewat wake_one. */
+    wos_task_id_t c0 = task_create("st-c0", stress_consumer,
+                                   (void *)(uintptr_t)0, WOS_TASK_STACK_MIN);
+    wos_task_id_t c1 = task_create("st-c1", stress_consumer,
+                                   (void *)(uintptr_t)1, WOS_TASK_STACK_MIN);
+    if (c0 == 0 || c1 == 0) {
+        g_stress_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(512);
+
+    /*
+     * Fase 3: konsumen yang masih menunggu pada queue kosong dibangunkan
+     * dengan satu token berhenti per waiter, supaya seluruh task berakhir
+     * (tidak ada task BLOCKED permanen) dan dapat direap.
+     */
+    g_stress_tokens = g_stress_q.rx_wq.count;
+    for (uint32_t i = 0; i < g_stress_tokens; i++) {
+        wos_msg_t t;
+        memset(&t, 0, sizeof(t));
+        t.type = STRESS_TYPE_TOKEN;
+        t.len = 0;
+        (void)wos_ipc_try_send(&g_stress_q, &t);
+    }
+    (void)sync_run_until_idle(64);
+
+    g_stress_count_left = g_stress_q.count;
+    g_stress_qsent = g_stress_q.sent;
+    g_stress_qrecv = g_stress_q.received;
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    g_stress_used = st.used;
+    g_stress_stack = st.stack_bytes;
+    g_stress_queued = st.queued;
+
+    g_stress_invariants = task_check_invariants();
+    g_stress_audit = wos_ipc_audit(&g_stress_q);
+
+    g_stress_fifo_ok =
+        (g_stress_fifo_bad == 0 && g_stress_bad == 0 && g_stress_dup == 0) ? 1 : 0;
+
+    uint32_t sent = g_stress_sent[0] + g_stress_sent[1];
+    uint32_t recv = g_stress_recv[0] + g_stress_recv[1];
+    int both_received = (g_stress_cons[0] > 0 && g_stress_cons[1] > 0) ? 1 : 0;
+    int seen_ok = (g_stress_seen[0] == 0x1Eu && g_stress_seen[1] == 0x1Eu) ? 1 : 0;
+
+    g_stress_ok = (g_stress_blocked == 1 && g_stress_full == 1 &&
+                   sent == STRESS_TOTAL && recv == STRESS_TOTAL &&
+                   both_received == 1 && seen_ok == 1 && g_stress_fifo_ok == 1 &&
+                   g_stress_dup == 0 && g_stress_bad == 0 &&
+                   g_stress_count_left == 0 && g_stress_q.count == 0 &&
+                   g_stress_q.rx_wq.count == 0 && g_stress_q.tx_wq.count == 0 &&
+                   g_stress_qsent == STRESS_TOTAL + g_stress_tokens &&
+                   g_stress_qrecv == STRESS_TOTAL + g_stress_tokens &&
+                   g_stress_used == 0 && g_stress_stack == 0 &&
+                   g_stress_queued == 0 && g_stress_invariants == 0 &&
+                   g_stress_audit == 0)
+                      ? 1
+                      : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -1875,6 +2099,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.5.3: IPC blocking + ISR refill race. */
     task_demo_ipc_block();
     dump_ipc_block();
+
+    /* N7.7.5.6: stress 2 produsen / 2 konsumen, kapasitas 2. */
+    task_demo_ipc_stress();
+    dump_ipc_stress();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

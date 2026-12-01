@@ -83,10 +83,17 @@ grep -q "\[ipckbd\] consumer sudah maksimum" "$NORM" \
     || fail "percobaan konsumen ketiga tidak ditolak"
 ok "konsumen ketiga ditolak: kapasitas dihitung dari task hidup"
 
-# --- dua receiver: keduanya menerima event ---
-grep -q "\[ipckbd#1\] ev " "$NORM" || fail "konsumen #1 tidak menerima event"
-grep -q "\[ipckbd#2\] ev " "$NORM" || fail "konsumen #2 tidak menerima event"
-ok "dua receiver masing-masing menerima event dari IRQ1"
+# --- dua receiver: keduanya menerima event SETELAH benar-benar BLOCKED ---
+# Penting: konsumen sudah mencetak event selama fase drain SEBELUM mereka
+# BLOCKED, jadi grep tanpa jangkar posisi akan lolos secara palsu.
+l_blocked2=$(grep -n "\[ipckbd\] ready blocked=2" "$NORM" | head -1 | cut -d: -f1)
+[ -n "$l_blocked2" ] || fail "penanda 'ready blocked=2' tidak ditemukan"
+n_pre=$(awk -v s="$l_blocked2" 'NR<s && /\[ipckbd#[0-9]\] ev /' "$NORM" | wc -l)
+l_c1=$(awk -v s="$l_blocked2" 'NR>s && /\[ipckbd#1\] ev /{print NR; exit}' "$NORM")
+l_c2=$(awk -v s="$l_blocked2" 'NR>s && /\[ipckbd#2\] ev /{print NR; exit}' "$NORM")
+[ -n "$l_c1" ] || fail "konsumen #1 tidak menerima event SETELAH blocked=2"
+[ -n "$l_c2" ] || fail "konsumen #2 tidak menerima event SETELAH blocked=2"
+ok "dua receiver menerima event setelah BLOCKED (penanda baris $l_blocked2; $n_pre event pra-penanda tidak dihitung)"
 
 # --- urutan: BLOCKED dulu, baru event ---
 l_ready=$(grep -n "\[ipckbd\] ready blocked=2" "$NORM" | head -1 | cut -d: -f1)

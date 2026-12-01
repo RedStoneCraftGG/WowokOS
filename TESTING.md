@@ -2325,12 +2325,17 @@ membuktikan bookkeeping jalur publish.
 | `consumer sudah maksimum` | kapasitas konsumen dihitung dari task hidup |
 | urutan `ready blocked=2` < event pertama | receiver tertidur **sebelum** IRQ |
 | `input_irq_matches = 1`, `input_overrun = 0` | akuntansi IRQ1/EOI seimbang |
+| `ipc_stress_blocked` / `ipc_stress_full` | kedua produsen BLOCKED saat queue penuh |
+| `ipc_stress_sent`/`received` = 8/8, `consumers` = 2 (4/4) | kedua konsumen berpartisipasi, tidak ada pesan hilang |
+| `ipc_stress_fifo_ok` = 1, `dup`/`bad` = 0 | FIFO per produsen, tanpa duplikat/kerusakan |
+| `ipc_stress_count_left` = 0, `used`/`stack`/`queued` = 0 | queue kosong, seluruh task direap |
+| `ipc_stress_invariants`/`audit` = 0 | tidak ada pelanggaran |
 
 ### Total host test
 
 23 suite, 9371 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.7.5.4)
+## Keterbatasan yang diketahui (status N1–N7.7.5.6)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

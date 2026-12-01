@@ -2208,6 +2208,42 @@ melepas slotnya, dan percobaan melebihi batas (2) ditolak dengan
 - Satu attachment permanen; tidak ada detach/close.
 - QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
 
+## N7.7.5.6: stress IPC (2 produsen / 2 konsumen)
+
+Demo boot tambahan (setelah demo blocking, dilewati saat IF=0) yang menguji
+jalur blocking di bawah context switch nyata:
+
+- Queue kapasitas 2, 2 produsen × 4 pesan, 2 konsumen.
+- Fase 1: kedua produsen mengisi queue sampai penuh lalu **keduanya BLOCKED**
+  (`ipc_stress_blocked`, `ipc_stress_full`).
+- Fase 2: dua konsumen bergabung dan mengalirkan sisa pesan lewat `wake_one`.
+- Fase 3: konsumen yang masih menunggu dibangunkan dengan satu token berhenti
+  per waiter, supaya semua task berakhir dan direap (tidak ada task BLOCKED
+  permanen).
+
+Identitas pesan: `type = 0x5000 + prod*16 + seq`, payload `{prod, seq}`.
+Konsumen memverifikasi identitas, FIFO **per produsen**, dan menolak duplikat;
+urutan antar-produsen tidak diasumsikan.
+
+Setiap konsumen memanggil `task_yield()` setelah memproses satu pesan. Tanpa
+itu satu konsumen dapat menguras kedua slot sekaligus (kapasitas 2) sehingga
+konsumen lain tidak pernah kebagian — perilaku yang sah secara FIFO, tetapi
+membuat "kedua konsumen berpartisipasi" tidak deterministik.
+
+| Metrik | Nilai yang diharapkan |
+|---|---|
+| `ipc_stress_blocked` / `ipc_stress_full` | 1 / 1 |
+| `ipc_stress_sent` / `ipc_stress_received` | 8 / 8 |
+| `ipc_stress_consumers` (`c0`/`c1`) | 2 (4/4) |
+| `ipc_stress_fifo_ok` / `dup` / `bad` | 1 / 0 / 0 |
+| `ipc_stress_count_left` | 0 |
+| `ipc_stress_qsent` / `qrecv` | 10 / 10 (8 pesan + 2 token) |
+| `ipc_stress_used` / `stack` / `queued` | 0 / 0 / 0 |
+| `ipc_stress_invariants` / `audit` | 0 / 0 |
+
+Konservasi yang diuji adalah `sent == received + count` pada penghitung pesan
+nyata (8 == 8 + 0); token berhenti dihitung terpisah di `qsent`/`qrecv`.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas
