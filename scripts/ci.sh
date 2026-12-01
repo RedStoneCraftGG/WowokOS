@@ -146,7 +146,7 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-sync.log") (mutex + semaphore)"
 
 "$ROOT/build/test_ipc.exe" > "$CI/test-ipc.log" 2>&1 \
     || { cat "$CI/test-ipc.log"; fail "unit test IPC gagal"; }
-ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-ipc.log") (IPC non-blocking)"
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-ipc.log") (IPC non-blocking + blocking)"
 
 # ---------------------------------------------------------------- #
 step "boot positif"
@@ -491,6 +491,25 @@ grep -q "ipc_audit = 0" "$NORM" || fail "audit IPC melaporkan temuan"
 grep -q "ipc_invariants = 0" "$NORM" || fail "invariant dilanggar setelah demo IPC"
 grep -q "ipc_ok = 1" "$NORM" || fail "demo IPC gagal"
 ok "ipc: 3 pesan FIFO, payload utuh, counter konsisten, audit dan invariant 0"
+
+# N7.7.5.3: IPC blocking + ISR refill race.
+grep -q "ipc_blk_init_ok = 1" "$NORM" || fail "queue blocking IPC gagal diinisialisasi"
+grep -q "ipc_blk_skipped = 0" "$NORM" || fail "demo IPC blocking dilewati pada boot normal"
+grep -q "ipc_rcv_blocked = 1" "$NORM" || fail "receiver tidak masuk BLOCKED pada queue kosong"
+grep -q "ipc_rcv_hlt = 1" "$NORM" || fail "CPU tidak HLT saat receiver menunggu"
+grep -q "ipc_rcv_ran = 1" "$NORM" || fail "receiver tidak dilanjutkan setelah send"
+grep -q "ipc_rcv_type_ok = 1" "$NORM" || fail "payload receiver salah"
+grep -q "ipc_rcv_if_after = 1" "$NORM" || fail "IF tidak pulih setelah receiver bangun"
+grep -q "ipc_snd_blocked = 1" "$NORM" || fail "sender tidak masuk BLOCKED pada queue penuh"
+grep -q "ipc_isr_send_state = 1" "$NORM" || fail "ISR try_send tidak menulis ke slot"
+grep -q "ipc_snd_reblocked = 1" "$NORM" || fail "sender tidak memeriksa ulang dan blokir lagi"
+grep -q "ipc_snd_final = 1" "$NORM" || fail "sender tidak berhasil setelah slot bebas"
+grep -q "ipc_snd_if_after = 1" "$NORM" || fail "IF tidak pulih setelah sender bangun"
+grep -q "ipc_blk_fifo_ok = 1" "$NORM" || fail "urutan FIFO rusak pada skenario blocking"
+grep -q "ipc_blk_invariants = 0" "$NORM" || fail "invariant dilanggar setelah demo blocking IPC"
+grep -q "ipc_blk_audit = 0" "$NORM" || fail "audit IPC blocking melaporkan temuan"
+grep -q "ipc_blk_ok = 1" "$NORM" || fail "demo IPC blocking gagal"
+ok "ipc blocking: receiver blok+HLT, sender blok, ISR refill, re-block, FIFO, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
 
@@ -665,6 +684,8 @@ grep -q "ev_skipped = 1" "$CNORM" || fail "tcal: demo event tidak ditandai dilew
 grep -q "ev_ok = 0" "$CNORM" || fail "tcal: demo event berjalan tanpa IF=1"
 grep -q "ipc_skipped = 1" "$CNORM" || fail "tcal: demo IPC tidak ditandai dilewati"
 grep -q "ipc_ok = 0" "$CNORM" || fail "tcal: demo IPC berjalan tanpa IF=1"
+grep -q "ipc_blk_skipped = 1" "$CNORM" || fail "tcal: demo IPC blocking tidak ditandai dilewati"
+grep -q "ipc_blk_ok = 0" "$CNORM" || fail "tcal: demo IPC blocking berjalan tanpa IF=1"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"

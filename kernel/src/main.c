@@ -1308,6 +1308,246 @@ static void task_demo_ipc(void)
                    : 0;
 }
 
+/* --- N7.7.5.3: blocking IPC + ISR refill race --- */
+
+static wos_ipc_t g_brx;                 /* receiver menunggu */
+static wos_msg_t g_brx_slots[2];
+static wos_ipc_t g_btx;                 /* ISR refill race, kapasitas 1 */
+static wos_msg_t g_btx_slots[1];
+
+static volatile int g_brx_ran;
+static volatile int g_brx_type_ok;
+static volatile int g_brx_if;
+
+static volatile int g_btx_done;
+static volatile int g_btx_if;
+static volatile int g_btx_r1_ok;
+static volatile int g_btx_r2_ok;
+static volatile int g_btx_r3_ok;
+
+static int g_blk_init_ok;
+static int g_blk_skipped;
+static int g_brx_blocked;
+static int g_brx_hlt;
+static int g_bisr_state;
+static int g_bsnd_blocked;
+static int g_breblocked;
+static int g_bfinal;
+static int g_bfifo;
+static int g_blk_invariants;
+static int g_blk_audit;
+static int g_blk_ok;
+
+static void blk_mk(wos_msg_t *m, uint32_t type, uint8_t fill)
+{
+    memset(m, 0, sizeof(*m));
+    m->type = type;
+    m->len = 2;
+    m->data[0] = fill;
+    m->data[1] = (uint8_t)(fill + 1u);
+}
+
+/* Receiver yang harus menunggu karena queue kosong. */
+static void blk_rx_task(void *arg)
+{
+    (void)arg;
+    wos_msg_t out;
+    if (wos_ipc_receive(&g_brx, &out)) {
+        g_brx_ran = 1;
+        g_brx_type_ok = (out.type == 41 && out.len == 2 && out.data[0] == 0xA0)
+                            ? 1
+                            : 0;
+        g_brx_if = irq_interrupts_enabled() ? 1 : 0;
+    }
+}
+
+/* Sender yang harus menunggu karena queue penuh. */
+static void blk_tx_sender(void *arg)
+{
+    (void)arg;
+    wos_msg_t m;
+    blk_mk(&m, 52, 0xC0);
+    if (wos_ipc_send(&g_btx, &m)) {
+        g_btx_done = 1;
+        g_btx_if = irq_interrupts_enabled() ? 1 : 0;
+    }
+}
+
+/*
+ * Receiver pertama pada skenario race:
+ *   1. menerima pesan pertama -> satu slot bebas -> sender menjadi READY
+ *   2. meng-arm ISR untuk mengisi slot itu
+ *   3. berputar TANPA yield sampai ISR benar-benar menulis
+ * Karena task ini tetap RUNNING, sender tidak dapat men-commit lebih dulu:
+ * urutannya deterministik, bukan bergantung timing.
+ */
+static void blk_tx_r1(void *arg)
+{
+    (void)arg;
+    wos_msg_t out;
+    if (!wos_ipc_receive(&g_btx, &out))
+        return;
+    g_btx_r1_ok = (out.type == 51) ? 1 : 0;
+
+    wos_msg_t m;
+    blk_mk(&m, 53, 0xE0);
+    wos_ipc_demo_arm_isr_send(&g_btx, &m, timer_ticks() + 2u);
+
+    int spins = 0;
+    while (wos_ipc_demo_isr_state() == 0 && spins < 4000000)
+        spins++;
+}
+
+static void blk_tx_r2(void *arg)
+{
+    (void)arg;
+    wos_msg_t out;
+    if (wos_ipc_receive(&g_btx, &out))
+        g_btx_r2_ok = (out.type == 53) ? 1 : 0;
+}
+
+static void blk_tx_r3(void *arg)
+{
+    (void)arg;
+    wos_msg_t out;
+    if (wos_ipc_receive(&g_btx, &out))
+        g_btx_r3_ok = (out.type == 52) ? 1 : 0;
+}
+
+static void dump_ipc_block(void)
+{
+    kputs("\n-- ipc blocking --\n");
+    kprintf_kv("ipc_blk_init_ok", g_blk_init_ok);
+    kprintf_kv("ipc_blk_skipped", g_blk_skipped);
+    kprintf_kv("ipc_rcv_blocked", g_brx_blocked);
+    kprintf_kv("ipc_rcv_hlt", g_brx_hlt);
+    kprintf_kv("ipc_rcv_ran", g_brx_ran);
+    kprintf_kv("ipc_rcv_type_ok", g_brx_type_ok);
+    kprintf_kv("ipc_rcv_if_after", g_brx_if);
+    kprintf_kv("ipc_snd_blocked", g_bsnd_blocked);
+    kprintf_kv("ipc_isr_send_state", g_bisr_state);
+    kprintf_kv("ipc_snd_reblocked", g_breblocked);
+    kprintf_kv("ipc_snd_final", g_bfinal);
+    kprintf_kv("ipc_snd_if_after", g_btx_if);
+    kprintf_kv("ipc_blk_fifo_ok", g_bfifo);
+    kprintf_kv("ipc_blk_invariants", g_blk_invariants);
+    kprintf_kv("ipc_blk_audit", g_blk_audit);
+    kprintf_kv("ipc_blk_ok", g_blk_ok);
+}
+
+static void task_demo_ipc_block(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_blk_skipped = 1;
+        g_blk_ok = 0;
+        return;
+    }
+    g_blk_skipped = 0;
+
+    g_blk_init_ok = (wos_ipc_init(&g_brx, g_brx_slots, 2) &&
+                     wos_ipc_init(&g_btx, g_btx_slots, 1))
+                        ? 1
+                        : 0;
+    if (!g_blk_init_ok) {
+        g_blk_ok = 0;
+        return;
+    }
+
+    wos_task_info_t info;
+    wos_task_stats_t st0, st1, st2;
+
+    /* ---------- 1: receiver menunggu pada queue kosong ---------- */
+    wos_task_id_t r = task_create("brx", blk_rx_task, 0, WOS_TASK_STACK_MIN);
+    if (r == 0) {
+        g_blk_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8); /* receiver memblokir */
+
+    g_brx_blocked = (task_get_info(r, &info) &&
+                     info.state == WOS_TASK_BLOCKED && g_brx.rx_wq.count == 1)
+                        ? 1
+                        : 0;
+
+    idle_stats_t is0, is1;
+    idle_get_stats(&is0);
+    (void)idle_step(); /* tidak ada task READY -> HLT */
+    idle_get_stats(&is1);
+    g_brx_hlt = (is1.hlt_count > is0.hlt_count) ? 1 : 0;
+
+    wos_msg_t m1;
+    blk_mk(&m1, 41, 0xA0);
+    (void)wos_ipc_try_send(&g_brx, &m1);
+    (void)sync_run_until_idle(8); /* receiver bangun dan menerima */
+
+    /* ---------- 2: sender menunggu, ISR mengisi slot ---------- */
+    wos_msg_t m51;
+    blk_mk(&m51, 51, 0xB0);
+    (void)wos_ipc_try_send(&g_btx, &m51); /* queue penuh (kapasitas 1) */
+
+    wos_task_id_t s = task_create("btx", blk_tx_sender, 0, WOS_TASK_STACK_MIN);
+    if (s == 0) {
+        g_blk_ok = 0;
+        return;
+    }
+    task_get_stats(&st0);
+    (void)sync_run_until_idle(8); /* sender memblokir */
+
+    g_bsnd_blocked = (task_get_info(s, &info) &&
+                      info.state == WOS_TASK_BLOCKED && g_btx.tx_wq.count == 1)
+                         ? 1
+                         : 0;
+
+    wos_task_id_t r1 = task_create("br1", blk_tx_r1, 0, WOS_TASK_STACK_MIN);
+    if (r1 == 0) {
+        g_blk_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8); /* receive + arm ISR + tunggu ISR menulis */
+
+    g_bisr_state = wos_ipc_demo_isr_state();
+    task_get_stats(&st1);
+
+    /* Sender di-dispatch: slot sudah diisi ISR -> harus blokir ulang. */
+    (void)sync_run_until_idle(8);
+    task_get_stats(&st2);
+    g_breblocked = (task_get_info(s, &info) &&
+                    info.state == WOS_TASK_BLOCKED && g_btx.tx_wq.count == 1 &&
+                    (st2.blocks - st0.blocks) == 2)
+                       ? 1
+                       : 0;
+
+    wos_task_id_t r2 = task_create("br2", blk_tx_r2, 0, WOS_TASK_STACK_MIN);
+    if (r2 == 0) {
+        g_blk_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8); /* bebaskan slot lagi -> sender commit */
+
+    g_bfinal = (g_btx_done == 1 && g_btx.tx_wq.count == 0) ? 1 : 0;
+
+    wos_task_id_t r3 = task_create("br3", blk_tx_r3, 0, WOS_TASK_STACK_MIN);
+    if (r3 == 0) {
+        g_blk_ok = 0;
+        return;
+    }
+    (void)sync_run_until_idle(8);
+
+    g_bfifo = (g_btx_r1_ok == 1 && g_btx_r2_ok == 1 && g_btx_r3_ok == 1) ? 1 : 0;
+    g_blk_invariants = task_check_invariants();
+    g_blk_audit = wos_ipc_audit(&g_btx);
+    if (wos_ipc_audit(&g_brx) != 0)
+        g_blk_audit = 1;
+
+    g_blk_ok = (g_brx_blocked == 1 && g_brx_hlt == 1 && g_brx_ran == 1 &&
+                g_brx_type_ok == 1 && g_brx_if == 1 && g_bsnd_blocked == 1 &&
+                g_bisr_state == 1 && g_breblocked == 1 && g_bfinal == 1 &&
+                g_btx_if == 1 && g_bfifo == 1 && g_blk_invariants == 0 &&
+                g_blk_audit == 0)
+                   ? 1
+                   : 0;
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -1631,6 +1871,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.5.2: IPC non-blocking. */
     task_demo_ipc();
     dump_ipc();
+
+    /* N7.7.5.3: IPC blocking + ISR refill race. */
+    task_demo_ipc_block();
+    dump_ipc_block();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

@@ -1900,9 +1900,10 @@ ev_two_signals = 1     ev_two_wakes = 2      ev_ok = 1
 
 ## N7.7.5.2: IPC queue non-blocking
 
-Bounded message queue dengan storage milik pemanggil. Tahap ini **hanya
-non-blocking**; `send`/`receive` yang memblokir ditambahkan pada N7.7.5.3 dan
-integrasi ISR pada N7.7.5.4.
+Bounded message queue dengan storage milik pemanggil. Bagian ini membahas
+API **non-blocking** (`try_send`/`try_receive`); `send`/`receive` yang
+memblokir ada di bagian N7.7.5.3 di bawah. Integrasi ISR menyusul di
+N7.7.5.4.
 
 ```c
 #define WOS_IPC_CAPACITY_MAX 64
@@ -2017,11 +2018,100 @@ ipc_invariants = 0    ipc_ok = 1
 
 ### Batasan
 
-- Belum ada blocking `send`/`receive` (N7.7.5.3), belum ada integrasi ISR (N7.7.5.4).
+- `send`/`receive` blocking tersedia pada N7.7.5.3; integrasi ISR (jalur `try_send`
+  dari handler) menyusul di N7.7.5.4.
 - `try_send` aman dipanggil dari ISR (tanpa block, tanpa alokasi, O(1)), tetapi
   jalur ISR belum diuji sampai N7.7.5.4.
 - Tanpa `close`/`destroy`/`peek`/timeout.
-- `waits_rx`/`waits_tx` baru bermakna pada N7.7.5.3.
+- `waits_rx`/`waits_tx` diisi oleh `receive`/`send` blocking (N7.7.5.3).
+
+## N7.7.5.3: IPC blocking send/receive
+
+```c
+int wos_ipc_send(wos_ipc_t *q, const wos_msg_t *msg);
+int wos_ipc_receive(wos_ipc_t *q, wos_msg_t *out);
+```
+
+| Fungsi | Konteks | Ringkas |
+|---|---|---|
+| `wos_ipc_send` | **task saja** | 1 = pesan masuk (langsung atau setelah menunggu); 0 = argumen/objek tidak sah, atau pensiun |
+| `wos_ipc_receive` | **task saja** | 1 = satu pesan disalin; 0 = idem |
+
+Keduanya menolak ISR, bootstrap, dan callback work queue (0). Konteks lain
+memakai `try_send`/`try_receive` yang tidak pernah menunggu.
+
+### Urutan operasi
+
+```
+loop:
+  cli
+    state = ipc_state(q)          -- NONE: return 0 (belum siap)
+    validate_ring(q)              -- korupsi: panic
+    bila ada ruang / ada pesan:
+        commit (salin + indeks + counter) + wake_one(queue lawan)
+        sti; return 1
+    bila RETIRED: sti; return 0   -- queue pensiun tidak bisa dibangunkan
+    waits_tx++ / waits_rx++
+  sti
+  task_wait_on(tx_wq | rx_wq, predikat, q)   -- predikat di dalam CS
+  -- resume: ulangi loop, JANGAN percaya wake
+```
+
+Empat jaminan:
+
+1. **Tidak ada lost wake-up.** Predikat (`count < capacity` / `count > 0`)
+   dievaluasi `task_wait_on()` di dalam critical section yang sama dengan
+   transisi BLOCKED.
+2. **Wake bukan penyerahan resource.** Setelah bangun, kondisi queue
+   diperiksa ulang di dalam CS baru; bila sudah diambil pihak lain, task
+   kembali BLOCKED.
+3. **ISR dapat menyerobot slot.** `try_send` sah dari ISR, sehingga ISR bisa
+   mengisi slot di antara wake dan commit sender. Karena commit selalu
+   memeriksa ulang `count`, tidak ada pesan tertimpa dan `count` tidak
+   melewati `capacity`.
+4. **Objek pensiun tidak pernah ditunggu.** Fast path tetap berhasil; bila
+   operasi harus menunggu, hasilnya 0 — `wake_one` pada queue `DEAD` adalah
+   no-op, jadi menunggu berarti menggantung.
+
+### Diagnostik
+
+`waits_tx` dan `waits_rx` menghitung **percobaan menunggu** (bertambah satu
+setiap kali task akan memblokir), dengan saturasi `UINT32_MAX`. Keduanya tidak
+memengaruhi `count`, indeks, atau nilai balik.
+
+### Bukti runtime ISR refill race
+
+Skenario QEMU (deterministik, bukan bergantung timing):
+
+1. Queue kapasitas 1 diisi satu pesan.
+2. Sender memanggil `wos_ipc_send()` → BLOCKED pada `tx_wq`.
+3. Receiver menerima pesan → slot bebas → sender menjadi READY.
+4. Receiver **tetap RUNNING** dan meng-arm timer ISR; ISR memanggil
+   `try_send()` sehingga slot terisi lagi.
+5. Receiver baru keluar setelah ISR benar-benar menulis.
+6. Sender di-dispatch, memeriksa ulang, menemukan queue penuh → BLOCKED lagi
+   (`blocks` bertambah dua).
+7. Receiver kedua membebaskan slot; sender akhirnya berhasil.
+
+```
+ipc_rcv_blocked = 1      ipc_rcv_hlt = 1        ipc_rcv_ran = 1
+ipc_rcv_type_ok = 1      ipc_rcv_if_after = 1   ipc_snd_blocked = 1
+ipc_isr_send_state = 1   ipc_snd_reblocked = 1  ipc_snd_final = 1
+ipc_snd_if_after = 1     ipc_blk_fifo_ok = 1    ipc_blk_ok = 1
+```
+
+`ipc_isr_send_state = 1` adalah nilai balik `try_send` **dari dalam ISR**:
+1 berarti ISR benar-benar menulis ke slot yang baru dibebaskan (bukan ditolak
+karena penuh).
+
+### Batasan
+
+- Tidak ada timeout: task dapat menunggu tanpa batas bila tidak ada lawan.
+- Tanpa handoff: waiter yang bangun bersaing lewat ready queue; pendatang
+  baru boleh menyerobot (barging) dan waiter lama kembali ke ekor.
+- Blocking dari ISR/bootstrap/callback tidak didukung (memakai `try_*`).
+- Queue pensiun: fast path jalan, operasi yang perlu menunggu gagal.
+- QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
 
 ## Deviasi dan batasan yang perlu diketahui
 

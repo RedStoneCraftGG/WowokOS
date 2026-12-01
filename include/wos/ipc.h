@@ -99,6 +99,29 @@ int wos_ipc_try_send(wos_ipc_t *q, const wos_msg_t *msg);
 int wos_ipc_try_receive(wos_ipc_t *q, wos_msg_t *out);
 
 /*
+ * Blocking send/receive (N7.7.5.3). Hanya dari task RUNNING dengan IF=1:
+ * ISR, bootstrap, dan callback work queue ditolak (0). Bootstrap/ISR memakai
+ * try_* yang tidak pernah menunggu.
+ *
+ * 1 = transfer terjadi (langsung lewat fast path atau setelah menunggu).
+ * 0 = argumen tidak sah (q/msg/out NULL, len > 32), objek belum siap, atau
+ *     objek pensiun sehingga operasi tidak dapat ditunggu.
+ *
+ * Perilaku:
+ *   - fast path dicoba lebih dulu di dalam critical section;
+ *   - menunggu memakai task_wait_on() dengan predikat di dalam CS yang sama
+ *     dengan transisi BLOCKED, sehingga tidak ada lost wake-up;
+ *   - setelah bangun, kondisi queue DIPERIKSA ULANG: wake bukan penyerahan
+ *     resource, dan ISR dapat mengisi slot di antara wake dan commit;
+ *   - queue pensiun (retired) tidak pernah ditunggu, tetapi fast path tetap
+ *     boleh berhasil.
+ *
+ * Tidak ada timeout: task dapat menunggu tanpa batas bila tidak ada lawan.
+ */
+int wos_ipc_send(wos_ipc_t *q, const wos_msg_t *msg);
+int wos_ipc_receive(wos_ipc_t *q, wos_msg_t *out);
+
+/*
  * 0 = sehat; >0 = kode temuan; WOS_IPC_AUDIT_CTX dari ISR.
  * Best-effort: struktur diperiksa di dalam critical section, konsistensi
  * waiter didelegasikan ke task_check_invariants() di luarnya.
@@ -109,6 +132,15 @@ int wos_ipc_audit(const wos_ipc_t *q);
 /* Handler dipanggil sebelum "panic" pada korupsi ring; dipakai test untuk
  * longjmp dan memeriksa bahwa tidak ada akses di luar array. */
 void ipc_test_set_corrupt_handler(void (*fn)(void));
+#else
+/* Demo/diagnostik (N7.7.5.3): minta handler timer memanggil
+ * wos_ipc_try_send() pada tick tertentu, untuk membuktikan bahwa ISR dapat
+ * mengisi slot di antara wake dan commit sender. Tidak dipakai jalur
+ * produksi. */
+void wos_ipc_demo_arm_isr_send(wos_ipc_t *q, const wos_msg_t *msg,
+                               uint64_t tick);
+void wos_ipc_demo_isr_tick(void);
+int wos_ipc_demo_isr_state(void);
 #endif
 
 #endif /* WOS_IPC_H */

@@ -791,6 +791,584 @@ static void test_mixed_state_init(void)
     CHECK_EQ(wos_ipc_audit(&q), 0);
 }
 
+/* --------------------- N7.7.5.3: blocking send/receive ---------------- */
+
+/*
+ * Catatan model host: dengan `task_test_set_block_stub(1)` task yang menunggu
+ * tetap BLOCKED dan panggilan blocking MENGEMBALIKAN 0 (task berhenti
+ * RUNNING, lihat task_wait_on()). Test karena itu membuktikan bookkeeping:
+ * state BLOCKED, penautan ke wait queue, urutan wake, dan hasil panggilan
+ * ulang setelah task di-dispatch kembali. Resume context, pemulihan IF, dan
+ * HLT hanya dibuktikan di QEMU.
+ */
+
+static void fill_one(wos_ipc_t *q, uint32_t type)
+{
+    wos_msg_t m;
+    mk_msg(&m, type, 2, (uint8_t)type);
+    CHECK_EQ(wos_ipc_try_send(q, &m), 1);
+}
+
+static void test_block_send_full(void)
+{
+    printf("[B01 sender blok saat penuh, berhasil setelah receive]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 2, 3, 0x20);
+
+    wos_task_id_t a = begin_task("b01-a");
+    CHECK(a != 0);
+
+    CHECK_EQ(wos_ipc_send(&q, &m), 0); /* penuh -> menunggu */
+    CHECK_EQ(q.tx_wq.count, 1);
+    CHECK_EQ(q.waits_tx, 1);
+    CHECK_EQ(q.count, 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    task_test_end_run();
+
+    /* Receiver membebaskan slot dan membangunkan sender. */
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 1);
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    /* Sender berjalan lagi dan commit di CS-nya sendiri. */
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), a);
+    CHECK_EQ(wos_ipc_send(&q, &m), 1);
+    CHECK_EQ(q.count, 1);
+    CHECK_EQ(q.sent, 2);
+    end_current_task(a);
+
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_receive_empty(void)
+{
+    printf("[B02 receiver blok saat kosong, berhasil setelah send]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 2), 1);
+
+    wos_task_id_t a = begin_task("b02-a");
+    CHECK(a != 0);
+
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0); /* kosong -> menunggu */
+    CHECK_EQ(q.rx_wq.count, 1);
+    CHECK_EQ(q.waits_rx, 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    task_test_end_run();
+
+    wos_msg_t m;
+    mk_msg(&m, 9, 4, 0x40);
+    CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 9);
+    CHECK_EQ(out.len, 4);
+    CHECK_EQ(out.data[0], 0x40);
+    CHECK_EQ(q.count, 0);
+    end_current_task(a);
+
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_two_senders(void)
+{
+    printf("[B03 dua sender: satu receive membangunkan tepat satu (FIFO)]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1);
+
+    wos_msg_t m1;
+    wos_msg_t m2;
+    mk_msg(&m1, 2, 2, 0x10);
+    mk_msg(&m2, 3, 2, 0x30);
+
+    wos_task_id_t a = begin_task("b03-a");
+    CHECK(a != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m1), 0);
+    CHECK_EQ(q.tx_wq.count, 1);
+    task_test_end_run();
+
+    wos_task_id_t b = begin_task("b03-b");
+    CHECK(b != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m2), 0);
+    CHECK_EQ(q.tx_wq.count, 2);
+    task_test_end_run();
+
+    wos_task_info_t info;
+    wos_msg_t out;
+
+    /* Satu receive: hanya head (a) yang dibangunkan. */
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 1);
+    CHECK_EQ(q.tx_wq.count, 1);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), a);
+    CHECK_EQ(wos_ipc_send(&q, &m1), 1);
+    end_current_task(a);
+
+    /* b masih menunggu sampai receive berikutnya. */
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(q.tx_wq.count, 1);
+
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 2); /* FIFO pesan: m1 lebih dulu */
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), b);
+    CHECK_EQ(wos_ipc_send(&q, &m2), 1);
+    end_current_task(b);
+
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 3);
+    CHECK_EQ(q.count, 0);
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_two_receivers(void)
+{
+    printf("[B04 dua receiver: satu send membangunkan tepat satu]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 2), 1);
+
+    wos_task_id_t a = begin_task("b04-a");
+    CHECK(a != 0);
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    task_test_end_run();
+
+    wos_task_id_t b = begin_task("b04-b");
+    CHECK(b != 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.rx_wq.count, 2);
+    task_test_end_run();
+
+    wos_msg_t m;
+    mk_msg(&m, 5, 2, 0x50);
+    CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+    CHECK_EQ(q.rx_wq.count, 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), a);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 5);
+    end_current_task(a);
+
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(q.count, 0);
+
+    /* b masih menunggu: lepaskan agar tidak ada slot/stack yang tertinggal. */
+    CHECK_EQ(task_release(b), 1);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_barge_reblock(void)
+{
+    printf("[B05 wake lalu slot direbut pihak lain -> sender blokir ulang]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 2, 2, 0x60);
+
+    wos_task_stats_t st0;
+    wos_task_id_t a = begin_task("b05-a");
+    CHECK(a != 0);
+    task_get_stats(&st0);
+
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    task_test_end_run();
+
+    wos_task_stats_t st1;
+    task_get_stats(&st1);
+    CHECK_EQ(st1.blocks - st0.blocks, 1); /* blokir pertama */
+
+    /* Receive membebaskan slot dan membangunkan a ... */
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    /* ... tetapi task lain (bootstrap) mengisi slot itu lebih dulu. */
+    fill_one(&q, 7);
+    CHECK_EQ(q.count, 1);
+
+    /* a berjalan: predikat false lagi -> blokir ulang, bukan menimpa. */
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), a);
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(q.count, 1);
+    CHECK_EQ(q.tx_wq.count, 1);
+
+    wos_task_stats_t st2;
+    task_get_stats(&st2);
+    CHECK_EQ(st2.blocks - st1.blocks, 1); /* blokir kedua */
+    task_test_end_run();
+
+    /* Receive kedua: baru sekarang sender benar-benar berhasil. */
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 7);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_ipc_send(&q, &m), 1);
+    CHECK_EQ(q.count, 1);
+    end_current_task(a);
+
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 2);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_invalid(void)
+{
+    printf("[B06 argumen tidak sah tidak pernah menunggu]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 2, 33, 0x70); /* len di luar batas */
+
+    wos_task_id_t a = begin_task("b06-a");
+    CHECK(a != 0);
+
+    wos_task_stats_t st0, st1;
+    task_get_stats(&st0);
+
+    CHECK_EQ(wos_ipc_send(0, &m), 0);
+    CHECK_EQ(wos_ipc_send(&q, 0), 0);
+    CHECK_EQ(wos_ipc_send(&q, &m), 0); /* len 33: ditolak sebelum menunggu */
+    CHECK_EQ(wos_ipc_receive(0, &m), 0);
+    CHECK_EQ(wos_ipc_receive(&q, 0), 0);
+
+    task_get_stats(&st1);
+    CHECK_EQ(st1.blocks, st0.blocks); /* tidak ada transisi BLOCKED */
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(q.waits_tx, 0);
+    CHECK_EQ(q.waits_rx, 0);
+
+    end_current_task(a);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_context(void)
+{
+    printf("[B07 konteks tidak sah: ISR, bootstrap, IF=0]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 2, 2, 0x80);
+    wos_msg_t out;
+
+    /* Bootstrap: tidak ada task berjalan. */
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.rx_wq.count, 0);
+
+    wos_task_id_t a = begin_task("b07-a");
+    CHECK(a != 0);
+
+    /* ISR. */
+    g_in_isr = 1;
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    g_in_isr = 0;
+
+    /* IF=0. */
+    g_if = 0;
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    g_if = 1;
+
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(q.waits_tx, 0);
+    CHECK_EQ(q.waits_rx, 0);
+
+    end_current_task(a);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_retired(void)
+{
+    printf("[B08 objek pensiun: fast path jalan, menunggu ditolak]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+
+    /* Pensiunkan kedua queue. */
+    q.rx_wq.serial = WOS_WAITQ_SERIAL_MAX;
+    q.tx_wq.serial = WOS_WAITQ_SERIAL_MAX;
+    CHECK_EQ(wos_waitq_init(&q.rx_wq), 0);
+    CHECK_EQ(wos_waitq_init(&q.tx_wq), 0);
+    CHECK_EQ(q.rx_wq.magic, WOS_WAITQ_DEAD);
+    CHECK_EQ(q.tx_wq.magic, WOS_WAITQ_DEAD);
+
+    wos_task_id_t a = begin_task("b08-a");
+    CHECK(a != 0);
+
+    wos_msg_t m;
+    mk_msg(&m, 4, 2, 0x90);
+    wos_msg_t out;
+
+    /* Fast path tetap berhasil pada objek pensiun. */
+    CHECK_EQ(wos_ipc_send(&q, &m), 1);
+    CHECK_EQ(q.count, 1);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 4);
+    CHECK_EQ(q.count, 0);
+
+    /* Harus menunggu -> ditolak, tidak menautkan waiter. */
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.rx_wq.count, 0);
+
+    fill_one(&q, 6);
+    CHECK_EQ(wos_ipc_send(&q, &m), 0); /* penuh pada objek pensiun */
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.count, 1);
+
+    end_current_task(a);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_uninitialized(void)
+{
+    printf("[B09 objek belum diinisialisasi ditolak tanpa panic]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+
+    wos_task_id_t a = begin_task("b09-a");
+    CHECK(a != 0);
+
+    wos_msg_t m;
+    mk_msg(&m, 1, 2, 0xA0);
+    wos_msg_t out;
+
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(q.waits_tx, 0);
+
+    end_current_task(a);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_counters(void)
+{
+    printf("[B10 waits_tx/waits_rx dihitung dan saturasi]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 1, 2, 0xB0);
+    wos_msg_t out;
+
+    /* Satu percobaan menunggu receiver. */
+    wos_task_id_t a = begin_task("b10-a");
+    CHECK(a != 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.waits_rx, 1);
+    task_test_end_run();
+    CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 1);
+    end_current_task(a);
+
+    /* Satu percobaan menunggu sender. */
+    fill_one(&q, 2);
+    wos_task_id_t b = begin_task("b10-b");
+    CHECK(b != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(q.waits_tx, 1);
+    task_test_end_run();
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(wos_ipc_send(&q, &m), 1);
+    end_current_task(b);
+
+    /* Saturasi tidak mengubah operasi. */
+    wos_task_id_t c = begin_task("b10-c");
+    CHECK(c != 0);
+    q.waits_rx = 0xFFFFFFFFu;
+    q.waits_tx = 0xFFFFFFFFu;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.waits_rx, 0xFFFFFFFFu);
+    CHECK_EQ(q.waits_tx, 0xFFFFFFFFu);
+    end_current_task(c);
+
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_release_waiter(void)
+{
+    printf("[B11 task_release saat sender/receiver menunggu]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 1, 2, 0xC0);
+    wos_msg_t out;
+
+    wos_task_id_t a = begin_task("b11-a");
+    CHECK(a != 0);
+    CHECK_EQ(wos_ipc_receive(&q, &out), 0);
+    CHECK_EQ(q.rx_wq.count, 1);
+    task_test_end_run();
+
+    CHECK_EQ(task_release(a), 1);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(q.rx_wq.head, 0);
+    CHECK_EQ(q.rx_wq.tail, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    fill_one(&q, 2);
+    wos_task_id_t b = begin_task("b11-b");
+    CHECK(b != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m), 0);
+    CHECK_EQ(q.tx_wq.count, 1);
+    task_test_end_run();
+
+    CHECK_EQ(task_release(b), 1);
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+static void test_block_fifo_and_leak(void)
+{
+    printf("[B12 FIFO lintas blocking dan tanpa kebocoran]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 2), 1);
+
+    wos_msg_t out;
+
+    for (int round = 0; round < 4; round++) {
+        wos_task_id_t a = begin_task("b12-a");
+        CHECK(a != 0);
+        CHECK_EQ(wos_ipc_receive(&q, &out), 0); /* kosong -> menunggu */
+        task_test_end_run();
+
+        wos_msg_t m;
+        mk_msg(&m, (uint32_t)(10 + round), 2, (uint8_t)round);
+        CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+
+        CHECK_EQ(task_dispatch(), 1);
+        CHECK_EQ(wos_ipc_receive(&q, &out), 1);
+        CHECK_EQ(out.type, (uint32_t)(10 + round));
+        CHECK_EQ(out.data[0], (uint8_t)round);
+        end_current_task(a);
+    }
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.queued, 0);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(q.count, 0);
+    CHECK_EQ(q.rx_wq.count, 0);
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(g_live, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -811,6 +1389,18 @@ int main(void)
     test_audit_codes();
     test_corrupt_ring_no_oob();
     test_mixed_state_init();
+    test_block_send_full();
+    test_block_receive_empty();
+    test_block_two_senders();
+    test_block_two_receivers();
+    test_block_barge_reblock();
+    test_block_invalid();
+    test_block_context();
+    test_block_retired();
+    test_block_uninitialized();
+    test_block_counters();
+    test_block_release_waiter();
+    test_block_fifo_and_leak();
     test_conservation();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

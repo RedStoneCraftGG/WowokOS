@@ -2234,7 +2234,59 @@ Tidak ada klaim blocking, HLT, atau integrasi ISR pada tahap ini.
 
 22 suite, 8945 assertion, 0 gagal.
 
-## Keterbatasan yang diketahui (status N1–N7.7.5.2)
+## N7.7.5.3 — IPC blocking send/receive
+
+### Unit test host
+
+```
+ok  529 lulus, 0 gagal (IPC non-blocking + blocking)
+```
+
+| Uji | Isi |
+|---|---|
+| B01 sender blok saat penuh | BLOCKED + `tx_wq.count = 1`; receive membebaskan slot → READY; panggilan ulang berhasil |
+| B02 receiver blok saat kosong | BLOCKED + `rx_wq.count = 1`; send membangunkan; payload benar |
+| B03 dua sender | satu receive membangunkan **tepat satu** (head FIFO); yang kedua tetap BLOCKED sampai receive berikutnya |
+| B04 dua receiver | satu send membangunkan tepat satu; pesan hanya dikonsumsi sekali |
+| B05 barging | setelah wake, slot diisi pihak lain → sender memeriksa ulang, blokir lagi (`blocks` +2), lalu berhasil |
+| B06 argumen tidak sah | NULL q/msg/out, `len = 33` → 0 tanpa transisi BLOCKED dan tanpa menautkan waiter |
+| B07 konteks | bootstrap, ISR, dan IF=0 ditolak; tidak ada waiter tercatat |
+| B08 objek pensiun | fast path 1, operasi yang perlu menunggu → 0, `tx_wq.count = 0` |
+| B09 objek belum init | 0 tanpa panic |
+| B10 counter | `waits_tx`/`waits_rx` bertambah saat menunggu; saturasi `UINT32_MAX` tidak mengubah operasi |
+| B11 release | `task_release` melepas waiter dari `rx_wq`/`tx_wq`, rantai bersih |
+| B12 FIFO + kebocoran | 4 siklus receive-menunggu → send; urutan dan payload benar; stack 0, heap 0 |
+
+**Batas host:** `task_test_set_block_stub(1)` membiarkan task BLOCKED dan
+panggilan blocking mengembalikan 0. Host membuktikan bookkeeping (state,
+rantai wait queue, urutan wake, counter). Resume context, pemulihan IF, dan
+HLT **hanya** dibuktikan di QEMU.
+
+### Bukti runtime QEMU
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `ipc_rcv_blocked` | 1 | receiver BLOCKED pada queue kosong |
+| `ipc_rcv_hlt` | 1 | HLT terjadi saat tidak ada task READY |
+| `ipc_rcv_ran` / `ipc_rcv_type_ok` | 1 / 1 | receiver dilanjutkan dan payload benar |
+| `ipc_rcv_if_after` | 1 | IF pulih setelah resume |
+| `ipc_snd_blocked` | 1 | sender BLOCKED pada queue penuh |
+| `ipc_isr_send_state` | 1 | `try_send` **dari ISR** menulis ke slot yang dibebaskan |
+| `ipc_snd_reblocked` | 1 | sender memeriksa ulang, menemukan penuh, BLOCKED lagi (`blocks` +2) |
+| `ipc_snd_final` | 1 | sender berhasil setelah slot bebas lagi |
+| `ipc_snd_if_after` | 1 | IF pulih setelah sender bangun |
+| `ipc_blk_fifo_ok` | 1 | urutan 51 → 53 (ISR) → 52 benar |
+| `ipc_blk_invariants` / `ipc_blk_audit` | 0 / 0 | tidak ada pelanggaran |
+
+Urutan race dijamin: receiver tetap RUNNING setelah membangunkan sender,
+meng-arm ISR, dan baru keluar setelah `wos_ipc_demo_isr_state() != 0` —
+sehingga ISR terbukti berjalan **sebelum** sender di-dispatch.
+
+### Total host test
+
+22 suite, 9208 assertion, 0 gagal.
+
+## Keterbatasan yang diketahui (status N1–N7.7.5.3)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.
