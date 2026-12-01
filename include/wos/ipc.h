@@ -13,6 +13,22 @@
  *
  * Zero-initialization WAJIB sebelum wos_ipc_init(); tidak ada initializer
  * macro karena `slots` harus disediakan pemanggil.
+ *
+ * PRECONDITION `slots` (tanggung jawab pemanggil, tidak dapat divalidasi):
+ *   - wajib menunjuk array `wos_msg_t` yang valid dengan sekurang-kurangnya
+ *     `capacity` elemen. Ukuran array tidak dapat diperiksa API secara
+ *     portabel, dan kernel menulis hingga `slots[capacity - 1]`; array yang
+ *     lebih kecil berarti kernel menulis di luar objek pemanggil.
+ *   - alignment array harus memenuhi `_Alignof(wos_msg_t)` (8 byte pada
+ *     implementasi ini). Buffer byte yang di-cast menjadi `wos_msg_t *`
+ *     tanpa jaminan alignment tidak didukung.
+ *   - harus tetap hidup selama queue dipakai.
+ *
+ * PRECONDITION overlap (tanggung jawab pemanggil, tidak diperiksa runtime):
+ *   `msg` pada try_send dan `out` pada try_receive tidak boleh overlap dengan
+ *   objek `wos_ipc_t`, array `slots`, atau slot yang sedang diakses. Salinan
+ *   memakai memcpy sehingga overlap berarti perilaku tidak terdefinisi.
+ *   API TIDAK melakukan pemeriksaan overlap; precondition ini murni kontrak.
  */
 
 #define WOS_IPC_CAPACITY_MAX 64
@@ -56,23 +72,29 @@ typedef struct {
 
 /*
  * 1 = siap. 0 = NULL, capacity di luar 1..64, dipanggil dari ISR/callback,
- * salah satu wait queue pensiun/sibuk, atau objek masih berisi pesan.
+ * salah satu wait queue pensiun/sibuk, objek masih berisi pesan, atau
+ * kedua wait queue tidak sejalan (mixed state).
  *
  * Inisialisasi transaksional: pre-flight kedua wait queue (magic, count, dan
  * sisa serial) dilakukan dalam critical section yang sama dengan commit,
  * sehingga kegagalan tidak pernah meninggalkan queue yang sudah di-init.
+ *
+ * `slots` wajib memenuhi precondition di atas (ukuran >= capacity, alignment
+ * tipe, hidup selama queue dipakai).
  */
 int wos_ipc_init(wos_ipc_t *q, wos_msg_t *slots, uint32_t capacity);
 
 /*
  * 1 = pesan masuk antrean. 0 = NULL, len > 32, objek belum siap, atau penuh.
  * Menyalin type/len/payload; buffer pengirim bebas dipakai ulang setelahnya.
+ * `msg` tidak boleh overlap dengan `q`, `q->slots`, atau slot aktif.
  */
 int wos_ipc_try_send(wos_ipc_t *q, const wos_msg_t *msg);
 
 /*
  * 1 = satu pesan disalin ke `out`. 0 = NULL, objek belum siap, atau kosong.
  * Hanya `len` byte pertama `out->data` yang diubah.
+ * `out` tidak boleh overlap dengan `q`, `q->slots`, atau slot aktif.
  */
 int wos_ipc_try_receive(wos_ipc_t *q, wos_msg_t *out);
 

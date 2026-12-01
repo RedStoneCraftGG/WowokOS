@@ -2193,15 +2193,15 @@ ok  572 lulus, 0 gagal (mutex + semaphore)
 ### Unit test host
 
 ```
-ok  227 lulus, 0 gagal (IPC non-blocking)
+ok  266 lulus, 0 gagal (IPC non-blocking)
 ```
 
 | Uji | Isi |
 |---|---|
 | P01 init | NULL q/slots; capacity 0, 65, `UINT32_MAX` ditolak; 1 dan 64 diterima |
 | P02 zero-init | semua operasi 0, audit 1, tanpa mutasi |
-| P03 init transaksional | tx `serial = MAX` → init 0, `rx_wq.magic` tetap 0, `slots` tetap NULL; setelah dipulihkan init berhasil |
-| P04 batas serial | `MAX-1` → init 1 dan serial naik ke MAX; re-init berikutnya ditolak tanpa memensiunkan |
+| P03 init transaksional | objek aktif, tx `serial = MAX` → init 0 tanpa mutasi (`slots`, `capacity`, `head`, `count`, serial tidak berubah, tx tidak dipensiunkan); setelah serial dipulihkan re-init berhasil |
+| P04 batas serial | pada objek aktif: `MAX-1` → init 1 dan serial naik ke MAX; re-init berikutnya ditolak tanpa memensiunkan |
 | P05 FIFO + copy | tiga pesan, urutan dan payload benar; buffer pengirim diubah setelah send tidak memengaruhi queue |
 | P06 len | 0 (byte di atas len tidak diubah), 32, 33 ditolak |
 | P07 kapasitas 1 | `head == tail` saat kosong dan penuh; kirim kedua ditolak |
@@ -2213,6 +2213,7 @@ ok  227 lulus, 0 gagal (IPC non-blocking)
 | P13 audit | kode 1 (belum siap), 3 (count > cap), 4 (indeks), 5 (penuh tapi head≠tail), 6 (count mismatch), 7 (len slot), `WOS_IPC_AUDIT_CTX` dari ISR |
 | P14 ring rusak | head 999 / count 9 / penuh dengan head≠tail → berhenti di panic, bukan akses `g_slots[999]` |
 | P15 konservasi | 64 ronde: `sent - received == count`, `count <= capacity`, audit 0 |
+| P16 mixed state | satu queue aktif + satu fresh → init 0 **tanpa mutasi**: `count`, `slots`, `capacity`, `head`, `tail`, `sent`, `received` utuh dan pesan lama masih dapat diterima; kedua arah campuran dan kasus `count == 0` juga ditolak; objek fresh/fresh tetap dapat di-init |
 
 Host hanya membuktikan bookkeeping; tidak ada context switch, ISR, atau HLT
 yang diuji di sini.
@@ -2231,7 +2232,7 @@ Tidak ada klaim blocking, HLT, atau integrasi ISR pada tahap ini.
 
 ### Total host test
 
-22 suite, 8906 assertion, 0 gagal.
+22 suite, 8945 assertion, 0 gagal.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.5.2)
 

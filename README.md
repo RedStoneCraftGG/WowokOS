@@ -1938,9 +1938,27 @@ typedef struct {
   queue dipakai. Kernel tidak menyimpan pointer payload pengirim: `send`
   menyalin, sehingga buffer pengirim bebas dipakai ulang segera setelahnya.
 - `len == 0` sah (payload kosong). `len > 32` ditolak tanpa mutasi.
-- Overlap `msg`/`out` dengan `q`, `q->slots`, atau slot yang sedang diakses
-  adalah kesalahan pemanggil dan tidak didukung.
 - Validitas alamat selain NULL adalah tanggung jawab pemanggil.
+
+**Precondition `slots` — tanggung jawab pemanggil, tidak dapat divalidasi:**
+
+| Syarat | Konsekuensi bila dilanggar |
+|---|---|
+| Array `wos_msg_t` valid dengan **sekurang-kurangnya `capacity` elemen** | kernel menulis hingga `slots[capacity - 1]` → menulis di luar objek pemanggil |
+| Alignment memenuhi `_Alignof(wos_msg_t)` (8 byte) | akses tidak selaras |
+| Hidup selama queue dipakai | pointer menggantung |
+
+Ukuran array tidak dapat diperiksa API secara portabel (C tidak membawa
+panjang array), jadi `wos_ipc_init()` hanya memvalidasi `slots != NULL` dan
+rentang `capacity`. Buffer byte yang sekadar di-cast menjadi `wos_msg_t *`
+tanpa jaminan alignment tidak didukung.
+
+**Precondition overlap — juga tidak diperiksa runtime:**
+
+`msg` (try_send) dan `out` (try_receive) tidak boleh overlap dengan objek
+`wos_ipc_t`, array `slots`, atau slot yang sedang diakses. Salinan memakai
+`memcpy`, sehingga overlap berarti perilaku tidak terdefinisi. API tidak
+memeriksa overlap dan tidak mengklaim melakukannya.
 
 ### Inisialisasi transaksional
 
@@ -1954,6 +1972,13 @@ section yang sama dengan commit:
 | `magic == MAGIC`, `count != 0` (ada waiter) | tidak |
 | `magic == DEAD` atau magic asing | tidak |
 | `serial == WOS_WAITQ_SERIAL_MAX` | tidak (akan pensiun) |
+
+Selain pre-flight per-queue, `wos_ipc_init()` menolak **mixed state** — satu
+queue aktif sementara yang lain belum — tanpa memutasi objek. Keadaan itu
+tidak pernah dihasilkan API ini; menilainya sebagai objek fresh akan membuang
+pesan yang masih tercatat. Objek aktif yang masih berisi pesan (`count != 0`)
+juga ditolak. Jadi hanya dua keadaan yang boleh di-init: kedua queue fresh
+(zero-initialized) atau kedua queue aktif dengan `count == 0`.
 
 Karena semua jalur kegagalan `wos_waitq_init()` tersaring lebih dulu, kegagalan
 tidak pernah meninggalkan queue yang sudah di-init: **tidak ada partial

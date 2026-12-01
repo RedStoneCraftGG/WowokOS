@@ -204,21 +204,28 @@ static void test_transactional_init(void)
     wos_ipc_t q;
     memset(&q, 0, sizeof(q));
 
-    /* rx fresh, tx aktif dengan serial MAX -> tx akan dipensiunkan. */
-    CHECK_EQ(wos_waitq_init(&q.tx_wq), 1);
+    /* Objek aktif (kedua queue MAGIC), lalu tx dibuat tepat di batas serial
+     * sehingga init berikutnya akan memensiunkannya. Mixed state tidak dapat
+     * dipakai di sini: init menolaknya (lihat P16). */
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 4), 1);
     q.tx_wq.serial = WOS_WAITQ_SERIAL_MAX;
 
-    CHECK_EQ(wos_ipc_init(&q, g_slots, 8), 0);
-    CHECK_EQ(q.rx_wq.magic, 0); /* rx TIDAK ikut ter-init */
-    CHECK_EQ(q.rx_wq.serial, 0);
-    CHECK_EQ(q.tx_wq.magic, WOS_WAITQ_MAGIC); /* tidak berubah */
-    CHECK_EQ(q.slots, 0);
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 0);
+    CHECK_EQ(q.rx_wq.magic, WOS_WAITQ_MAGIC); /* rx TIDAK ter-init ulang */
+    CHECK_EQ(q.tx_wq.magic, WOS_WAITQ_MAGIC); /* tx tidak dipensiunkan */
+    CHECK_EQ(q.tx_wq.serial, WOS_WAITQ_SERIAL_MAX);
+    CHECK_EQ(q.slots, g_slots); /* storage lama dipertahankan */
+    CHECK_EQ(q.capacity, 4);
+    CHECK_EQ(q.head, 0);
+    CHECK_EQ(q.count, 0);
 
-    /* Setelah serial tx dipulihkan, init berhasil. */
+    /* Setelah serial tx dipulihkan, re-init bersih berhasil. */
     q.tx_wq.serial = 1;
-    CHECK_EQ(wos_ipc_init(&q, g_slots, 8), 1);
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 1);
     CHECK_EQ(q.rx_wq.magic, WOS_WAITQ_MAGIC);
     CHECK_EQ(q.tx_wq.magic, WOS_WAITQ_MAGIC);
+    CHECK_EQ(q.slots, g_slots_b);
+    CHECK_EQ(q.capacity, 8);
     CHECK_EQ(wos_ipc_audit(&q), 0);
 }
 
@@ -230,8 +237,11 @@ static void test_serial_boundary(void)
     wos_ipc_t q;
     memset(&q, 0, sizeof(q));
 
+    /* Objek aktif lebih dulu: mixed state ditolak (lihat P16), jadi batas
+     * serial diuji pada objek yang kedua queue-nya sudah aktif. */
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 4), 1);
+
     /* MAX-1 masih boleh: init menaikkan ke MAX dan berhasil. */
-    CHECK_EQ(wos_waitq_init(&q.rx_wq), 1);
     q.rx_wq.serial = WOS_WAITQ_SERIAL_MAX - 1u;
     CHECK_EQ(wos_ipc_init(&q, g_slots, 4), 1);
     CHECK_EQ(q.rx_wq.serial, WOS_WAITQ_SERIAL_MAX);
@@ -685,6 +695,84 @@ static void test_conservation(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+static void test_mixed_state_init(void)
+{
+    printf("[P16 init menolak mixed state tanpa memutasi objek]\n");
+    env_reset();
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 4), 1);
+
+    wos_msg_t m;
+    mk_msg(&m, 7, 4, 0x5A);
+    CHECK_EQ(wos_ipc_try_send(&q, &m), 1);
+    CHECK_EQ(q.count, 1);
+
+    uint32_t sent = q.sent;
+    uint32_t received = q.received;
+    uint32_t head = q.head;
+    uint32_t tail = q.tail;
+
+    /* Rusak: rx kembali fresh, tx tetap aktif -> mixed state dengan pesan. */
+    q.rx_wq.magic = 0;
+    q.rx_wq.serial = 0;
+
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 0);
+
+    /* Tidak ada mutasi: pesan, storage, kapasitas, indeks, counter utuh. */
+    CHECK_EQ(q.count, 1);
+    CHECK_EQ(q.slots, g_slots);
+    CHECK_EQ(q.capacity, 4);
+    CHECK_EQ(q.head, head);
+    CHECK_EQ(q.tail, tail);
+    CHECK_EQ(q.sent, sent);
+    CHECK_EQ(q.received, received);
+    CHECK_EQ(q.rx_wq.magic, 0);
+    CHECK_EQ(q.tx_wq.magic, WOS_WAITQ_MAGIC);
+
+    /* Arah campuran sebaliknya juga ditolak. */
+    q.rx_wq.magic = WOS_WAITQ_MAGIC;
+    q.rx_wq.serial = 1;
+    q.tx_wq.magic = 0;
+    q.tx_wq.serial = 0;
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 0);
+    CHECK_EQ(q.count, 1);
+    CHECK_EQ(q.slots, g_slots);
+    CHECK_EQ(q.capacity, 4);
+
+    /* Setelah kedua queue dipulihkan, pesan lama masih dapat diterima:
+     * penolakan di atas benar-benar tidak membuang isi queue. */
+    q.tx_wq.magic = WOS_WAITQ_MAGIC;
+    q.tx_wq.serial = 1;
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 7);
+    CHECK_EQ(out.len, 4);
+    CHECK_EQ(out.data[0], 0x5A);
+    CHECK_EQ(out.data[3], 0x5D);
+    CHECK_EQ(q.count, 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+
+    /* Mixed state dengan count == 0 pun ditolak, bukan "diperbaiki" diam-diam. */
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 4), 1);
+    q.rx_wq.magic = 0;
+    q.rx_wq.serial = 0;
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 0);
+    CHECK_EQ(q.rx_wq.magic, 0);
+    CHECK_EQ(q.tx_wq.magic, WOS_WAITQ_MAGIC);
+    CHECK_EQ(q.slots, g_slots);
+    CHECK_EQ(q.capacity, 4);
+
+    /* Kedua queue fresh tetap dapat di-init (objek zero-initialized). */
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots_b, 8), 1);
+    CHECK_EQ(q.slots, g_slots_b);
+    CHECK_EQ(q.capacity, 8);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -704,6 +792,7 @@ int main(void)
     test_counters();
     test_audit_codes();
     test_corrupt_ring_no_oob();
+    test_mixed_state_init();
     test_conservation();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);

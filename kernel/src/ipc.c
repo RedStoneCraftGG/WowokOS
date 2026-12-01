@@ -144,10 +144,23 @@ int wos_ipc_init(wos_ipc_t *q, wos_msg_t *slots, uint32_t capacity)
         return 0;
     }
 
+    /*
+     * Kedua queue harus sejalan: keduanya fresh atau keduanya aktif.
+     * Campuran (satu aktif, satu belum) hanya mungkin muncul dari penulisan
+     * langsung ke struct -- API ini tidak pernah menghasilkannya. Menilainya
+     * sebagai "fresh" akan membuang pesan yang masih tercatat, jadi tolak
+     * tanpa mutasi. Pemeriksaan ini juga menutup celah `count != 0` yang dulu
+     * hanya diperiksa ketika KEDUA queue aktif.
+     */
+    int rx_active = (q->rx_wq.magic == WOS_WAITQ_MAGIC);
+    int tx_active = (q->tx_wq.magic == WOS_WAITQ_MAGIC);
+    if (rx_active != tx_active) {
+        IPC_RESTORE(flags);
+        return 0;
+    }
+
     /* Objek yang sudah aktif tidak boleh membuang pesan yang masih tersimpan. */
-    int already = (q->rx_wq.magic == WOS_WAITQ_MAGIC &&
-                   q->tx_wq.magic == WOS_WAITQ_MAGIC);
-    if (already && q->count != 0) {
+    if (rx_active && q->count != 0) {
         IPC_RESTORE(flags);
         return 0;
     }
