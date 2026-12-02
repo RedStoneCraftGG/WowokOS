@@ -216,6 +216,15 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_integration.exe"
 
+    echo "== unit test host (lifecycle task + stress slot) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_lifecycle.exe" \
+          "$ROOT/tests/test_lifecycle.c" \
+          "$ROOT/kernel/src/ipc.c" \
+          "$ROOT/kernel/src/sync.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_lifecycle.exe"
+
     echo "== unit test host (wait queue) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \
           "$ROOT/tests/test_waitq.c" \

@@ -2340,6 +2340,65 @@ QEMU.
 
 Host: 24 suite, 9689 assertion, 0 gagal.
 
+## N7.7.6.3: lifecycle task dan stress slot (X04–X05)
+
+Uji lifecycle dan stress slot di `tests/test_lifecycle.c`, ditambah satu demo
+runtime QEMU untuk terminasi nyata.
+
+### X04 — terminasi dan reklamasi
+
+- **X04-A** — produsen mengirim 2 pesan lalu berhenti. Di host, terminasi
+  disimulasikan (`task_test_mark_terminated`), lalu diuji: TERMINATED terlihat
+  sebelum reap, `task_reap()` ditolak saat masih ada task RUNNING, reap dari
+  bootstrap membebaskan stack, ID lama tidak valid, dan consumer tetap
+  menerima kedua pesan.
+- **X04-B** — consumer BLOCKED pada `rx_wq` dilepas dengan `task_release()`:
+  `rx_wq.count` kembali 0, head/tail 0, slot dan stack kembali, tanpa waiter
+  yatim.
+- **X04-C** — consumer di-wake menjadi READY: `rx_wq.count == 0` tetapi masih
+  ada di ready queue. `task_release()` mengeluarkannya dari ready queue
+  (`rq_remove`), dan pesan di queue tidak ikut hilang.
+- **X04-D** — batas lifecycle objek: semaphore dengan token aktif dan dengan
+  waiter, mutex dengan owner (dan owner+waiter), event signaled dan dengan
+  waiter semuanya menolak re-init. Setelah quiesce, re-init berhasil dan
+  `serial` wait queue naik tepat satu.
+
+### X05 — stress 32 slot
+
+- **X05-A** — 32 task dibuat serentak; seluruh slot 0..31 terpakai, tanpa
+  duplikat. Task ke-33 ditolak (`rejected_no_slot`) tanpa merusak state.
+- **X05-B** — 32 task diblokir pada satu wait queue, `wake_all` mengembalikan
+  32 READY tanpa duplikat, lalu dispatch FIFO + terminasi + reap dari
+  bootstrap. Stack dan slot kembali 0.
+- **X05-C** — siklus kedua memakai ulang seluruh slot: ID baru berbeda,
+  generation naik, stale ID ditolak, dan release saat READY tidak
+  meninggalkan entri ready queue.
+
+### Bukti runtime QEMU (X04-A)
+
+Demo `task_demo_lifecycle()` menjalankan `task_exit()` **nyata** di dalam
+task: producer mengirim 2 pesan lalu keluar, kontrol kembali ke bootstrap,
+producer terlihat TERMINATED sebelum di-reap, dan consumer yang sempat BLOCKED
+menerima kedua pesan lalu berhenti sendiri. Field: `lc_prod_state`,
+`lc_reaped`, `lc_stale`, `lc_msgs`, `lc_used`, `lc_stack`, `lc_queued`,
+`lc_invariants`, `lc_audit`, `lc_ok`.
+
+### Batas bukti dan keterbatasan
+
+- Host **tidak** dapat memanggil `task_exit()` (tidak dikompilasi di build
+  host); terminasi host memakai hook test. Context switch nyata, pemulihan IF,
+  dan HLT hanya dibuktikan demo QEMU di atas.
+- "Mutex dengan waiter tanpa owner" tidak dapat terjadi lewat API — waiter
+  hanya ada selama `owner != 0`. Karena itu yang diuji adalah owner+waiter.
+- Re-init saat ada task READY yang masih in-flight **tidak** dideteksi API;
+  itu tanggung jawab pemanggil (external lifecycle synchronization). Tidak ada
+  assertion yang mengklaim sebaliknya.
+- Catatan audit N7.7.6.2 yang masih berlaku: X02 tidak mengassert FIFO pesan
+  per produsen (G1), tidak mengassert `posts`/`waits` absolut (G2), dan
+  partisipasi konsumen ditegakkan driver (G3).
+
+Host: 25 suite, 10602 assertion, 0 gagal.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

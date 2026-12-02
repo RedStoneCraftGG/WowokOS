@@ -1772,6 +1772,163 @@ static void task_demo_ipc_stress(void)
                       : 0;
 }
 
+/* --- N7.7.6.3 (X04-A): producer task_exit, consumer melanjutkan --- */
+
+/*
+ * Bukti runtime untuk lifecycle: producer benar-benar memanggil task_exit()
+ * setelah mengirim dua pesan, kontrol kembali ke bootstrap, producer terlihat
+ * TERMINATED sebelum di-reap, dan consumer yang sempat BLOCKED tetap menerima
+ * kedua pesan lalu berhenti sendiri. Reap dilakukan dari bootstrap, bukan
+ * dari stack task yang dihentikan.
+ */
+
+static wos_msg_t g_lc_slots[2];
+static wos_ipc_t g_lc_q;
+static volatile int g_lc_prod_send_ok;
+static volatile int g_lc_cons_msgs;
+static volatile int g_lc_cons_bad;
+static int g_lc_ok;
+static int g_lc_skipped;
+static int g_lc_cons_blocked;
+static int g_lc_prod_state;
+static int g_lc_reaped;
+static int g_lc_stale;
+static int g_lc_msgs;
+static int g_lc_qleft;
+static uint64_t g_lc_used;
+static uint64_t g_lc_stack;
+static uint64_t g_lc_queued;
+static int g_lc_invariants;
+static int g_lc_audit;
+
+static void lc_producer(void *arg)
+{
+    (void)arg;
+    int ok = 1;
+    for (uint32_t i = 0; i < 2; i++) {
+        wos_msg_t m;
+        memset(&m, 0, sizeof(m));
+        m.type = 0x7600u + i + 1u;
+        m.len = 2;
+        m.data[0] = 0x6Cu;
+        m.data[1] = (uint8_t)(i + 1u);
+        if (!wos_ipc_send(&g_lc_q, &m))
+            ok = 0;
+    }
+    g_lc_prod_send_ok = ok;
+    task_exit(); /* tidak kembali */
+}
+
+static void lc_consumer(void *arg)
+{
+    (void)arg;
+    for (uint32_t i = 0; i < 2; i++) {
+        wos_msg_t out;
+        if (!wos_ipc_receive(&g_lc_q, &out)) {
+            g_lc_cons_bad++;
+            return;
+        }
+        if (out.type != 0x7600u + i + 1u || out.len != 2 ||
+            out.data[0] != 0x6Cu || out.data[1] != (uint8_t)(i + 1u))
+            g_lc_cons_bad++;
+        g_lc_cons_msgs++;
+    }
+    task_exit();
+}
+
+static void task_demo_lifecycle(void)
+{
+    if (!irq_interrupts_enabled() || irq_in_interrupt_context()) {
+        g_lc_skipped = 1;
+        g_lc_ok = 0;
+        return;
+    }
+    g_lc_skipped = 0;
+    g_lc_prod_send_ok = 0;
+    g_lc_cons_msgs = 0;
+    g_lc_cons_bad = 0;
+    g_lc_cons_blocked = 0;
+    g_lc_prod_state = 0;
+    g_lc_reaped = 0;
+    g_lc_stale = 0;
+    g_lc_msgs = 0;
+    g_lc_qleft = 0;
+
+    if (!wos_ipc_init(&g_lc_q, g_lc_slots, 2)) {
+        g_lc_ok = 0;
+        return;
+    }
+
+    wos_task_id_t cons = task_create("lc-c", lc_consumer, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t prod = task_create("lc-p", lc_producer, 0, WOS_TASK_STACK_MIN);
+    if (cons == 0 || prod == 0) {
+        g_lc_ok = 0;
+        return;
+    }
+
+    /* Consumer lebih dulu: harus BLOCKED pada queue kosong. */
+    (void)task_run_once(cons);
+    wos_task_info_t ci;
+    g_lc_cons_blocked =
+        (task_get_info(cons, &ci) && ci.state == WOS_TASK_BLOCKED) ? 1 : 0;
+
+    /* Producer: kirim dua pesan lalu task_exit -> kembali ke bootstrap. */
+    (void)task_run_once(prod);
+
+    wos_task_info_t pi;
+    g_lc_prod_state =
+        (task_get_info(prod, &pi) && pi.state == WOS_TASK_TERMINATED) ? 1 : 0;
+
+    /* Reap dari bootstrap, bukan dari stack task yang dihentikan. */
+    g_lc_reaped = task_reap();
+    g_lc_stale = (task_get_info(prod, &pi) == 0) ? 1 : 0;
+
+    /* Consumer sudah READY oleh send pertama; jalankan sampai exit. */
+    while (task_dispatch()) {
+    }
+
+    g_lc_msgs = g_lc_cons_msgs;
+    g_lc_qleft = (int)g_lc_q.count;
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    g_lc_used = st.used;
+    g_lc_stack = st.stack_bytes;
+    g_lc_queued = st.queued;
+
+    g_lc_invariants = task_check_invariants();
+    g_lc_audit = wos_ipc_audit(&g_lc_q);
+
+    g_lc_ok = (g_lc_cons_blocked == 1 && g_lc_prod_send_ok == 1 &&
+               g_lc_prod_state == 1 && g_lc_reaped == 1 && g_lc_stale == 1 &&
+               g_lc_msgs == 2 && g_lc_cons_bad == 0 && g_lc_qleft == 0 &&
+               g_lc_q.sent == 2 && g_lc_q.received == 2 && g_lc_used == 0 &&
+               g_lc_stack == 0 && g_lc_queued == 0 && g_lc_invariants == 0 &&
+               g_lc_audit == 0)
+                  ? 1
+                  : 0;
+}
+
+static void dump_lifecycle(void)
+{
+    kputs("\n-- lifecycle (X04-A: producer exit) --\n");
+    kprintf_kv("lc_skipped", g_lc_skipped);
+    kprintf_kv("lc_cons_blocked", g_lc_cons_blocked);
+    kprintf_kv("lc_prod_send_ok", g_lc_prod_send_ok);
+    kprintf_kv("lc_prod_state", g_lc_prod_state);
+    kprintf_kv("lc_reaped", g_lc_reaped);
+    kprintf_kv("lc_stale", g_lc_stale);
+    kprintf_kv("lc_msgs", g_lc_msgs);
+    kprintf_kv("lc_bad", g_lc_cons_bad);
+    kprintf_kv("lc_qleft", g_lc_qleft);
+    kprintf_kv("lc_used", g_lc_used);
+    kprintf_kv("lc_stack", g_lc_stack);
+    kprintf_kv("lc_queued", g_lc_queued);
+    kprintf_kv("lc_invariants", g_lc_invariants);
+    kprintf_kv("lc_audit", g_lc_audit);
+    kprintf_kv("lc_ok", g_lc_ok);
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -2103,6 +2260,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.5.6: stress 2 produsen / 2 konsumen, kapasitas 2. */
     task_demo_ipc_stress();
     dump_ipc_stress();
+
+    /* N7.7.6.3: X04-A producer task_exit, consumer melanjutkan. */
+    task_demo_lifecycle();
+    dump_lifecycle();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

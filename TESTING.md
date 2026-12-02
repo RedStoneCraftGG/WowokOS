@@ -2423,6 +2423,71 @@ bukti runtime tetap dari milestone sebelumnya.
 
 24 suite, 9689 assertion, 0 gagal (integrasi 190).
 
+## N7.7.6.3 — lifecycle task dan stress slot (X04–X05)
+
+### Unit test host
+
+```
+ok  913 lulus, 0 gagal (lifecycle task + stress slot)
+```
+
+| Uji | Isi |
+|---|---|
+| X04-A producer exit | 2 pesan terkirim, `task_reap()` ditolak saat ada task RUNNING, TERMINATED terlihat sebelum reap, reap dari bootstrap membebaskan stack, ID lama ditolak, consumer menerima 2 pesan. `sent/received` 2/2 |
+| X04-B release BLOCKED | consumer BLOCKED pada `rx_wq` (count 1, head = slot+1) → `task_release` → count 0, head/tail 0, ID invalid, stack 0, tanpa waiter yatim |
+| X04-C release READY | wake → READY, `rx_wq.count == 0`, ready queue 1 → `task_release` → ready queue 0, ID invalid, pesan di queue tetap utuh |
+| X04-D batas objek | sem count aktif & sem waiter → init 0; mutex owner & owner+waiter → init 0; event signaled & event waiter → init 0; setelah quiesce re-init berhasil dan `serial` +1 |
+| X05-A 32 task | 32 ID unik, bitmask slot `0xFFFFFFFF`, `created/used/ready/queued == 32`; task ke-33 gagal (`rejected_no_slot == 1`) tanpa mutasi |
+| X05-B block/wake/reap | 32 BLOCKED (`wq.count == 32`), `wake_all == 32`, ready 32, dispatch FIFO + terminate + reap 32×; `used/queued/stack == 0` |
+| X05-C reuse + generation | 32 release saat READY; stale ID (get_info/wake/release) ditolak 32/32; siklus 2: ID berbeda, slot sama, generation naik, bitmask penuh, release READY bersih |
+
+**Metrik reclamation (host):** `created` 32→64, `reaped` 32, `released` 64,
+`used/queued/stack_bytes` 0, live allocation 0, live bytes 0,
+`task_waitq_corruption` 0, `task_check_invariants` 0.
+
+**Kontrol negatif:** melewatkan `task_release` pada X04-C memicu FAIL pada
+`task_test_queue_count() == 0`, `task_get_info() == 0`, `used/queued/stack`,
+dan live allocation — assertion lifecycle terbukti aktif.
+
+### Bukti runtime QEMU+OVMF (X04-A)
+
+Demo `task_demo_lifecycle()`: consumer dibuat lebih dulu dan BLOCKED pada queue
+kosong, lalu producer mengirim 2 pesan dan memanggil `task_exit()` **nyata**.
+Kontrol kembali ke bootstrap, producer terlihat TERMINATED sebelum `task_reap()`,
+dan consumer yang sudah READY menerima kedua pesan lalu berhenti sendiri.
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `lc_skipped` | 0 | demo berjalan (IF=1) |
+| `lc_cons_blocked` | 1 | consumer BLOCKED sebelum producer berjalan |
+| `lc_prod_send_ok` | 1 | dua pesan terkirim |
+| `lc_prod_state` | 1 | producer TERMINATED sebelum reap |
+| `lc_reaped` | 1 | reap dari bootstrap berhasil |
+| `lc_stale` | 1 | ID producer lama tidak valid |
+| `lc_msgs` / `lc_bad` | 2 / 0 | consumer menerima dua pesan utuh |
+| `lc_qleft` | 0 | queue kosong di akhir |
+| `lc_used` / `lc_stack` / `lc_queued` | 0 / 0 / 0 | seluruh resource kembali |
+| `lc_invariants` / `lc_audit` | 0 / 0 | tidak ada pelanggaran |
+| `lc_ok` | 1 | seluruh pemeriksaan lulus |
+
+tcal: `lc_skipped = 1`, `lc_ok = 0` (demo tidak berjalan tanpa IF=1).
+
+### Batas bukti dan keterbatasan
+
+- Host tidak mengompilasi `task_exit()`; terminasi host memakai
+  `task_test_mark_terminated()`. Context switch, pemulihan IF, dan HLT hanya
+  dibuktikan demo QEMU.
+- "Mutex dengan waiter tanpa owner" tidak reachable lewat API; yang diuji
+  adalah owner+waiter.
+- Re-init saat task READY masih in-flight tidak dideteksi API (tanggung jawab
+  pemanggil); tidak ada assertion yang mengklaim sebaliknya.
+- G1/G2/G3 dari audit N7.7.6.2 masih berlaku untuk X02 (urutan pesan per
+  produsen, `posts`/`waits` absolut, partisipasi konsumen) dan belum ditutup.
+
+### Total host test
+
+25 suite, 10602 assertion, 0 gagal (lifecycle 913).
+
 ## Keterbatasan yang diketahui (status N1–N7.7.6)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras

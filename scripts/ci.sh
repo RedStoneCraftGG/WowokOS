@@ -152,6 +152,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-ipc.log") (IPC non-blocking + bl
     || { cat "$CI/test-integration.log"; fail "unit test integrasi IPC + sinkronisasi gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-integration.log") (integrasi IPC + mutex/sem/event)"
 
+"$ROOT/build/test_lifecycle.exe" > "$CI/test-lifecycle.log" 2>&1 \
+    || { cat "$CI/test-lifecycle.log"; fail "unit test lifecycle task gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-lifecycle.log") (lifecycle task + stress slot)"
+
 "$ROOT/build/test_input_ipc.exe" > "$CI/test-input-ipc.log" 2>&1 \
     || { cat "$CI/test-input-ipc.log"; fail "unit test input->ipc gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-input-ipc.log") (input -> ipc)"
@@ -539,6 +543,23 @@ grep -q "ipc_stress_queued = 0" "$NORM" || fail "ready queue tidak kosong setela
 grep -q "ipc_stress_invariants = 0" "$NORM" || fail "invariant dilanggar setelah stress IPC"
 grep -q "ipc_stress_audit = 0" "$NORM" || fail "audit IPC melaporkan temuan setelah stress"
 grep -q "ipc_stress_ok = 1" "$NORM" || fail "stress IPC gagal"
+
+# N7.7.6.3 (X04-A): task_exit nyata + consumer melanjutkan.
+grep -q "lc_skipped = 0" "$NORM" || fail "demo lifecycle dilewati pada boot normal"
+grep -q "lc_cons_blocked = 1" "$NORM" || fail "consumer tidak BLOCKED sebelum producer berjalan"
+grep -q "lc_prod_send_ok = 1" "$NORM" || fail "producer gagal mengirim dua pesan"
+grep -q "lc_prod_state = 1" "$NORM" || fail "producer tidak TERMINATED setelah task_exit"
+grep -q "lc_reaped = 1" "$NORM" || fail "reap producer dari bootstrap gagal"
+grep -q "lc_stale = 1" "$NORM" || fail "ID producer lama masih valid setelah reap"
+grep -q "lc_msgs = 2" "$NORM" || fail "consumer tidak menerima dua pesan setelah producer exit"
+grep -q "lc_bad = 0" "$NORM" || fail "ada pesan rusak pada demo lifecycle"
+grep -q "lc_qleft = 0" "$NORM" || fail "queue tidak kosong setelah demo lifecycle"
+grep -q "lc_used = 0" "$NORM" || fail "slot task tidak kembali kosong setelah lifecycle"
+grep -q "lc_stack = 0" "$NORM" || fail "stack task tidak dibebaskan setelah lifecycle"
+grep -q "lc_queued = 0" "$NORM" || fail "ready queue tidak kosong setelah lifecycle"
+grep -q "lc_invariants = 0" "$NORM" || fail "invariant dilanggar setelah lifecycle"
+grep -q "lc_audit = 0" "$NORM" || fail "audit IPC melaporkan temuan setelah lifecycle"
+grep -q "lc_ok = 1" "$NORM" || fail "demo lifecycle gagal"
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
@@ -718,6 +739,8 @@ grep -q "ipc_blk_skipped = 1" "$CNORM" || fail "tcal: demo IPC blocking tidak di
 grep -q "ipc_blk_ok = 0" "$CNORM" || fail "tcal: demo IPC blocking berjalan tanpa IF=1"
 grep -q "ipc_stress_skipped = 1" "$CNORM" || fail "tcal: demo stress IPC tidak ditandai dilewati"
 grep -q "ipc_stress_ok = 0" "$CNORM" || fail "tcal: demo stress IPC berjalan tanpa IF=1"
+grep -q "lc_skipped = 1" "$CNORM" || fail "tcal: demo lifecycle tidak ditandai dilewati"
+grep -q "lc_ok = 0" "$CNORM" || fail "tcal: demo lifecycle berjalan tanpa IF=1"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"
