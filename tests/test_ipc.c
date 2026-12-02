@@ -1369,6 +1369,239 @@ static void test_block_fifo_and_leak(void)
     CHECK_EQ(wos_ipc_audit(&q), 0);
 }
 
+/*
+ * N7.7.5.6.3 (T3): melepas waiter di TENGAH rantai lewat task_release().
+ *
+ * Model host: sama seperti blok B*, task yang menunggu tetap BLOCKED dan
+ * panggilan blocking mengembalikan 0. Yang dibuktikan di sini hanya
+ * bookkeeping/lifecycle: unlink node tengah, count, head/tail, urutan sisa
+ * waiter, dan tidak ada waiter yatim. Resume context, pemulihan IF, dan HLT
+ * tetap hanya dibuktikan di QEMU (bukan oleh test ini).
+ */
+static void test_block_release_middle_waiter(void)
+{
+    printf("[B13/T3 release waiter tengah: sisa rantai tetap utuh dan FIFO]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1); /* kapasitas 1: queue penuh */
+
+    wos_msg_t m1, m2, m3;
+    mk_msg(&m1, 2, 2, 0x10);
+    mk_msg(&m2, 3, 2, 0x20);
+    mk_msg(&m3, 4, 2, 0x30);
+
+    wos_task_id_t a = begin_task("t3-a");
+    CHECK(a != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m1), 0);
+    CHECK_EQ(q.tx_wq.count, 1);
+    task_test_end_run();
+
+    wos_task_id_t b = begin_task("t3-b");
+    CHECK(b != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m2), 0);
+    CHECK_EQ(q.tx_wq.count, 2);
+    task_test_end_run();
+
+    wos_task_id_t c = begin_task("t3-c");
+    CHECK(c != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m3), 0);
+    CHECK_EQ(q.tx_wq.count, 3);
+    task_test_end_run();
+
+    /* Ketiganya BLOCKED pada queue yang sama. Karena inv_audit_queue()
+     * mewajibkan panjang rantai == count, tanpa duplikat, dan setiap node
+     * menunjuk queue ini, maka head == a dan tail == c sudah cukup untuk
+     * menyimpulkan urutan rantai a -> b -> c. */
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+
+    uint8_t head_before = q.tx_wq.head;
+    uint8_t tail_before = q.tx_wq.tail;
+    CHECK_EQ(head_before, (uint8_t)((a & 0xFFu) + 1u));
+    CHECK_EQ(tail_before, (uint8_t)((c & 0xFFu) + 1u));
+    CHECK_EQ(q.tx_wq.count, 3);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+
+    /* Lepas waiter tengah lewat jalur pembersihan biasa. */
+    CHECK_EQ(task_release(b), 1);
+
+    /* Node tengah hilang, head/tail tidak berubah, count turun satu. */
+    CHECK_EQ(q.tx_wq.count, 2);
+    CHECK_EQ(q.tx_wq.head, head_before);
+    CHECK_EQ(q.tx_wq.tail, tail_before);
+    CHECK_EQ(task_get_info(b, &info), 0); /* ID lama tidak valid lagi */
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(q.count, 1);  /* isi queue tidak tersentuh */
+    CHECK_EQ(q.sent, 1);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+    CHECK_EQ(task_waitq_corruption(), 0);
+
+    /* Drain pertama: hanya head sisa (a) yang dibangunkan, c tetap menunggu.
+     * Ini membuktikan urutan a -> c setelah b dilepas. */
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 1);
+    CHECK_EQ(q.tx_wq.count, 1);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), a);
+    CHECK_EQ(wos_ipc_send(&q, &m1), 1);
+    CHECK_EQ(q.count, 1);
+    end_current_task(a);
+
+    /* Drain kedua: sisa waiter terakhir (c) dibangunkan dan commit. */
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 2); /* FIFO pesan: m1 lebih dulu */
+    CHECK_EQ(task_get_info(c, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), c);
+    CHECK_EQ(wos_ipc_send(&q, &m3), 1);
+    CHECK_EQ(q.count, 1);
+    end_current_task(c);
+
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 4);
+
+    /* Tidak ada waiter yatim, wake ganda, atau slot/stack tertinggal. */
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.tx_wq.head, 0);
+    CHECK_EQ(q.tx_wq.tail, 0);
+    CHECK_EQ(q.count, 0);
+    CHECK_EQ(q.sent, 3);     /* filler + m1 + m3; b tidak pernah commit */
+    CHECK_EQ(q.received, 3);
+    CHECK_EQ(task_wake_one(&q.tx_wq), 0);
+    CHECK_EQ(task_wake(b), 0); /* ID basi: wake tidak berefek */
+    CHECK_EQ(task_waitq_corruption(), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.queued, 0);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+/*
+ * N7.7.5.6.3 (T4): satu receive membangunkan tepat satu sender, berurutan.
+ *
+ * Dipisahkan dari T3 agar kegagalan urutan wake dan kegagalan unlink node
+ * tengah dapat didiagnosis sendiri-sendiri. Sama seperti B*, ini bukti
+ * bookkeeping host, bukan bukti context switch runtime.
+ */
+static void test_block_sequential_wake_one(void)
+{
+    printf("[B14/T4 dua sender: tiap receive membangunkan tepat satu, FIFO]\n");
+    env_reset();
+    task_test_set_block_stub(1);
+
+    wos_ipc_t q;
+    memset(&q, 0, sizeof(q));
+    CHECK_EQ(wos_ipc_init(&q, g_slots, 1), 1);
+    fill_one(&q, 1);
+
+    wos_msg_t m1, m2;
+    mk_msg(&m1, 2, 2, 0x40);
+    mk_msg(&m2, 3, 2, 0x50);
+
+    wos_task_id_t a = begin_task("t4-a");
+    CHECK(a != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m1), 0);
+    CHECK_EQ(q.waits_tx, 1);
+    task_test_end_run();
+
+    wos_task_id_t b = begin_task("t4-b");
+    CHECK(b != 0);
+    CHECK_EQ(wos_ipc_send(&q, &m2), 0);
+    CHECK_EQ(q.waits_tx, 2); /* dua percobaan menunggu */
+    CHECK_EQ(q.tx_wq.count, 2);
+    task_test_end_run();
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(q.tx_wq.head, (uint8_t)((a & 0xFFu) + 1u));
+    CHECK_EQ(q.tx_wq.tail, (uint8_t)((b & 0xFFu) + 1u));
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* Receive #1: tepat head (a) yang dibangunkan, b tetap BLOCKED. */
+    wos_msg_t out;
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 1);
+    CHECK_EQ(q.tx_wq.count, 1);
+    CHECK_EQ(q.waits_tx, 2); /* counter monoton, tidak dikurangi wake */
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+
+    /* a commit di CS-nya sendiri. */
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), a);
+    CHECK_EQ(wos_ipc_send(&q, &m1), 1);
+    CHECK_EQ(q.count, 1);
+    end_current_task(a);
+
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(q.tx_wq.count, 1);
+
+    /* Receive #2: sekarang b yang dibangunkan, tidak ada sisa waiter. */
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 2); /* FIFO pesan */
+    CHECK_EQ(q.tx_wq.count, 0);
+    CHECK_EQ(q.tx_wq.head, 0);
+    CHECK_EQ(q.tx_wq.tail, 0);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), b);
+    CHECK_EQ(wos_ipc_send(&q, &m2), 1);
+    CHECK_EQ(q.count, 1);
+    end_current_task(b);
+
+    CHECK_EQ(wos_ipc_try_receive(&q, &out), 1);
+    CHECK_EQ(out.type, 3);
+    CHECK_EQ(q.count, 0);
+
+    /* Tidak ada pesan hilang, duplikat wake, atau counter yang meleset. */
+    CHECK_EQ(q.waits_tx, 2);
+    CHECK_EQ(q.sent, 3);
+    CHECK_EQ(q.received, 3);
+    CHECK_EQ(task_wake_one(&q.tx_wq), 0); /* queue kosong: tidak ada wake */
+    CHECK_EQ(task_wake_one(&q.tx_wq), 0); /* tetap tidak ada wake ganda */
+    CHECK_EQ(task_waitq_corruption(), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(wos_ipc_audit(&q), 0);
+    CHECK_EQ(g_live, 0);
+}
+
 static void test_reinit_with_messages(void)
 {
     printf("[P17 re-init queue aktif berisi pesan ditolak tanpa mutasi]\n");
@@ -1449,6 +1682,8 @@ int main(void)
     test_block_counters();
     test_block_release_waiter();
     test_block_fifo_and_leak();
+    test_block_release_middle_waiter();
+    test_block_sequential_wake_one();
     test_conservation();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
