@@ -1790,6 +1790,8 @@ static volatile int g_lc_cons_bad;
 static int g_lc_ok;
 static int g_lc_skipped;
 static int g_lc_cons_blocked;
+static int g_lc_wq_count;
+static int g_lc_wq_head_ok;
 static int g_lc_prod_state;
 static int g_lc_reaped;
 static int g_lc_stale;
@@ -1848,6 +1850,8 @@ static void task_demo_lifecycle(void)
     g_lc_cons_msgs = 0;
     g_lc_cons_bad = 0;
     g_lc_cons_blocked = 0;
+    g_lc_wq_count = 0;
+    g_lc_wq_head_ok = 0;
     g_lc_prod_state = 0;
     g_lc_reaped = 0;
     g_lc_stale = 0;
@@ -1871,6 +1875,18 @@ static void task_demo_lifecycle(void)
     wos_task_info_t ci;
     g_lc_cons_blocked =
         (task_get_info(cons, &ci) && ci.state == WOS_TASK_BLOCKED) ? 1 : 0;
+
+    /* Registrasi wait queue: state BLOCKED saja belum membuktikan penautan.
+     * Baca segera setelah run_once kembali; tidak ada aktor lain yang
+     * menyentuh g_lc_q (queue demo, bukan queue input). Bentuk ID
+     * (generation << 8) | slot didokumentasikan di task.h, sehingga head
+     * dapat dicocokkan dengan slot waiter. */
+    g_lc_wq_count = (int)g_lc_q.rx_wq.count;
+    g_lc_wq_head_ok =
+        (g_lc_q.rx_wq.count == 1 &&
+         g_lc_q.rx_wq.head == (uint8_t)((cons & 0xFFu) + 1u))
+            ? 1
+            : 0;
 
     /* Producer: kirim dua pesan lalu task_exit -> kembali ke bootstrap. */
     (void)task_run_once(prod);
@@ -1899,7 +1915,8 @@ static void task_demo_lifecycle(void)
     g_lc_invariants = task_check_invariants();
     g_lc_audit = wos_ipc_audit(&g_lc_q);
 
-    g_lc_ok = (g_lc_cons_blocked == 1 && g_lc_prod_send_ok == 1 &&
+    g_lc_ok = (g_lc_cons_blocked == 1 && g_lc_wq_count == 1 &&
+               g_lc_wq_head_ok == 1 && g_lc_prod_send_ok == 1 &&
                g_lc_prod_state == 1 && g_lc_reaped == 1 && g_lc_stale == 1 &&
                g_lc_msgs == 2 && g_lc_cons_bad == 0 && g_lc_qleft == 0 &&
                g_lc_q.sent == 2 && g_lc_q.received == 2 && g_lc_used == 0 &&
@@ -1914,6 +1931,8 @@ static void dump_lifecycle(void)
     kputs("\n-- lifecycle (X04-A: producer exit) --\n");
     kprintf_kv("lc_skipped", g_lc_skipped);
     kprintf_kv("lc_cons_blocked", g_lc_cons_blocked);
+    kprintf_kv("lc_wq_count", g_lc_wq_count);
+    kprintf_kv("lc_wq_head_ok", g_lc_wq_head_ok);
     kprintf_kv("lc_prod_send_ok", g_lc_prod_send_ok);
     kprintf_kv("lc_prod_state", g_lc_prod_state);
     kprintf_kv("lc_reaped", g_lc_reaped);

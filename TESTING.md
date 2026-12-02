@@ -2428,7 +2428,7 @@ bukti runtime tetap dari milestone sebelumnya.
 ### Unit test host
 
 ```
-ok  913 lulus, 0 gagal (lifecycle task + stress slot)
+ok  946 lulus, 0 gagal (lifecycle task + stress slot)
 ```
 
 | Uji | Isi |
@@ -2438,16 +2438,17 @@ ok  913 lulus, 0 gagal (lifecycle task + stress slot)
 | X04-C release READY | wake → READY, `rx_wq.count == 0`, ready queue 1 → `task_release` → ready queue 0, ID invalid, pesan di queue tetap utuh |
 | X04-D batas objek | sem count aktif & sem waiter → init 0; mutex owner & owner+waiter → init 0; event signaled & event waiter → init 0; setelah quiesce re-init berhasil dan `serial` +1 |
 | X05-A 32 task | 32 ID unik, bitmask slot `0xFFFFFFFF`, `created/used/ready/queued == 32`; task ke-33 gagal (`rejected_no_slot == 1`) tanpa mutasi |
-| X05-B block/wake/reap | 32 BLOCKED (`wq.count == 32`), `wake_all == 32`, ready 32, dispatch FIFO + terminate + reap 32×; `used/queued/stack == 0` |
-| X05-C reuse + generation | 32 release saat READY; stale ID (get_info/wake/release) ditolak 32/32; siklus 2: ID berbeda, slot sama, generation naik, bitmask penuh, release READY bersih |
+| X05-B block/wake/reap | 32 BLOCKED (`wq.count == 32`), `wake_all == 32`, ready 32; urutan dispatch dibandingkan dengan ID hasil wake (32/32), lalu terminate + reap 32×; `used/queued/stack == 0` |
+| X05-C reuse + generation | 32 release saat READY; stale ID (get_info/wake/release) ditolak 32/32; siklus 2: ID berbeda, slot sama, generation naik, `created == 64`, bitmask penuh, release READY bersih |
 
 **Metrik reclamation (host):** `created` 32→64, `reaped` 32, `released` 64,
 `used/queued/stack_bytes` 0, live allocation 0, live bytes 0,
 `task_waitq_corruption` 0, `task_check_invariants` 0.
 
-**Kontrol negatif:** melewatkan `task_release` pada X04-C memicu FAIL pada
-`task_test_queue_count() == 0`, `task_get_info() == 0`, `used/queued/stack`,
-dan live allocation — assertion lifecycle terbukti aktif.
+**Kontrol negatif:** melewatkan `task_release` pada X04-C memicu **7 FAIL**
+(`task_test_queue_count`, `task_get_info`, `used`, `queued`, `stack_bytes`,
+live allocation, live bytes). Membalik urutan dispatch dan menggeser
+`created` memicu 33 FAIL (32 urutan + 1 counter) — assertion L1/L2 aktif.
 
 ### Bukti runtime QEMU+OVMF (X04-A)
 
@@ -2460,6 +2461,8 @@ dan consumer yang sudah READY menerima kedua pesan lalu berhenti sendiri.
 |---|---|---|
 | `lc_skipped` | 0 | demo berjalan (IF=1) |
 | `lc_cons_blocked` | 1 | consumer BLOCKED sebelum producer berjalan |
+| `lc_wq_count` | 1 | waiter terdaftar di `rx_wq` |
+| `lc_wq_head_ok` | 1 | `head` menunjuk slot waiter yang benar |
 | `lc_prod_send_ok` | 1 | dua pesan terkirim |
 | `lc_prod_state` | 1 | producer TERMINATED sebelum reap |
 | `lc_reaped` | 1 | reap dari bootstrap berhasil |
@@ -2486,7 +2489,7 @@ tcal: `lc_skipped = 1`, `lc_ok = 0` (demo tidak berjalan tanpa IF=1).
 
 ### Total host test
 
-25 suite, 10602 assertion, 0 gagal (lifecycle 913).
+25 suite, 10635 assertion, 0 gagal (lifecycle 946).
 
 ## Keterbatasan yang diketahui (status N1–N7.7.6)
 

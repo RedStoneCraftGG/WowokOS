@@ -580,12 +580,15 @@ static void test_x05b_block_wake_reap(void)
     CHECK_EQ(task_test_queue_count(), X05_N);
     CHECK_EQ(task_check_invariants(), 0);
 
-    /* Dispatch FIFO, terminasi, reap dari bootstrap. */
+    /* Dispatch FIFO, terminasi, reap dari bootstrap. Urutan dispatch harus
+     * mengikuti urutan wake (rantai wait queue = urutan blokir): task yang
+     * muncul di task_current_id() adalah ID yang diharapkan, bukan indeks. */
     uint32_t reaped = 0;
     for (uint32_t i = 0; i < X05_N; i++) {
         CHECK_EQ(task_dispatch(), 1);
         wos_task_id_t id = task_current_id();
         CHECK(id != 0);
+        CHECK_EQ(id, g_ids[i]); /* urutan ready queue, bukan sekadar hitungan */
         task_test_end_run();
         CHECK_EQ(task_test_mark_terminated(id), 1);
         reaped += (uint32_t)task_reap();
@@ -657,6 +660,10 @@ static void test_x05c_reuse_generation(void)
     }
     CHECK_EQ(mask, 0xFFFFFFFFu);
     CHECK_EQ(task_test_queue_count(), X05_N);
+
+    /* Kedua siklus berhasil membuat 32 task: counter kumulatif harus 64. */
+    task_get_stats(&st);
+    CHECK_EQ(st.created, 2 * X05_N);
 
     /* Release READY sekali lagi: tidak ada sisa apa pun. */
     for (uint32_t i = 0; i < X05_N; i++)

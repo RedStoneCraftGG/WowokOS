@@ -2368,20 +2368,23 @@ runtime QEMU untuk terminasi nyata.
 - **X05-A** — 32 task dibuat serentak; seluruh slot 0..31 terpakai, tanpa
   duplikat. Task ke-33 ditolak (`rejected_no_slot`) tanpa merusak state.
 - **X05-B** — 32 task diblokir pada satu wait queue, `wake_all` mengembalikan
-  32 READY tanpa duplikat, lalu dispatch FIFO + terminasi + reap dari
-  bootstrap. Stack dan slot kembali 0.
+  32 READY tanpa duplikat. Urutan dispatch dibandingkan dengan **ID hasil
+  wake** (bukan indeks loop), lalu terminasi + reap dari bootstrap. Stack dan
+  slot kembali 0.
 - **X05-C** — siklus kedua memakai ulang seluruh slot: ID baru berbeda,
-  generation naik, stale ID ditolak, dan release saat READY tidak
-  meninggalkan entri ready queue.
+  generation naik, `created == 64` untuk dua siklus, stale ID ditolak, dan
+  release saat READY tidak meninggalkan entri ready queue.
 
 ### Bukti runtime QEMU (X04-A)
 
 Demo `task_demo_lifecycle()` menjalankan `task_exit()` **nyata** di dalam
 task: producer mengirim 2 pesan lalu keluar, kontrol kembali ke bootstrap,
 producer terlihat TERMINATED sebelum di-reap, dan consumer yang sempat BLOCKED
-menerima kedua pesan lalu berhenti sendiri. Field: `lc_prod_state`,
-`lc_reaped`, `lc_stale`, `lc_msgs`, `lc_used`, `lc_stack`, `lc_queued`,
-`lc_invariants`, `lc_audit`, `lc_ok`.
+menerima kedua pesan lalu berhenti sendiri. Registrasi wait queue juga
+diperiksa: `lc_wq_count == 1` dan `lc_wq_head_ok` mencocokkan `head` dengan
+slot waiter. Field: `lc_cons_blocked`, `lc_wq_count`, `lc_wq_head_ok`,
+`lc_prod_state`, `lc_reaped`, `lc_stale`, `lc_msgs`, `lc_used`, `lc_stack`,
+`lc_queued`, `lc_invariants`, `lc_audit`, `lc_ok`.
 
 ### Batas bukti dan keterbatasan
 
@@ -2397,7 +2400,7 @@ menerima kedua pesan lalu berhenti sendiri. Field: `lc_prod_state`,
   per produsen (G1), tidak mengassert `posts`/`waits` absolut (G2), dan
   partisipasi konsumen ditegakkan driver (G3).
 
-Host: 25 suite, 10602 assertion, 0 gagal.
+Host: 25 suite, 10635 assertion, 0 gagal.
 
 ## Deviasi dan batasan yang perlu diketahui
 

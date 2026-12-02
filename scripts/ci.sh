@@ -547,6 +547,8 @@ grep -q "ipc_stress_ok = 1" "$NORM" || fail "stress IPC gagal"
 # N7.7.6.3 (X04-A): task_exit nyata + consumer melanjutkan.
 grep -q "lc_skipped = 0" "$NORM" || fail "demo lifecycle dilewati pada boot normal"
 grep -q "lc_cons_blocked = 1" "$NORM" || fail "consumer tidak BLOCKED sebelum producer berjalan"
+grep -q "lc_wq_count = 1" "$NORM" || fail "waiter consumer tidak terdaftar di rx_wq"
+grep -q "lc_wq_head_ok = 1" "$NORM" || fail "head rx_wq tidak menunjuk slot waiter"
 grep -q "lc_prod_send_ok = 1" "$NORM" || fail "producer gagal mengirim dua pesan"
 grep -q "lc_prod_state = 1" "$NORM" || fail "producer tidak TERMINATED setelah task_exit"
 grep -q "lc_reaped = 1" "$NORM" || fail "reap producer dari bootstrap gagal"
