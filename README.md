@@ -2208,14 +2208,14 @@ melepas slotnya, dan percobaan melebihi batas (2) ditolak dengan
 - Satu attachment permanen; tidak ada detach/close.
 - QEMU+OVMF saja; hardware fisik dan VMware UEFI belum divalidasi.
 
-## N7.7.5.6: stress IPC (2 produsen / 2 konsumen)
+## N7.7.5.6: stress IPC (2 produsen / 2 konsumen) dan penutupan integrasi
 
 Demo boot tambahan (setelah demo blocking, dilewati saat IF=0) yang menguji
 jalur blocking di bawah context switch nyata:
 
-- Queue kapasitas 2, 2 produsen × 4 pesan, 2 konsumen.
-- Fase 1: kedua produsen mengisi queue sampai penuh lalu **keduanya BLOCKED**
-  (`ipc_stress_blocked`, `ipc_stress_full`).
+- Queue kapasitas 2, 2 produsen × 4 pesan = **8 pesan aplikasi**, 2 konsumen.
+- Fase 1: kedua produsen mengisi queue sampai penuh lalu **keduanya BLOCKED
+  sebelum konsumen dibuat** (`ipc_stress_blocked`, `ipc_stress_full`).
 - Fase 2: dua konsumen bergabung dan mengalirkan sisa pesan lewat `wake_one`.
 - Fase 3: konsumen yang masih menunggu dibangunkan dengan satu token berhenti
   per waiter, supaya semua task berakhir dan direap (tidak ada task BLOCKED
@@ -2228,7 +2228,10 @@ urutan antar-produsen tidak diasumsikan.
 Setiap konsumen memanggil `task_yield()` setelah memproses satu pesan. Tanpa
 itu satu konsumen dapat menguras kedua slot sekaligus (kapasitas 2) sehingga
 konsumen lain tidak pernah kebagian — perilaku yang sah secara FIFO, tetapi
-membuat "kedua konsumen berpartisipasi" tidak deterministik.
+membuat "kedua konsumen berpartisipasi" tidak deterministik. `task_yield()`
+di sini **hanya** membuat jadwal demo deterministik; ia tidak menetapkan
+jaminan fairness IPC secara umum, dan scheduler tetap round-robin kooperatif
+tanpa preemption.
 
 | Metrik | Nilai yang diharapkan |
 |---|---|
@@ -2243,6 +2246,44 @@ membuat "kedua konsumen berpartisipasi" tidak deterministik.
 
 Konservasi yang diuji adalah `sent == received + count` pada penghitung pesan
 nyata (8 == 8 + 0); token berhenti dihitung terpisah di `qsent`/`qrecv`.
+
+Dua token berhenti itu adalah pesan internal untuk mematikan konsumen, bukan
+pesan aplikasi. Karena itu penghitung queue berakhir di 10/10, sedangkan
+konservasi pesan aplikasi tetap 8/8.
+
+### Koreksi assertion IRQ1 (T2)
+
+`scripts/ipc-kbd-test.sh` sebelumnya memakai `grep` tanpa jangkar untuk
+`[ipckbd#1] ev` / `[ipckbd#2] ev`. Pola itu juga cocok dengan baris fase
+drain, sehingga cek bisa lolos walau event dari IRQ1 tidak pernah terjadi.
+
+Sekarang script mencari penanda `ready blocked=2` lebih dulu, lalu mewajibkan
+event dari **kedua** konsumen muncul setelah baris itu. Kontrol negatif:
+log yang dipotong tepat di penanda (23 event pra-penanda) **lolos** pada cek
+lama (false positive) dan **gagal** untuk `#1` dan `#2` pada cek baru.
+
+### Uji lifecycle waiter (T3/T4, host)
+
+Dua uji host baru di `tests/test_ipc.c` menutup jalur lifecycle wait queue
+yang belum tercakup:
+
+- **T3** — tiga sender BLOCKED pada `tx_wq` (queue kapasitas 1), lalu waiter
+  **tengah** dilepas lewat `task_release()`. Diuji: `count` 3 → 2, `head`/`tail`
+  tidak berubah, ID lama tidak valid, sisa waiter tetap FIFO (drain pertama
+  membangunkan waiter pertama, drain kedua waiter terakhir), dan tidak ada
+  waiter yatim, stack, atau slot tertinggal.
+- **T4** — dua sender BLOCKED; tiap `receive` membangunkan **tepat satu**
+  sender sesuai urutan FIFO, `waits_tx` bertambah tepat dua dan tidak turun
+  saat wake, tanpa wake ganda dan tanpa pesan hilang.
+
+Cakupan ini menambah 128 assertion pada suite IPC (550 → 678). **Batas bukti:**
+keduanya uji host, jadi hanya membuktikan bookkeeping/lifecycle (state, rantai
+wait queue, urutan wake, counter). Host **tidak** membuktikan context switch
+assembly, pemulihan IF, eksekusi IRQ, atau perilaku HLT — bukti runtime tetap
+berasal dari QEMU+OVMF.
+
+Host: 23 suite, 9499 assertion, 0 gagal. Rincian per suite dan hash baseline
+yang diterima ada di `TESTING.md`.
 
 ## Deviasi dan batasan yang perlu diketahui
 

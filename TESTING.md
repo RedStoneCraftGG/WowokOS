@@ -2325,15 +2325,71 @@ membuktikan bookkeeping jalur publish.
 | `consumer sudah maksimum` | kapasitas konsumen dihitung dari task hidup |
 | urutan `ready blocked=2` < event pertama | receiver tertidur **sebelum** IRQ |
 | `input_irq_matches = 1`, `input_overrun = 0` | akuntansi IRQ1/EOI seimbang |
-| `ipc_stress_blocked` / `ipc_stress_full` | kedua produsen BLOCKED saat queue penuh |
-| `ipc_stress_sent`/`received` = 8/8, `consumers` = 2 (4/4) | kedua konsumen berpartisipasi, tidak ada pesan hilang |
-| `ipc_stress_fifo_ok` = 1, `dup`/`bad` = 0 | FIFO per produsen, tanpa duplikat/kerusakan |
-| `ipc_stress_count_left` = 0, `used`/`stack`/`queued` = 0 | queue kosong, seluruh task direap |
-| `ipc_stress_invariants`/`audit` = 0 | tidak ada pelanggaran |
 
 ### Total host test
 
 23 suite, 9371 assertion, 0 gagal.
+
+## N7.7.5.6 — stress IPC + lifecycle waiter
+
+### Bukti runtime QEMU+OVMF (T1)
+
+Demo `task_demo_ipc_stress()`: queue kapasitas 2, 2 produsen × 4 pesan
+(**8 pesan aplikasi**), 2 konsumen. Kedua produsen terbukti BLOCKED **sebelum**
+konsumen dibuat, lalu sisa pesan dialirkan lewat `wake_one` di bawah context
+switch nyata.
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `ipc_stress_blocked` / `ipc_stress_full` | 1 / 1 | kedua produsen BLOCKED saat queue penuh |
+| `ipc_stress_sent` / `ipc_stress_received` | 8 / 8 | seluruh pesan aplikasi terkirim dan diterima |
+| `ipc_stress_consumers` (`c0`/`c1`) | 2 (4/4) | kedua konsumen berpartisipasi |
+| `ipc_stress_fifo_ok` / `dup` / `bad` | 1 / 0 / 0 | FIFO per produsen, tanpa duplikat/pesan rusak |
+| `ipc_stress_count_left` | 0 | queue kosong di akhir |
+| `ipc_stress_qsent` / `qrecv` | 10 / 10 | 8 pesan aplikasi + 2 token berhenti |
+| `ipc_stress_used` / `stack` / `queued` | 0 / 0 / 0 | seluruh task direap, tidak ada yang tertinggal |
+| `ipc_stress_invariants` / `audit` | 0 / 0 | tidak ada pelanggaran |
+
+Konservasi pesan aplikasi: `sent == received + count` → 8 == 8 + 0. Dua token
+berhenti adalah pesan internal untuk mematikan konsumen, sehingga penghitung
+queue berakhir 10/10 tanpa mengubah konservasi 8/8.
+
+Setiap konsumen memanggil `task_yield()` setelah satu pesan agar jadwal demo
+deterministik. Tanpa itu satu konsumen dapat menguras kedua slot (terukur
+`c0=8, c1=0`). `task_yield()` di sini **bukan** jaminan fairness IPC umum:
+scheduler tetap round-robin kooperatif tanpa preemption.
+
+### Koreksi assertion IRQ1 (T2)
+
+`scripts/ipc-kbd-test.sh` kini mencari `ready blocked=2` lalu mewajibkan event
+`[ipckbd#1]` dan `[ipckbd#2]` muncul **setelah** baris itu. Kontrol negatif
+(log dipotong tepat di penanda, 23 event pra-penanda): cek lama **lolos**
+(false positive), cek baru **gagal** untuk kedua konsumen.
+
+### Unit test host (T3/T4)
+
+```
+ok  678 lulus, 0 gagal (IPC non-blocking + blocking)
+```
+
+| Uji | Isi |
+|---|---|
+| T3 release waiter tengah | 3 sender BLOCKED pada `tx_wq`; `task_release` waiter tengah → `count` 3 → 2, `head`/`tail` tetap, ID lama tidak valid, sisa waiter FIFO (drain #1 → waiter pertama, drain #2 → waiter terakhir), `sent == received == 3`, tanpa waiter yatim/stack tertinggal |
+| T4 wake-one berurutan | 2 sender BLOCKED; tiap `receive` membangunkan tepat satu sesuai FIFO; `waits_tx == 2` dan tidak turun saat wake; tidak ada wake ganda; pesan keluar FIFO tanpa hilang |
+
+**Batas host:** sama seperti B01–B12, `task_test_set_block_stub(1)` membuat
+task tetap BLOCKED dan panggilan blocking mengembalikan 0. Yang dibuktikan
+hanya bookkeeping/lifecycle. Context switch assembly, pemulihan IF, eksekusi
+IRQ, dan HLT **tidak** dibuktikan di host.
+
+### Total host test
+
+23 suite, 9499 assertion, 0 gagal (IPC 678, wait queue 268, model task 5208).
+
+Suite host dijalankan ulang setelah commit `1063a31`; QEMU dan CI penuh
+**tidak** dijalankan ulang pada stage ini. Bukti runtime QEMU tetap berasal
+dari N7.7.5.6.2 dan milestone sebelumnya yang sudah diterima, dan CI penuh
+terakhir yang tercatat adalah 86 ok / exit 0 pada N7.7.5.6.2.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.5.6)
 
