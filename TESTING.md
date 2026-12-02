@@ -2391,7 +2391,39 @@ Suite host dijalankan ulang setelah commit `1063a31`; QEMU dan CI penuh
 dari N7.7.5.6.2 dan milestone sebelumnya yang sudah diterima, dan CI penuh
 terakhir yang tercatat adalah 86 ok / exit 0 pada N7.7.5.6.2.
 
-## Keterbatasan yang diketahui (status N1–N7.7.5.6)
+## N7.7.6 — integrasi IPC + sinkronisasi (X01–X03)
+
+### Unit test host
+
+```
+ok  190 lulus, 0 gagal (integrasi IPC + mutex/sem/event)
+```
+
+| Uji | Isi |
+|---|---|
+| X01 mutex + IPC | 2 produsen × 3 pesan, queue kapasitas 2. Urutan per pesan: lock → `seq++` → snapshot → unlock → `send`. Pesan ke-3 memblokir; pada titik itu `mutex.owner == 0`, `tx_wq.count == 1`, produsen BLOCKED. Resume mengirim ulang buffer yang sama tanpa lock ulang. Hasil: 6/6, urutan 1-2-3 per produsen, `acquisitions == 6`, `contentions == 0` |
+| X02 semaphore bounded buffer | `free` (2/2) + `filled` (0/2), queue kapasitas 2, 2 produsen × 4, 2 konsumen. `wait(free)` → `send` → `post(filled)`; `wait(filled)` → `receive` → `post(free)`. `waits_tx == 0` dan `waits_rx == 0` (slot/pesan sudah dipesan token); konservasi per objek `count = initial + posts - waits`; akhir `free == 2`, `filled == 0`, overflow 0, 8/8 pesan |
+| X03 event + IPC | Batch 4, queue kapasitas 4, 1 produsen, 2 konsumen (2 pesan masing-masing), 1 koordinator. Completion counter di bawah mutex; signal hanya saat `completed == 4` (setelah diproses). `signals == 1`, `wakes == 1`, koordinator READY, `wq.count == 0`, `wos_event_wait()` = 1 sebelum reset, dan waiter baru memblokir setelah reset |
+
+**Model host:** `task_test_set_block_stub(1)` membuat panggilan blocking
+mengembalikan 0 dan task tetap BLOCKED; test menjalankan ulang body partisipan
+setelah wake. X02 memakai driver yang memilih task lewat `task_run_once()`
+supaya urutan tidak bergantung pada isi ready queue.
+
+**Precondition X02:** tidak ada ISR yang menulis ke queue ini. ISR memakai
+`try_send` dan melewati semaphore, sehingga jaminan "slot sudah dipesan" tidak
+berlaku. Token `filled` adalah hint, bukan reservasi pesan.
+
+**Batas host:** bookkeeping state task, urutan operasi, konservasi, dan
+invariant wait queue. Context switch assembly, pemulihan IF, eksekusi IRQ, dan
+HLT **tidak** dibuktikan di sini. Tidak ada test QEMU baru untuk X01–X03;
+bukti runtime tetap dari milestone sebelumnya.
+
+### Total host test
+
+24 suite, 9689 assertion, 0 gagal (integrasi 190).
+
+## Keterbatasan yang diketahui (status N1–N7.7.6)
 
 1. **Hanya QEMU + OVMF.** Belum diuji pada VMware UEFI maupun perangkat keras
    fisik. Boot sukses di QEMU tidak membuktikan kompatibilitas hardware.

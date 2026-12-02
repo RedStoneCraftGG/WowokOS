@@ -2285,6 +2285,61 @@ berasal dari QEMU+OVMF.
 Host: 23 suite, 9499 assertion, 0 gagal. Rincian per suite dan hash baseline
 yang diterima ada di `TESTING.md`.
 
+## N7.7.6: integrasi IPC + sinkronisasi (X01–X03)
+
+Tiga uji integrasi host yang menggabungkan subsistem yang sebelumnya diuji
+terpisah. Semuanya berada di `tests/test_integration.c` dan memakai model host
+yang sama: panggilan blocking mengembalikan 0 dan task tetap BLOCKED, lalu
+test menjalankan ulang body partisipan setelah task di-wake.
+
+### X01 — mutex + IPC
+
+Dua produsen × 3 pesan (6 pesan aplikasi) pada queue kapasitas 2. Setiap pesan:
+lock → `seq++` → snapshot ke buffer → **unlock** → `wos_ipc_send()`. Pesan
+ketiga memblokir; pada titik itu diuji `mutex.owner == 0` dan
+`tx_wq.count == 1`. Setelah konsumen menerima pesan pertama, produsen
+dilanjutkan dan mengirim ulang buffer yang sama **tanpa lock ulang**.
+
+Hasil: 6/6 pesan, urutan 1-2-3 per produsen, `acquisitions == 6`,
+`contentions == 0`, audit mutex/IPC 0.
+
+### X02 — semaphore bounded buffer + IPC
+
+`free` (init 2, max 2) dan `filled` (init 0, max 2) di atas queue kapasitas 2,
+2 produsen × 4 pesan, 2 konsumen. Produsen: `wait(free)` → `send` →
+`post(filled)`. Konsumen: `wait(filled)` → `receive` → `post(free)`.
+
+Karena slot sudah dipesan token `free`, `send` **tidak pernah** memblokir:
+`waits_tx == 0` dan `waits_rx == 0`. Konservasi diuji per objek
+(`count = initial + posts - waits`), bukan `posts == waits`. Akhir: `free == 2`,
+`filled == 0`, tanpa overflow, 8/8 pesan utuh.
+
+Precondition yang dinyatakan: tidak ada ISR yang menulis ke queue ini. ISR
+memanggil `try_send` dan akan melewati semaphore, sehingga jaminan "slot sudah
+dipesan" tidak berlaku. Token `filled` adalah hint, bukan reservasi pesan;
+`wait` mengevaluasi ulang predikat setelah resume.
+
+### X03 — event manual-reset + IPC
+
+Batch 4 pesan pada queue kapasitas 4, satu produsen, dua konsumen (2 pesan
+masing-masing), satu koordinator yang menunggu event. Completion counter
+dilindungi mutex. Event hanya di-signal ketika `completed == 4` — setelah
+pesan **diproses**, bukan sekadar diambil dari queue.
+
+Koordinator dijalankan dan mengembalikan 1 dari `wos_event_wait()` **sebelum**
+`reset`; setelah reset, waiter baru memblokir lagi (level-triggered, tanpa
+ownership handoff). `signals == 1`, `wakes == 1`, audit event 0.
+
+### Batas bukti
+
+Ketiganya **host test**: yang dibuktikan adalah bookkeeping state task, urutan
+operasi antar-subsistem, konservasi pesan/token, dan invariant wait queue.
+Host tidak menjalankan context switch assembly, tidak memulihkan IF, tidak
+mengirim IRQ, dan tidak mengeksekusi HLT. Bukti runtime tetap berasal dari
+QEMU.
+
+Host: 24 suite, 9689 assertion, 0 gagal.
+
 ## Deviasi dan batasan yang perlu diketahui
 
 1. **Identitas 0–8 GiB** dibangun loader dengan 2 MiB pages; alokasi di atas

@@ -148,6 +148,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-sync.log") (mutex + semaphore)"
     || { cat "$CI/test-ipc.log"; fail "unit test IPC gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-ipc.log") (IPC non-blocking + blocking)"
 
+"$ROOT/build/test_integration.exe" > "$CI/test-integration.log" 2>&1 \
+    || { cat "$CI/test-integration.log"; fail "unit test integrasi IPC + sinkronisasi gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-integration.log") (integrasi IPC + mutex/sem/event)"
+
 "$ROOT/build/test_input_ipc.exe" > "$CI/test-input-ipc.log" 2>&1 \
     || { cat "$CI/test-input-ipc.log"; fail "unit test input->ipc gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-input-ipc.log") (input -> ipc)"
