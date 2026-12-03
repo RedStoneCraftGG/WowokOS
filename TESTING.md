@@ -1318,6 +1318,8 @@ Timer tetap melayani 100 Hz dan EOI tetap seimbang; sesi yang sama mencatat
   (`irq_in_interrupt_context()`), bukan dari IF. Exception tidak diubah.
 - `kwork_run()` menolak IF=0 sebagai pagar tambahan meski IF=0 bukan bukti
   konteks interrupt.
+- N7.7.6.4.2: `kwork_run()` juga menolak konteks task (`task_current_id() !=
+  0`); worker hanya milik bootstrap/normal context.
 - Worker dipanggil setiap iterasi loop idle dengan budget 8; tidak ada `hlt`
   di loop, jadi tidak ada pekerjaan yang tertahan saat CPU tidur.
 - `scheduled` menghitung entri yang diterima; percobaan yang ditolak tercatat
@@ -2489,7 +2491,36 @@ tcal: `lc_skipped = 1`, `lc_ok = 0` (demo tidak berjalan tanpa IF=1).
 
 ### Total host test
 
-25 suite, 10635 assertion, 0 gagal (lifecycle 946).
+25 suite, 10673 assertion, 0 gagal (lifecycle 946, kwork-task 188).
+
+## N7.7.6.4.2 — guard konteks task pada work queue
+
+### Unit test host
+
+```
+ok  188 lulus, 0 gagal (deferred work -> task)
+```
+
+| Uji | Isi |
+|---|---|
+| M1 konteks task | Task RUNNING menjadwalkan callback lalu memanggil `kwork_run(1)`: return 0, callback tidak jalan, `kwork_in_callback()==0`, pekerjaan tetap pending, task tetap RUNNING (bukan BLOCKED), `executed==0`, `context_rejected==1` |
+| Handoff ke bootstrap | Setelah task di-reap, `kwork_run(1)` dari bootstrap = 1, callback jalan, queue kosong, worker kembali idle |
+| Regresi konteks | ISR dan IF=0 tetap ditolak tanpa menjalankan callback; pekerjaan tetap dapat dijalankan bootstrap sesudahnya |
+| Rekursi | Callback yang memanggil `kwork_run(1)` mendapat 0; callback luar selesai normal |
+
+**Kontrol negatif:** menghapus guard konteks task dari `kwork.c` membuat test
+gagal 6 assertion (return 1, callback jalan, pending 0, `executed` 1,
+`context_rejected` 0, handoff bootstrap tidak menemukan pekerjaan).
+
+**Batas host:** `test_kwork.exe` hanya menautkan `kwork.c` sehingga
+mendefinisikan `task_current_id() == 0` (model bootstrap-only); uji konteks
+task yang sebenarnya ada di `test_kwork_task.exe` yang menautkan `task.c` dan
+menjalankan task nyata lewat `task_dispatch()`. Host tidak mengeksekusi entry
+task, tetapi jalur `kwork_run()` dan state RUNNING identik dengan kernel.
+
+### Total host test
+
+25 suite, 10673 assertion, 0 gagal.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.6)
 

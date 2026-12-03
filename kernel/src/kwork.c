@@ -13,6 +13,7 @@
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/string.h"
+#include "wos/task.h"
 
 #ifdef WOS_HOST_TEST
 /* Shim disediakan tests/test_kwork.c supaya perilaku IF/konteks dapat diuji
@@ -140,6 +141,21 @@ uint32_t kwork_run(uint32_t budget)
      * tetap ditolak karena callback tidak boleh berjalan dengan interrupt
      * mati. */
     if (KWORK_IN_ISR() || !KWORK_IF_ENABLED()) {
+        uint64_t flags = KWORK_SAVE();
+        g_context_rejected++;
+        KWORK_RESTORE(flags);
+        return 0;
+    }
+    /*
+     * Konteks task juga ditolak. Worker hanya milik bootstrap/normal context:
+     * bila sebuah task menjalankan callback dan callback itu memblokir (API
+     * blocking tidak menolak konteks callback), frame kwork_run() ikut beku di
+     * stack task dan g_worker_active tertinggal 1. Akibatnya worker utama
+     * berhenti melayani pekerjaan yang dijadwalkan ISR sampai task tersebut
+     * bangun. Ditolak sebelum queue, statistik eksekusi, atau status worker
+     * disentuh.
+     */
+    if (task_current_id() != 0) {
         uint64_t flags = KWORK_SAVE();
         g_context_rejected++;
         KWORK_RESTORE(flags);

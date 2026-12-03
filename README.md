@@ -937,10 +937,13 @@ void     kwork_get_stats(kwork_stats_t *stats);
 - `kwork_schedule()` aman dari ISR maupun konteks kernel. Menolak callback
   NULL, queue yang belum diinisialisasi, dan queue penuh — tanpa mengubah
   entri yang ada dan tanpa alokasi.
-- `kwork_run(budget)` hanya boleh dari konteks kernel normal. Ditolak bila
-  dipanggil dari konteks interrupt, bila IF=0, atau bila worker lain sedang
-  aktif (rekursif). Callback dijalankan tanpa memegang lock queue dan tanpa
-  interrupt dimatikan, sehingga callback boleh menjadwalkan kerja baru.
+- `kwork_run(budget)` hanya boleh dari konteks bootstrap/normal. Ditolak bila
+  dipanggil dari konteks interrupt, bila IF=0, bila worker lain sedang aktif
+  (rekursif), atau bila dipanggil dari **konteks task**. Penolakan konteks
+  task mencegah task "meminjam" worker: callback yang memblokir akan membuat
+  frame `kwork_run()` beku di stack task dan `g_worker_active` tertinggal
+  aktif. Callback dijalankan tanpa memegang lock queue dan tanpa interrupt
+  dimatikan, sehingga callback boleh menjadwalkan kerja baru.
 - `kwork_pending()` dan `kwork_get_stats()` memberikan snapshot konsisten.
 
 ### Konteks interrupt
@@ -2400,7 +2403,29 @@ slot waiter. Field: `lc_cons_blocked`, `lc_wq_count`, `lc_wq_head_ok`,
   per produsen (G1), tidak mengassert `posts`/`waits` absolut (G2), dan
   partisipasi konsumen ditegakkan driver (G3).
 
-Host: 25 suite, 10635 assertion, 0 gagal.
+Host: 25 suite, 10673 assertion, 0 gagal.
+
+## N7.7.6.4.2: guard konteks task pada work queue
+
+Audit N7.7.6.4.1 menemukan M1: `kwork_run()` hanya menolak ISR, IF=0, dan
+worker rekursif. Sebuah task dapat memanggilnya; bila callback memblokir,
+frame `kwork_run()` beku di stack task dan `g_worker_active` tertinggal 1,
+sehingga worker utama berhenti melayani pekerjaan yang dijadwalkan ISR.
+
+Perbaikan: `kwork_run()` sekarang menolak `task_current_id() != 0` sebelum
+queue, statistik eksekusi, atau status worker disentuh. Konteks bootstrap
+tetap boleh; ISR, IF=0, dan rekursi tetap ditolak seperti sebelumnya.
+
+Uji regresi (`tests/test_kwork_task.c`) menjalankan task nyata (state RUNNING
++ `task_current_id() != 0`): `kwork_run(1)` dari task mengembalikan 0, callback
+tidak berjalan, pekerjaan tetap pending, task tetap RUNNING, dan setelah
+kembali ke bootstrap pekerjaan itu berhasil dijalankan. Tanpa guard, test
+gagal 6 assertion.
+
+Batas host: host tidak mengeksekusi entry task; konteks task disimulasikan
+lewat `task_dispatch()` (state RUNNING) dan jalur `kwork_run()` yang sama
+dengan kernel. QEMU tidak menambahkan demo baru — tidak ada perilaku runtime
+yang berubah pada jalur yang sah.
 
 ## Deviasi dan batasan yang perlu diketahui
 

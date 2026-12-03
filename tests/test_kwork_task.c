@@ -344,6 +344,101 @@ static void test_callback_cannot_dispatch_here(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+/* ------------------- N7.7.6.4.2: guard konteks task ------------------ */
+
+static int g_m1_cb_ran;
+static int g_m1_inner_ret;
+
+static void m1_cb(void *ctx)
+{
+    (void)ctx;
+    g_m1_cb_ran++;
+}
+
+static void m1_recursive_cb(void *ctx)
+{
+    (void)ctx;
+    g_m1_inner_ret = (int)kwork_run(1);
+    g_m1_cb_ran++;
+}
+
+/*
+ * M1: task tidak boleh menjalankan worker. Bila diizinkan dan callback
+ * memblokir, frame kwork_run() beku di stack task dan g_worker_active
+ * tertinggal aktif. Host tidak mengeksekusi entry task, tetapi konteks task
+ * di sini nyata: state RUNNING + task_current_id() != 0, jalur yang sama
+ * dengan kernel.
+ */
+static void test_run_rejects_task_context(void)
+{
+    printf("[M1 kwork_run ditolak dari konteks task]\n");
+    env_reset();
+
+    wos_task_id_t t = task_create("m1-t", entry_count, 0, 0);
+    CHECK(t != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), t);
+
+    g_m1_cb_ran = 0;
+    CHECK_EQ(kwork_schedule(m1_cb, 0), 1);
+    CHECK_EQ(kwork_pending(), 1);
+
+    /* Ditolak sebelum queue/statistik/worker disentuh. */
+    CHECK_EQ(kwork_run(1), 0);
+    CHECK_EQ(g_m1_cb_ran, 0);
+    CHECK_EQ(kwork_in_callback(), 0);
+    CHECK_EQ(kwork_pending(), 1);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(t, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING); /* bukan BLOCKED */
+    CHECK_EQ(task_ready_count(), 0);
+
+    kwork_stats_t ks;
+    kwork_get_stats(&ks);
+    CHECK_EQ(ks.scheduled, 1);
+    CHECK_EQ(ks.executed, 0);
+    CHECK_EQ(ks.context_rejected, 1);
+
+    /* Bootstrap: pekerjaan yang tertunda tetap dapat dijalankan. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(t), 1);
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(kwork_run(1), 1);
+    CHECK_EQ(g_m1_cb_ran, 1);
+    CHECK_EQ(kwork_pending(), 0);
+    CHECK_EQ(kwork_in_callback(), 0);
+
+    kwork_get_stats(&ks);
+    CHECK_EQ(ks.executed, 1);
+
+    /* Regresi: ISR dan IF=0 tetap ditolak tanpa efek samping. */
+    CHECK_EQ(kwork_schedule(m1_cb, 0), 1);
+    g_in_isr = 1;
+    CHECK_EQ(kwork_run(1), 0);
+    g_in_isr = 0;
+    g_if = 0;
+    CHECK_EQ(kwork_run(1), 0);
+    g_if = 1;
+    CHECK_EQ(g_m1_cb_ran, 1);
+    CHECK_EQ(kwork_pending(), 1);
+    CHECK_EQ(kwork_run(1), 1);
+    CHECK_EQ(g_m1_cb_ran, 2);
+
+    /* Rekursi dari dalam callback tetap ditolak. */
+    g_m1_inner_ret = -1;
+    CHECK_EQ(kwork_schedule(m1_recursive_cb, 0), 1);
+    CHECK_EQ(kwork_run(1), 1);
+    CHECK_EQ(g_m1_inner_ret, 0);
+    CHECK_EQ(g_m1_cb_ran, 3);
+    CHECK_EQ(kwork_in_callback(), 0);
+    CHECK_EQ(kwork_pending(), 0);
+
+    CHECK_EQ(task_ready_count(), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -354,6 +449,7 @@ int main(void)
     test_two_tasks_fifo_yield();
     test_repeated_cycles();
     test_callback_cannot_dispatch_here();
+    test_run_rejects_task_context();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

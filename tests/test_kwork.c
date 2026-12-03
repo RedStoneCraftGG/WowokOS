@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "wos/kwork.h"
+#include "wos/task.h"
 
 static int g_pass;
 static int g_fail;
@@ -55,6 +56,13 @@ static int g_test_max_depth;
 static int g_test_underflow; /* restore tanpa save */
 static uint32_t g_test_saves;
 static uint32_t g_test_restores;
+
+/*
+ * Binary ini hanya menautkan kwork.c dan tidak pernah menjalankan task, jadi
+ * model konteksnya selalu bootstrap: tidak ada slot RUNNING. Uji konteks task
+ * yang sebenarnya ada di tests/test_kwork_task.c (menautkan task.c).
+ */
+wos_task_id_t task_current_id(void) { return 0; }
 
 uint64_t kwork_test_irq_save(void)
 {
