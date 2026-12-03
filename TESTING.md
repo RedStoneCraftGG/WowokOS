@@ -2119,7 +2119,7 @@ diperiksa. Test ini membuktikan **bookkeeping**, bukan context switch.
 | S17 kebocoran | 8 siklus; `created == reaped == 8`, stack 0, heap 0, invariant 0 |
 | S18 objek belum init | mutex/semaphore zero-initialized: semua operasi → 0 tanpa panic dan tanpa mutasi; objek tetap dapat di-init setelahnya |
 | S19 konteks init | bootstrap → 1; ISR → 0; callback → 0; objek tidak berubah saat ditolak |
-| S20 saturasi counter | `acquisitions`/`contentions`/`posts`/`waits`/`overflows` berhenti di `UINT32_MAX`; ownership, `count`, dan nilai balik tidak terpengaruh |
+| S20 saturasi counter | `contentions`/`posts`/`waits`/`overflows` dan `acquisitions` pada jalur `wos_mutex_lock()` berhenti di `UINT32_MAX`; ownership, `count`, dan nilai balik tidak terpengaruh. Jalur `wos_mutex_try_lock()` **tidak** dicakup (lihat F1) |
 | S21 konteks audit | audit dari ISR → `WOS_SYNC_AUDIT_CTX`; dari task/bootstrap → 0 |
 
 ### Bukti runtime QEMU
@@ -2493,7 +2493,7 @@ tcal: `lc_skipped = 1`, `lc_ok = 0` (demo tidak berjalan tanpa IF=1).
 
 ### Total host test
 
-25 suite, 10673 assertion, 0 gagal (lifecycle 946, kwork-task 188).
+25 suite, 10635 assertion, 0 gagal (lifecycle 946).
 
 ## N7.7.6.4.2 — guard konteks task pada work queue
 
@@ -2550,6 +2550,15 @@ mendeteksi interrupt di tengah switch.
 
 **Batas bukti:** host tidak menjalankan interrupt; field ini hanya dapat
 dibuktikan di QEMU. Tidak ada test host baru untuk L2.
+
+## Temuan yang ditunda (status N7.7.6)
+
+| ID | Lokasi | Ringkasan | Dampak | Status |
+|---|---|---|---|---|
+| **F1** | `kernel/src/sync.c:149` | `mutex->acquisitions++` belum saturating; S20 hanya menguji `wos_mutex_lock()`, bukan `wos_mutex_try_lock()` | overflow counter diagnostik; ownership/wake/nilai balik tidak terpengaruh | **Deferred** — patch terpisah; bukan blocker teknis |
+| **G1** | `tests/test_integration.c` (X02) | urutan pesan per produsen tidak diassert | regresi urutan tidak terdeteksi di X02 | Terbuka |
+| **G2** | X02 | `posts`/`waits` absolut tidak diassert | konservasi hanya diuji lewat persamaan + `count` akhir | Terbuka |
+| **G3** | X02 | partisipasi konsumen ditegakkan driver | bukan assertion langsung | Terbuka |
 
 ## Keterbatasan yang diketahui (status N1–N7.7.6)
 

@@ -2404,7 +2404,7 @@ slot waiter. Field: `lc_cons_blocked`, `lc_wq_count`, `lc_wq_head_ok`,
   per produsen (G1), tidak mengassert `posts`/`waits` absolut (G2), dan
   partisipasi konsumen ditegakkan driver (G3).
 
-Host: 25 suite, 10673 assertion, 0 gagal.
+Host: 25 suite, 10635 assertion, 0 gagal (lifecycle 946).
 
 ## N7.7.6.4.2: guard konteks task pada work queue
 
@@ -2428,6 +2428,8 @@ lewat `task_dispatch()` (state RUNNING) dan jalur `kwork_run()` yang sama
 dengan kernel. QEMU tidak menambahkan demo baru — tidak ada perilaku runtime
 yang berubah pada jalur yang sah.
 
+Host: 25 suite, 10673 assertion, 0 gagal.
+
 ## N7.7.6.4.3.2: observabilitas depth dispatcher
 
 Audit N7.7.6.4.3.1 mencatat satu gap observabilitas: `irq_in_interrupt_context()`
@@ -2450,6 +2452,15 @@ L1 (observer pada IRQ1) **tidak diimplementasikan**: jendela switch berjalan
 dengan IF=0, sehingga IRQ1 tidak dapat melihat guard lebih baik daripada
 timer. Detektor V01 tetap dibuktikan bekerja lewat build
 `-DWOS_FAULT_SWITCH_WINDOW`.
+
+## Temuan yang ditunda (status N7.7.6)
+
+| ID | Lokasi | Ringkasan | Status |
+|---|---|---|---|
+| **F1** | `kernel/src/sync.c:149` | `mutex->acquisitions++` belum memakai saturating counter, sehingga counter diagnostik dapat overflow. S20 hanya membuktikan saturasi pada jalur `wos_mutex_lock()`, **bukan** `wos_mutex_try_lock()` | **Deferred** — menunggu patch terpisah; bukan blocker teknis penutupan |
+| **G1** | `tests/test_integration.c` (X02) | urutan pesan per produsen tidak diassert FIFO (hanya keanggotaan + duplikat) | Terbuka |
+| **G2** | X02 | `posts`/`waits` absolut tidak diassert; konservasi diuji lewat persamaan + `count` akhir | Terbuka |
+| **G3** | X02 | partisipasi konsumen (4/4) ditegakkan driver, bukan assertion langsung | Terbuka |
 
 ## Deviasi dan batasan yang perlu diketahui
 
