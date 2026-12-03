@@ -1309,6 +1309,7 @@ task_selftest_boot_addr  = 0xffffffff800b7d00   (stack kernel)
 |---|---|
 | V01 tidak ada interrupt di tengah switch | `task_switch_guard` dinaikkan setelah `cli` dan diturunkan sebelum `sti`; ISR membacanya. Boot normal: `task_switch_violations = 0` untuk 28 switch (4 self-test + 24 demo scheduler) |
 | detektor V01 benar-benar bekerja | build `-DWOS_FAULT_SWITCH_WINDOW` sengaja membuka jendela IF=1 → `violations > 0` |
+| cakupan observer V01 | **timer-only by design**: jendela switch berjalan dengan IF=0, jadi hanya interrupt yang (keliru) diizinkan masuk yang dapat melihat guard; timer 100 Hz adalah pengamat dengan laju tertinggi. IRQ1 tidak menambah kemampuan deteksi dan tidak dipasangi observer |
 | V02 interrupt aktif setelah switch | `task_selftest_task_if = 1`, `task_selftest_boot_if = 1` |
 | V03 alignment di pintu trampoline | `task_switch_trampoline_rsp = 0x…28` (%16 == 8) |
 | V04 alignment saat entry memanggil C | `task_switch_entry_rsp = 0x…e8` (%16 == 8) |
@@ -2426,6 +2427,29 @@ Batas host: host tidak mengeksekusi entry task; konteks task disimulasikan
 lewat `task_dispatch()` (state RUNNING) dan jalur `kwork_run()` yang sama
 dengan kernel. QEMU tidak menambahkan demo baru — tidak ada perilaku runtime
 yang berubah pada jalur yang sah.
+
+## N7.7.6.4.3.2: observabilitas depth dispatcher
+
+Audit N7.7.6.4.3.1 mencatat satu gap observabilitas: `irq_in_interrupt_context()`
+hanya diuji di host dengan shim, belum pernah dibuktikan nonzero di dalam
+handler IRQ nyata.
+
+Perbaikan: `timer_hw.c` menyimpan flag diagnostik sticky `g_irq_ctx_seen`,
+diset di `timer_irq_handler()` bila `irq_in_interrupt_context()` benar. Flag
+dicetak sebagai `timer_irq_ctx_seen` di dump timer, **di luar**
+`#ifdef WOS_TIMER_TRACE`, sehingga dapat diassert pada boot normal.
+
+- Boot normal: `timer_irq_ctx_seen = 1` — dispatcher benar-benar menaikkan
+  depth sebelum handler dipanggil.
+- tcal (timer gagal, tidak ada IRQ timer): `timer_irq_ctx_seen = 0` — flag
+  mencerminkan IRQ nyata, bukan konstanta.
+- Tidak ada logging di ISR, tidak ada critical section tambahan, tidak ada
+  perubahan alur timer/EOI.
+
+L1 (observer pada IRQ1) **tidak diimplementasikan**: jendela switch berjalan
+dengan IF=0, sehingga IRQ1 tidak dapat melihat guard lebih baik daripada
+timer. Detektor V01 tetap dibuktikan bekerja lewat build
+`-DWOS_FAULT_SWITCH_WINDOW`.
 
 ## Deviasi dan batasan yang perlu diketahui
 

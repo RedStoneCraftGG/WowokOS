@@ -61,6 +61,8 @@ static volatile uint64_t g_ticks;
 static volatile uint64_t g_irqs;
 static volatile uint64_t g_eois;
 static volatile uint64_t g_bad_frames;
+/* Diagnostik N7.7.6.4.3.2: pernah melihat depth dispatcher != 0 di handler. */
+static volatile int g_irq_ctx_seen;
 
 /* --- N7.5f: demonstrasi produsen ISR -> work queue --- */
 
@@ -228,6 +230,11 @@ static void timer_irq_handler(const wos_regs_t *r)
     /* N7.6b.2.1 / V01: bila interrupt masuk ketika context switch belum
      * selesai, guard masih 1 dan pelanggaran tercatat. */
     task_switch_guard_observe();
+
+    /* N7.7.6.4.3.2: bukti runtime bahwa dispatcher menaikkan depth sebelum
+     * memanggil handler. Sticky selama boot; hanya diagnostik. */
+    if (irq_in_interrupt_context())
+        g_irq_ctx_seen = 1;
 
     g_ticks++;
     g_irqs++;
@@ -492,6 +499,7 @@ void timer_dump(void)
     kprintf_kv("timer_spurious", g_t.spurious);
     kprintf_kv("timer_stray", g_t.stray);
     kprintf_kv("timer_bad_frames", g_t.bad_frames);
+    kprintf_kv("timer_irq_ctx_seen", g_irq_ctx_seen ? 1 : 0);
     kprintf_kv("timer_pic_masked", (inb(0x21) == 0xFF && inb(0xA1) == 0xFF) ? 1 : 0);
     kprintf_kv("timer_ioapic_masked", ioapic_masked);
     kprintf_kv("timer_ioapic_total", ioapic_total);

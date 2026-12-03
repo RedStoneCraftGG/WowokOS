@@ -1674,7 +1674,9 @@ lengkap dan alasannya.
 ### Catatan N7.6b.2.1
 
 - `task_switch_guard` hanya satu word yang dibaca ISR timer; biayanya satu
-  load + cabang per tick.
+  load + cabang per tick. Observer ini **timer-only by design**: jendela
+  switch berjalan dengan IF=0, jadi IRQ1 tidak dapat melihat guard lebih baik
+  daripada timer. V01 dibuktikan lewat build `WOS_FAULT_SWITCH_WINDOW`.
 - Bit IF tidak dipulihkan dari context tujuan melainkan dipaksa 1 lewat `sti`
   di akhir; invariannya adalah seluruh context task berjalan dengan IF=1 dan
   switch hanya dari normal context IF=1.
@@ -2521,6 +2523,33 @@ task, tetapi jalur `kwork_run()` dan state RUNNING identik dengan kernel.
 ### Total host test
 
 25 suite, 10673 assertion, 0 gagal.
+
+## N7.7.6.4.3.2 — observabilitas depth dispatcher
+
+### Bukti runtime QEMU
+
+| Field | Boot normal | tcal | Arti |
+|---|---|---|---|
+| `timer_irq_ctx_seen` | 1 | 0 | `irq_in_interrupt_context()` benar di dalam handler timer nyata |
+
+- Flag sticky di `timer_hw.c`, diset sekali di handler bila depth != 0;
+  dicetak di luar `#ifdef WOS_TIMER_TRACE`.
+- Assertion CI: boot normal `= 1`, tcal `= 0`. tcal valid karena timer gagal
+  dikalibrasi dan tidak ada IRQ timer; flag tidak pernah diset.
+- Tidak ada perubahan pada EOI, alur timer, scheduler, atau context switch;
+  `timer_eoi_matches = 1`, `timer_spurious = 0`, `timer_stray = 0`,
+  `timer_bad_frames = 0` tetap berlaku.
+
+### L1 — timer-only observer
+
+`task_switch_guard_observe()` tetap hanya dipanggil dari handler timer.
+Jendela `cli … sti` di `task_switch`/`task_switch_blocked` menjaga IF=0,
+sehingga IRQ1 tidak menambah kemampuan deteksi. Build fault-injection V01
+(`WOS_FAULT_SWITCH_WINDOW`) tetap menjadi bukti bahwa observer mampu
+mendeteksi interrupt di tengah switch.
+
+**Batas bukti:** host tidak menjalankan interrupt; field ini hanya dapat
+dibuktikan di QEMU. Tidak ada test host baru untuk L2.
 
 ## Keterbatasan yang diketahui (status N1–N7.7.6)
 
