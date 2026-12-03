@@ -1,0 +1,620 @@
+/*
+ * WowokOS Next - unit test scheduler preemptive, bookkeeping (N8.2.2)
+ *
+ * Seluruh test di sini HOST test. Yang dibuktikan hanya bookkeeping:
+ * identitas current, ctx_kind, transisi dispatch yang atomik (W0), akuntansi
+ * quantum, deadline layanan bootstrap, dan keputusan task_preempt_prepare().
+ *
+ * TIDAK dibuktikan di sini: pemulihan frame interrupt, context switch
+ * assembly, pemulihan IF, atau HLT. task_switch() adalah stub no-op di host,
+ * sehingga task tetap RUNNING setelah task_dispatch() dan g_current tetap
+ * menunjuk task sampai task_test_end_run().
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wos/kwork.h"
+#include "wos/task.h"
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (cond) {                                                     \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);     \
+        }                                                               \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                  \
+    do {                                                                \
+        unsigned long long _a = (unsigned long long)(a);                \
+        unsigned long long _b = (unsigned long long)(b);                \
+        if (_a == _b) {                                                 \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s == %s (0x%llx != 0x%llx)\n",        \
+                   __FILE__, __LINE__, #a, #b, _a, _b);                 \
+        }                                                               \
+    } while (0)
+
+/* ------------------------- simulasi IF + shim ------------------------- */
+
+static int g_in_isr;
+static int g_if = 1;
+static int g_depth;
+
+static uint64_t sim_save(void)
+{
+    uint64_t flags = (uint64_t)(g_if & 1);
+    g_if = 0;
+    g_depth++;
+    return flags;
+}
+
+static void sim_restore(uint64_t flags)
+{
+    if (g_depth > 0)
+        g_depth--;
+    g_if = (int)(flags & 1u);
+}
+
+uint64_t task_test_irq_save(void) { return sim_save(); }
+void task_test_irq_restore(uint64_t flags) { sim_restore(flags); }
+int task_test_in_interrupt(void) { return g_in_isr; }
+int task_test_if_enabled(void) { return g_if; }
+
+uint64_t kwork_test_irq_save(void) { return sim_save(); }
+void kwork_test_irq_restore(uint64_t flags) { sim_restore(flags); }
+int kwork_test_in_interrupt(void) { return g_in_isr; }
+int kwork_test_if_enabled(void) { return g_if; }
+
+/* ---------------------------- allocator ------------------------------ */
+
+#define ARENA_SIZE (1024u * 1024u)
+static uint8_t g_arena[ARENA_SIZE] __attribute__((aligned(16)));
+static size_t g_used;
+static uint32_t g_live;
+
+void *task_test_alloc(uint64_t size)
+{
+    uint64_t rounded = (size + 15u) & ~(uint64_t)15u;
+    if (g_used + rounded + 16u > ARENA_SIZE)
+        return 0;
+    uint8_t *p = &g_arena[g_used];
+    g_used += (size_t)(rounded + 16u);
+    *(uint64_t *)(void *)p = rounded;
+    g_live++;
+    return p + 16;
+}
+
+void task_test_free(void *ptr)
+{
+    (void)ptr;
+    if (g_live > 0)
+        g_live--;
+}
+
+/* ------------------------------ fixtures ----------------------------- */
+
+static void entry_noop(void *ctx)
+{
+    (void)ctx;
+}
+
+static void env_reset(void)
+{
+    g_in_isr = 0;
+    g_if = 1;
+    g_depth = 0;
+    g_used = 0;
+    g_live = 0;
+
+    task_test_reset();
+    task_test_set_block_stub(1);
+    kwork_test_reset();
+    (void)task_init();
+    (void)kwork_init();
+}
+
+static wos_task_id_t make_task(const char *name)
+{
+    return task_create(name, entry_noop, 0, WOS_TASK_STACK_MIN);
+}
+
+static void end_task(wos_task_id_t id)
+{
+    task_test_end_run();
+    if (id != 0) {
+        (void)task_test_mark_terminated(id);
+        (void)task_reap();
+    }
+}
+
+/* prepare() wajib dipanggil dengan IF=0. */
+static int prepare(wos_preempt_plan_t *pl)
+{
+    int saved = g_if;
+    g_if = 0;
+    int r = task_preempt_prepare(pl);
+    g_if = saved;
+    return r;
+}
+
+/* ------------------------------- tests -------------------------------- */
+
+static void test_current_identity(void)
+{
+    printf("[P01 identitas current]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0);
+    CHECK(b != 0);
+    CHECK_EQ(task_test_current_raw(), 0);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_test_current_raw(), a);
+    CHECK_EQ(task_current_id(), a);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_RUNNING);
+
+    /* Dispatch kedua ditolak: satu task pada satu waktu. */
+    CHECK_EQ(task_dispatch(), 0);
+    CHECK_EQ(task_test_queue_count(), 1);
+
+    end_task(a);
+    CHECK_EQ(task_test_current_raw(), 0);
+}
+
+static void test_dispatch_atomic_bookkeeping(void)
+{
+    printf("[P02 dispatch atomik + W0]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    CHECK_EQ(task_dispatch(), 1);
+    /* Postcondition W0: identitas sudah terpasang saat dispatch kembali. */
+    CHECK_EQ(task_test_current_raw(), a);
+    CHECK_EQ(task_test_quantum_left(), WOS_PREEMPT_QUANTUM_TICKS);
+
+    /* task_run_once menolak saat sudah ada current. */
+    CHECK_EQ(task_run_once(b), 0);
+    CHECK_EQ(task_test_current_raw(), a);
+
+    end_task(a);
+    CHECK_EQ(task_test_current_raw(), 0);
+}
+
+static void test_ctx_kind(void)
+{
+    printf("[P03 ctx_kind]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    wos_task_info_t info;
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.ctx_kind, WOS_CTX_COOP);
+    CHECK_EQ(task_get_info(b, &info), 1);
+    CHECK_EQ(info.ctx_kind, WOS_CTX_COOP);
+
+    /* Block menandai COOP secara eksplisit. */
+    wos_waitq_t wq;
+    memset(&wq, 0, sizeof(wq)); /* magic 0 = queue segar */
+    CHECK_EQ(wos_waitq_init(&wq), 1);
+    CHECK_EQ(task_dispatch(), 1); /* a RUNNING */
+    CHECK_EQ(task_block_on(&wq), 1);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_BLOCKED);
+    CHECK_EQ(info.ctx_kind, WOS_CTX_COOP);
+
+    task_test_end_run();
+    task_test_mark_terminated(a);
+    task_test_mark_terminated(b);
+    task_reap();
+
+    /* Yield juga menandai COOP. */
+    env_reset();
+    a = make_task("a2");
+    b = make_task("b2");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_yield(), 1);
+    CHECK_EQ(task_get_info(a, &info), 1);
+    CHECK_EQ(info.state, WOS_TASK_READY);
+    CHECK_EQ(info.ctx_kind, WOS_CTX_COOP);
+
+    end_task(a);
+    task_test_mark_terminated(b);
+    task_reap();
+}
+
+static void test_quantum_and_round_robin(void)
+{
+    printf("[P04 quantum habis + FIFO task-to-task]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    wos_task_id_t c = make_task("c");
+    CHECK(a != 0 && b != 0 && c != 0);
+
+    CHECK_EQ(task_dispatch(), 1); /* a RUNNING, queue [b, c] */
+    CHECK_EQ(task_test_quantum_left(), 1);
+
+    task_tick();
+    CHECK_EQ(task_test_quantum_left(), 0);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+
+    /* b diambil dari head; a masuk tail. */
+    CHECK_EQ(task_test_current_raw(), b);
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK_EQ(pl.to_frame, 0);
+    CHECK(pl.to_ctx != 0);
+    CHECK(pl.save_frame != 0);
+    CHECK_EQ(task_test_quantum_left(), WOS_PREEMPT_QUANTUM_TICKS);
+
+    CHECK_EQ(task_test_queue_count(), 2);
+    CHECK_EQ(task_test_queue_pop(), c);
+    CHECK_EQ(task_test_queue_pop(), a);
+    CHECK_EQ(task_test_queue_pop(), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_decisions, 1);
+    CHECK_EQ(st.service_decisions, 0);
+    CHECK_EQ(st.irq_frame_resumes, 0);
+}
+
+static void test_no_alternative(void)
+{
+    printf("[P05 tanpa READY lain]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    task_tick();
+    CHECK_EQ(task_test_quantum_left(), 0);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 0);
+
+    CHECK_EQ(task_test_current_raw(), a);
+    CHECK_EQ(task_test_quantum_left(), WOS_PREEMPT_QUANTUM_TICKS);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_skipped_no_ready, 1);
+    CHECK_EQ(st.preempt_decisions, 0);
+
+    end_task(a);
+}
+
+static void test_service_deadline(void)
+{
+    printf("[P06 deadline layanan bootstrap]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1); /* queue [b] */
+
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_ticks(), WOS_BOOTSTRAP_SERVICE_TICKS);
+    CHECK_EQ(task_test_service_due(), 1);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+
+    /* Target bootstrap: kind COOP, tanpa frame IRQ. */
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK_EQ(pl.to_frame, 0);
+    CHECK(pl.to_ctx != 0);
+    CHECK_EQ(task_test_current_raw(), 0);
+
+    /* a tetap di tail; b tetap di head. FIFO tidak berubah. */
+    CHECK_EQ(task_test_queue_count(), 2);
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), a);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.service_decisions, 1);
+    CHECK_EQ(st.preempt_decisions, 0);
+    CHECK_EQ(task_test_service_ticks(), 0);
+    CHECK_EQ(task_test_service_due(), 0);
+}
+
+static void test_service_saturation(void)
+{
+    printf("[P07 saturasi counter layanan]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    for (uint32_t i = 0; i < 1000u; i++)
+        task_tick();
+
+    /* Saturasi: berhenti di ambang, tidak pernah wrap. */
+    CHECK_EQ(task_test_service_ticks(), WOS_BOOTSTRAP_SERVICE_TICKS);
+    CHECK_EQ(task_test_service_due(), 1);
+
+    end_task(a);
+}
+
+static void test_service_sticky_while_disabled(void)
+{
+    printf("[P08 due sticky saat preemption dimatikan]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_due(), 1);
+
+    task_test_set_preempt_disable(1);
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 0);
+    CHECK_EQ(task_test_service_due(), 1); /* tidak dihapus */
+    CHECK_EQ(task_test_service_ticks(), WOS_BOOTSTRAP_SERVICE_TICKS);
+    CHECK_EQ(task_test_current_raw(), a);
+
+    task_test_set_preempt_disable(0);
+    CHECK_EQ(prepare(&pl), 1);
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK_EQ(task_test_current_raw(), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.service_decisions, 1);
+}
+
+static void test_service_fifo_three(void)
+{
+    printf("[P09 FIFO lintas layanan (3 task)]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    wos_task_id_t c = make_task("c");
+    CHECK(a != 0 && b != 0 && c != 0);
+
+    CHECK_EQ(task_dispatch(), 1); /* queue [b, c] */
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+
+    /* a masuk tail: urutan tetap b, c, a. */
+    CHECK_EQ(task_test_queue_pop(), b);
+    CHECK_EQ(task_test_queue_pop(), c);
+    CHECK_EQ(task_test_queue_pop(), a);
+}
+
+static void test_invalid_current_state(void)
+{
+    printf("[P10 state current tidak sah]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    /* g_current menunjuk task yang sudah TERMINATED. */
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_bad_state, 1);
+    CHECK_EQ(st.preempt_decisions, 0);
+
+    end_task(a);
+}
+
+static void test_bootstrap_skip(void)
+{
+    printf("[P11 bootstrap tidak dapat di-preempt]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_test_current_raw(), 0);
+
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_due(), 1);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_skipped_bootstrap, 1);
+    /* Bootstrap sedang berjalan: deadline dianggap terlayani. */
+    CHECK_EQ(task_test_service_ticks(), 0);
+    CHECK_EQ(task_test_service_due(), 0);
+}
+
+static void test_if_required(void)
+{
+    printf("[P12 prepare menolak IF=1]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    g_if = 1;
+    CHECK_EQ(task_preempt_prepare(&pl), 0);
+    CHECK_EQ(task_test_current_raw(), a);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_bad_context, 1);
+
+    end_task(a);
+}
+
+static void test_run_once_guards(void)
+{
+    printf("[P13 guard task_run_once]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    /* IF=0 ditolak. */
+    g_if = 0;
+    CHECK_EQ(task_run_once(a), 0);
+    g_if = 1;
+
+    /* IF=1 tetapi sudah ada current: ditolak. */
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_run_once(b), 0);
+    CHECK_EQ(task_test_current_raw(), a);
+
+    end_task(a);
+}
+
+static void test_irq_target_plan(void)
+{
+    printf("[P14 plan menuju target IRQ]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    /* Simulasikan b sebagai task hasil preemption (context IRQ). */
+    CHECK_EQ(task_test_set_ctx_kind(b, WOS_CTX_IRQ), 1);
+
+    task_tick();
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+
+    CHECK_EQ(pl.kind, WOS_CTX_IRQ);
+    CHECK_EQ(pl.to_ctx, 0);
+    CHECK_EQ(pl.to_frame, 0); /* irq_rsp belum diisi pada N8.2.2 */
+    CHECK_EQ(task_test_current_raw(), b);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.irq_frame_resumes, 1);
+    CHECK_EQ(st.preempt_decisions, 1);
+}
+
+static void test_service_reset_on_dispatch(void)
+{
+    printf("[P15 dispatch mereset akuntansi layanan]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_due(), 1);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_test_service_ticks(), 0);
+    CHECK_EQ(task_test_service_due(), 0);
+    CHECK_EQ(task_test_quantum_left(), WOS_PREEMPT_QUANTUM_TICKS);
+
+    end_task(a);
+}
+
+static void test_existing_lifecycle_still_ok(void)
+{
+    printf("[P16 regresi lifecycle ringkas]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    CHECK_EQ(task_dispatch(), 1);
+    end_task(a);
+    CHECK_EQ(task_test_current_raw(), 0);
+
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_current_id(), b);
+    end_task(b);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0);
+    CHECK_EQ(st.queued, 0);
+    CHECK_EQ(st.stack_bytes, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(task_waitq_corruption(), 0);
+    CHECK_EQ(g_live, 0);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    printf("== unit test host: scheduler preemptive (bookkeeping) ==\n");
+
+    test_current_identity();
+    test_dispatch_atomic_bookkeeping();
+    test_ctx_kind();
+    test_quantum_and_round_robin();
+    test_no_alternative();
+    test_service_deadline();
+    test_service_saturation();
+    test_service_sticky_while_disabled();
+    test_service_fifo_three();
+    test_invalid_current_state();
+    test_bootstrap_skip();
+    test_if_required();
+    test_run_once_guards();
+    test_irq_target_plan();
+    test_service_reset_on_dispatch();
+    test_existing_lifecycle_still_ok();
+
+    printf("%d lulus, %d gagal\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

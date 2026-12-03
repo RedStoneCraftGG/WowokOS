@@ -246,6 +246,10 @@ static void timer_irq_handler(const wos_regs_t *r)
     g_eois++;
     irqres_count_eoi(g_res);
 
+    /* N8.2.2: akuntansi quantum + deadline layanan bootstrap. Hanya counter
+     * dan flag; tidak mengubah state task, ready queue, atau context switch. */
+    task_tick();
+
     /*
      * N7.5f: demonstrasi produsen ISR. Satu pekerjaan, satu kali, pada tick
      * tetap. Tidak ada log maupun alokasi di sini; kwork_schedule() hanya

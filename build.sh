@@ -225,6 +225,14 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_lifecycle.exe"
 
+    echo "== unit test host (scheduler preemptive, bookkeeping) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_preempt.exe" \
+          "$ROOT/tests/test_preempt.c" \
+          "$ROOT/kernel/src/sync.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_preempt.exe"
+
     echo "== unit test host (wait queue) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \
           "$ROOT/tests/test_waitq.c" \

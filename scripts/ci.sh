@@ -156,6 +156,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-integration.log") (integrasi IPC
     || { cat "$CI/test-lifecycle.log"; fail "unit test lifecycle task gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-lifecycle.log") (lifecycle task + stress slot)"
 
+"$ROOT/build/test_preempt.exe" > "$CI/test-preempt.log" 2>&1 \
+    || { cat "$CI/test-preempt.log"; fail "unit test scheduler preemptive gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-preempt.log") (scheduler preemptive: bookkeeping)"
+
 "$ROOT/build/test_input_ipc.exe" > "$CI/test-input-ipc.log" 2>&1 \
     || { cat "$CI/test-input-ipc.log"; fail "unit test input->ipc gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-input-ipc.log") (input -> ipc)"

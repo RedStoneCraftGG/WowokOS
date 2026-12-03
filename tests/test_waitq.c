@@ -173,7 +173,7 @@ static wos_task_id_t begin_task(const char *name)
 }
 
 /* Menjalankan satu task sampai BLOCKED, lalu mengembalikan kontrol ke
- * bootstrap (g_in_task=0) seperti setelah context switch nyata. */
+ * bootstrap (g_current=0) seperti setelah context switch nyata. */
 static void block_current(wos_waitq_t *wq, int expect)
 {
     int r = task_block_on(wq);

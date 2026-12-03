@@ -40,6 +40,29 @@
 #define WOS_TASK_RFLAGS_INIT 0x202ull
 
 /*
+ * N8.2.2: parameter scheduler preemptive (belum diaktifkan).
+ *
+ * QUANTUM 1 tick: satu tick LAPIC (nominal 10 ms pada 100 Hz) per slice.
+ * SERVICE 10 tick: batas nominal antar-layanan bootstrap (100 ms), supaya
+ * shell dan work queue tetap terlayani saat ada task CPU-bound.
+ */
+#define WOS_PREEMPT_QUANTUM_TICKS 1u
+#define WOS_BOOTSTRAP_SERVICE_TICKS 10u
+
+/*
+ * Jenis context yang disimpan di TCB.
+ *
+ * COOP: context 10 field hasil `call task_switch*` (task baru atau task yang
+ *       block/yield). Hanya register callee-saved + rsp/rip/rflags/rdi.
+ * IRQ : pointer frame interrupt 160 B di stack task. Belum diimplementasikan
+ *       pada N8.2.2; nilainya disiapkan agar diskriminator tidak ambigu.
+ */
+typedef enum {
+    WOS_CTX_COOP = 0,
+    WOS_CTX_IRQ = 1
+} wos_ctx_kind_t;
+
+/*
  * ID task: 0 tidak pernah valid (0 = "tidak ada task").
  * Bentuk: (generation << 8) | slot, generation 56 bit (maksimum
  * 0x00FFFFFFFFFFFFFF). Generation bertambah setiap slot dipakai ulang dan
@@ -118,6 +141,15 @@ typedef struct {
     uint64_t canary_failures;  /* canary rusak saat reclamation */
 
     uint64_t stack_bytes;      /* total byte stack yang sedang teralokasi */
+
+    /* N8.2.2: diagnostik keputusan scheduler (bukan switch yang dieksekusi). */
+    uint64_t preempt_decisions;          /* plan task-to-task dihasilkan */
+    uint64_t service_decisions;          /* plan layanan bootstrap dihasilkan */
+    uint64_t preempt_skipped_no_ready;   /* quantum habis, tidak ada READY lain */
+    uint64_t preempt_skipped_bootstrap;  /* dipanggil saat bootstrap berjalan */
+    uint64_t preempt_bad_state;          /* current bukan RUNNING / identitas salah */
+    uint64_t preempt_bad_context;        /* dipanggil dengan IF=1 */
+    uint64_t irq_frame_resumes;          /* plan menuju target ber-context IRQ */
 } wos_task_stats_t;
 
 /* Snapshot satu task untuk diagnostik dan pengujian. */
@@ -132,6 +164,7 @@ typedef struct {
     uint64_t canary;
 
     wos_task_context_t context;
+    uint32_t ctx_kind;     /* WOS_CTX_COOP / WOS_CTX_IRQ */
 } wos_task_info_t;
 
 /* Hasil uji runtime context switch (N7.6b.2), dicetak saat boot. */
@@ -290,6 +323,44 @@ int task_dispatch(void);
 
 /* Panjang ready queue saat ini. */
 uint32_t task_ready_count(void);
+
+/*
+ * --- N8.2.2: akuntansi quantum dan keputusan preemption ---
+ *
+ * task_tick() dipanggil handler timer setiap tick (IF=0). Fungsi ini HANYA
+ * memperbarui counter dan flag: tidak mengubah state task, ready queue, atau
+ * melakukan context switch.
+ */
+void task_tick(void);
+
+/*
+ * Rencana perpindahan context yang dihasilkan task_preempt_prepare().
+ *
+ *   save_frame : alamat field irq_rsp task yang ditinggalkan; epilog IRQ
+ *                menyimpan frame pointer ke sini (dipakai N8.2.3).
+ *   to_ctx     : context kooperatif tujuan (valid bila kind == COOP).
+ *   to_frame   : frame pointer tujuan (valid bila kind == IRQ).
+ *   kind       : WOS_CTX_COOP atau WOS_CTX_IRQ.
+ */
+typedef struct {
+    uint64_t *save_frame;
+    const wos_task_context_t *to_ctx;
+    uint64_t to_frame;
+    uint32_t kind;
+} wos_preempt_plan_t;
+
+/*
+ * Menghasilkan rencana perpindahan context. INTERNAL: hanya bookkeeping.
+ *
+ * Precondition: IF=0 (dipanggil dari epilog IRQ pada N8.2.3). Fungsi ini
+ * TIDAK melakukan context switch dan tidak menyentuh assembly.
+ *
+ * Mengembalikan 1 bila plan valid dan pemanggil harus berpindah context,
+ * 0 bila tidak ada yang perlu dilakukan. Bila 1, state sudah dikomit:
+ * task saat ini menjadi READY (kecuali target bootstrap, yang juga READY),
+ * target menjadi RUNNING, dan g_current sudah diperbarui.
+ */
+int task_preempt_prepare(wos_preempt_plan_t *plan);
 
 /*
  * --- N7.7.2: wait queue dan blocking ---
@@ -514,6 +585,20 @@ void task_test_end_run(void);
 /* Akses langsung ready queue untuk pengujian FIFO (host test saja). */
 wos_task_id_t task_test_queue_pop(void);
 uint32_t task_test_queue_count(void);
+
+/* N8.2.2: identitas current mentah (g_current), tanpa simulasi scan. */
+wos_task_id_t task_test_current_raw(void);
+
+/* N8.2.2: counter/flag scheduler untuk pengujian. */
+uint32_t task_test_quantum_left(void);
+uint32_t task_test_service_ticks(void);
+int task_test_service_due(void);
+
+/* N8.2.2: menonaktifkan preemption sementara (meniru region non-preemptible). */
+void task_test_set_preempt_disable(int on);
+
+/* N8.2.2: memaksa ctx_kind sebuah task untuk menguji cabang plan. */
+int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind);
 #endif
 
 #endif /* WOS_TASK_H */

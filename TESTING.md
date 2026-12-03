@@ -2551,6 +2551,47 @@ mendeteksi interrupt di tengah switch.
 **Batas bukti:** host tidak menjalankan interrupt; field ini hanya dapat
 dibuktikan di QEMU. Tidak ada test host baru untuk L2.
 
+## N8.2.2 — fondasi scheduler preemptive (bookkeeping)
+
+### Unit test host
+
+```
+ok  148 lulus, 0 gagal (scheduler preemptive: bookkeeping)
+```
+
+| Uji | Isi |
+|---|---|
+| P01 identitas current | `g_current` terpasang saat dispatch kembali; dispatch kedua ditolak |
+| P02 dispatch atomik | postcondition W0: identitas + quantum terpasang; `task_run_once` menolak saat ada current |
+| P03 ctx_kind | task baru COOP; block dan yield tetap COOP |
+| P04 quantum + FIFO | quantum habis → target head, task berjalan masuk tail; plan COOP valid |
+| P05 tanpa READY | tidak ada switch, quantum direset, `preempt_skipped_no_ready` naik |
+| P06 deadline layanan | target bootstrap, FIFO `b, a` dipertahankan, `service_decisions` naik |
+| P07 saturasi | 1000 tick → counter berhenti di ambang, tidak wrap |
+| P08 due sticky | `g_preempt_disable` menolak tanpa menghapus `due`; setelah dilepas layanan terjadi |
+| P09 FIFO 3 task | urutan `b, c, a` setelah layanan |
+| P10 state tidak sah | current TERMINATED → `preempt_bad_state` |
+| P11 bootstrap | `g_current == 0` → ditolak, deadline dianggap terlayani |
+| P12 IF=1 | prepare menolak, `preempt_bad_context` naik |
+| P13 guard run_once | IF=0 ditolak; sudah ada current ditolak |
+| P14 target IRQ | plan `kind == IRQ`, `irq_frame_resumes` naik (frame belum diisi) |
+| P15 reset akuntansi | dispatch mereset quantum dan deadline layanan |
+| P16 regresi lifecycle | reap bersih, invariant 0, tidak ada alokasi tersisa |
+
+**Kontrol negatif** (di luar repo, `build/neg`): (A) menghapus penetapan
+`g_current` pada dispatch → **42 gagal**; (B) menonaktifkan cabang layanan
+bootstrap → **13 gagal**; (C) tidak memperbarui `g_current` ke task target
+saat preemption → **2 gagal**. Assertion baru terbukti aktif.
+
+**Batas bukti:** host tidak menjalankan interrupt atau assembly context
+switch. `task_switch()` adalah stub no-op, sehingga task tetap RUNNING setelah
+`task_dispatch()`. Preemption dari timer, frame interrupt, pemulihan IF, dan
+HLT hanya dibuktikan di QEMU pada milestone berikutnya.
+
+### Total host test
+
+26 suite, 10821 assertion, 0 gagal (preempt 148).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

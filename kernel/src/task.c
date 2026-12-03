@@ -95,6 +95,13 @@ typedef struct {
     uint8_t wq_next;    /* indeks slot + 1; 0 = akhir rantai */
 
     wos_task_context_t ctx;
+
+    /* N8.2.2: jenis context yang disimpan (COOP/IRQ) dan metadata preemption.
+     * irq_rsp hanya valid bila ctx_kind == WOS_CTX_IRQ; nilainya diisi epilog
+     * IRQ pada N8.2.3, bukan oleh task_preempt_prepare(). */
+    uint32_t ctx_kind;
+    uint32_t preempt_count;
+    uint64_t irq_rsp;
 } task_slot_t;
 
 static task_slot_t g_tasks[WOS_TASK_MAX];
@@ -108,11 +115,39 @@ static uint64_t g_stack_bytes;
 
 /* --- context switch (N7.6b.2) --- */
 static wos_task_context_t g_bootstrap_ctx; /* context permanen bootstrap */
-static int g_in_task;                      /* 1 saat menjalankan task */
+
+/*
+ * N8.2.2: identitas current. 0 = bootstrap. Ini SATU-SATUNYA sumber kebenaran
+ * di build kernel; flag lama sudah dihapus. Build host tetap memakai simulasi
+ * "slot RUNNING" di task_current_id() karena stub task_switch tidak berpindah
+ * context.
+ */
+static volatile wos_task_id_t g_current;
+
+/* N8.2.2: akuntansi scheduler. Semua counter saturasi (tidak pernah wrap). */
+static volatile uint32_t g_quantum_left;
+static volatile uint32_t g_service_ticks;
+static volatile int g_service_due;
+static volatile int g_preempt_disable;
+
+static uint64_t g_preempt_decisions;
+static uint64_t g_service_decisions;
+static uint64_t g_preempt_skipped_no_ready;
+static uint64_t g_preempt_skipped_bootstrap;
+static uint64_t g_preempt_bad_state;
+static uint64_t g_preempt_bad_context;
+static uint64_t g_irq_frame_resumes;
+
 static uint64_t g_exited;
+
 static uint64_t g_reaped;
 static uint64_t g_canary_failures;
 static uint32_t g_switches;
+/* Penambahan saturasi: counter diagnostik tidak boleh wrap. */
+static uint64_t sat_inc(uint64_t v)
+{
+    return (v == 0xFFFFFFFFFFFFFFFFull) ? v : v + 1u;
+}
 static uint32_t g_switch_violations;
 
 /*
@@ -300,6 +335,9 @@ static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *
     t->ctx.rdi = (uint64_t)(uintptr_t)context;
 
     *(uint64_t *)(uintptr_t)(t->stack_top - 8) = 0;
+
+    /* N8.2.2: task baru selalu memakai context kooperatif. */
+    t->ctx_kind = WOS_CTX_COOP;
 }
 
 int task_init(void)
@@ -322,6 +360,18 @@ int task_init(void)
     g_rejected_no_slot = 0;
     g_rejected_alloc = 0;
     g_stack_bytes = 0;
+    g_current = 0;
+    g_quantum_left = 0;
+    g_service_ticks = 0;
+    g_service_due = 0;
+    g_preempt_disable = 0;
+    g_preempt_decisions = 0;
+    g_service_decisions = 0;
+    g_preempt_skipped_no_ready = 0;
+    g_preempt_skipped_bootstrap = 0;
+    g_preempt_bad_state = 0;
+    g_preempt_bad_context = 0;
+    g_irq_frame_resumes = 0;
     g_ready = 1;
 
     TASK_RESTORE(flags);
@@ -511,11 +561,18 @@ int task_release(wos_task_id_t id)
 
 wos_task_id_t task_current_id(void)
 {
+#ifdef WOS_HOST_TEST
+    /* Host tidak berpindah context: "current" disimulasikan oleh slot RUNNING
+     * agar 109 pemanggilan task_test_end_run() dan seluruh assertion lama
+     * tetap berlaku. Di kernel, g_current adalah satu-satunya kebenaran. */
     for (int i = 0; i < WOS_TASK_MAX; i++) {
         if (g_tasks[i].state == WOS_TASK_RUNNING)
             return g_tasks[i].id;
     }
     return 0;
+#else
+    return g_current;
+#endif
 }
 
 static int slot_canary_ok(const task_slot_t *t)
@@ -586,6 +643,23 @@ int task_check_invariants(void)
     } else if (g_rq_count == 0 && g_rq_head != g_rq_tail) {
         err = 2;
     }
+
+#ifndef WOS_HOST_TEST
+    /* N8.2.2: identitas current harus konsisten dengan state. Di host,
+     * g_current adalah simulasi (task tetap RUNNING setelah dispatch) sehingga
+     * pemeriksaan ini hanya berlaku di kernel. */
+    if (err == 0 && g_current != 0) {
+        uint32_t cslot = (uint32_t)(g_current & 0xFFu);
+        if (cslot >= WOS_TASK_MAX) {
+            err = 18;
+        } else {
+            const task_slot_t *c = &g_tasks[cslot];
+            if (c->id != g_current || c->state != WOS_TASK_RUNNING ||
+                c->queued || c->wq != 0)
+                err = 18;
+        }
+    }
+#endif
 
     for (uint32_t i = 0; i < g_rq_count && err == 0; i++) {
         wos_task_id_t id = g_rq[(g_rq_head + i) % WOS_TASK_MAX];
@@ -711,6 +785,13 @@ void task_get_stats(wos_task_stats_t *out)
     out->reaped = g_reaped;
     out->canary_failures = g_canary_failures;
     out->stack_bytes = g_stack_bytes;
+    out->preempt_decisions = g_preempt_decisions;
+    out->service_decisions = g_service_decisions;
+    out->preempt_skipped_no_ready = g_preempt_skipped_no_ready;
+    out->preempt_skipped_bootstrap = g_preempt_skipped_bootstrap;
+    out->preempt_bad_state = g_preempt_bad_state;
+    out->preempt_bad_context = g_preempt_bad_context;
+    out->irq_frame_resumes = g_irq_frame_resumes;
     TASK_RESTORE(flags);
 }
 
@@ -735,6 +816,7 @@ int task_get_info(wos_task_id_t id, wos_task_info_t *out)
     out->stack_top = t->stack_top;
     out->stack_size = t->stack_size;
     out->canary = t->canary;
+    out->ctx_kind = t->ctx_kind;
     out->context = t->ctx;
 
     TASK_RESTORE(flags);
@@ -1144,7 +1226,7 @@ int task_block_on(wos_waitq_t *wq)
 {
     if (wq == 0)
         return 0;
-    if (TASK_IN_ISR() || !g_in_task || !TASK_IF_ENABLED())
+    if (TASK_IN_ISR() || g_current == 0 || !TASK_IF_ENABLED())
         return 0;
 
     uint64_t flags = TASK_SAVE();
@@ -1158,6 +1240,10 @@ int task_block_on(wos_waitq_t *wq)
         return 0; /* queue pensiun: tidak pernah tidur */
     }
 
+    t->ctx_kind = WOS_CTX_COOP;
+#ifndef WOS_HOST_TEST
+    g_current = 0; /* identitas dilepas di region IF=0 yang sama */
+#endif
     /* IF sengaja tidak dipulihkan: transisi + switch berjalan dengan
      * interrupt mati. Kontrak task_switch_blocked(): masuk IF=0. */
     task_switch_blocked(&t->ctx, &g_bootstrap_ctx);
@@ -1172,7 +1258,7 @@ int task_wait_on(wos_waitq_t *wq, int (*pred)(void *), void *arg)
 {
     if (wq == 0 || pred == 0)
         return 0;
-    if (TASK_IN_ISR() || !g_in_task || !TASK_IF_ENABLED())
+    if (TASK_IN_ISR() || g_current == 0 || !TASK_IF_ENABLED())
         return 0;
 
     for (;;) {
@@ -1190,6 +1276,10 @@ int task_wait_on(wos_waitq_t *wq, int (*pred)(void *), void *arg)
             TASK_RESTORE(flags);
             return 0;
         }
+        t->ctx_kind = WOS_CTX_COOP;
+#ifndef WOS_HOST_TEST
+        g_current = 0; /* identitas dilepas di region IF=0 yang sama */
+#endif
         task_switch_blocked(&t->ctx, &g_bootstrap_ctx);
 #ifdef WOS_HOST_TEST
         TASK_RESTORE(flags); /* stub host: pulihkan simulasi IF */
@@ -1274,7 +1364,7 @@ void task_input_push(const wos_task_input_t *ev)
 int task_poll_input(wos_task_input_t *out)
 {
     /* Bukan ISR, bukan bootstrap, bukan callback work queue: hanya task. */
-    if (out == 0 || TASK_IN_ISR() || !g_in_task)
+    if (out == 0 || TASK_IN_ISR() || g_current == 0)
         return 0;
 
     uint64_t flags = TASK_SAVE();
@@ -1319,7 +1409,7 @@ int task_yield(void)
     /* Context switch hanya dari normal context dengan IF=1. */
     if (TASK_IN_ISR() || !TASK_IF_ENABLED())
         return 0;
-    if (!g_in_task)
+    if (g_current == 0)
         return 0;
 
     wos_task_id_t id = task_current_id();
@@ -1348,14 +1438,59 @@ int task_yield(void)
         return 0;
     }
     g_yields++;
-    TASK_RESTORE(flags);
+    t->ctx_kind = WOS_CTX_COOP;
 
 #ifndef WOS_HOST_TEST
-    /* Kembali ke bootstrap; bootstrap yang memilih task berikutnya. */
+    /* N8.2.2: state READY dan g_current=0 adalah satu region atomik dengan
+     * switch. IF tetap 0 sampai ekor task_switch menyalakannya di stack
+     * bootstrap. */
+    g_current = 0;
     g_switches++;
     task_switch(&t->ctx, &g_bootstrap_ctx);
-    /* Dijadwalkan lagi: lanjut tepat setelah task_yield(). */
+    /* Resume: g_current sudah diset oleh pemilih; IF=1 dari ekor switch. */
+#else
+    TASK_RESTORE(flags);
 #endif
+    return 1;
+}
+
+/*
+ * N8.2.2: menjalankan task yang SUDAH RUNNING, di dalam critical section yang
+ * sama dengan pemilihan task (W0 dihapus).
+ *
+ * Precondition (dijamin pemanggil, IF=0):
+ *   t != 0, t->state == WOS_TASK_RUNNING, t->queued == 0,
+ *   g_current == t->id, flags == TASK_SAVE() dari CS yang sama.
+ *
+ * Kernel kembali hanya setelah task meninggalkan CPU (block/exit); host
+ * kembali segera karena stub task_switch tidak berpindah context.
+ * Memulihkan IF tepat satu kali, setelah kontrol aman di bootstrap.
+ */
+static int task_start_locked(task_slot_t *t, uint64_t flags)
+{
+#ifndef WOS_HOST_TEST
+    if (TASK_IF_ENABLED())
+        kpanic("task_start_locked dengan IF=1");
+    if (t->ctx_kind != WOS_CTX_COOP)
+        kpanic("task_start_locked: ctx_kind IRQ belum didukung N8.2.2");
+
+    g_switches++;
+    task_switch(&g_bootstrap_ctx, &t->ctx);
+
+    /* Kontrol kembali di bootstrap: task sudah meninggalkan CPU. */
+    if (g_current != 0)
+        kpanic("task_start_locked: g_current tidak dibersihkan task");
+    if (t->state == WOS_TASK_RUNNING)
+        kpanic("task_start_locked: task masih RUNNING setelah switch");
+#else
+    /* Host: stub no-op. Task tetap RUNNING dan g_current tetap id sampai
+     * task_test_end_run(), sama seperti perilaku lama. */
+    task_switch(&g_bootstrap_ctx, &t->ctx);
+#endif
+
+    g_service_ticks = 0;
+    g_service_due = 0;
+    TASK_RESTORE(flags);
     return 1;
 }
 
@@ -1363,30 +1498,151 @@ int task_dispatch(void)
 {
     if (TASK_IN_ISR() || !TASK_IF_ENABLED())
         return 0;
-    if (g_in_task)
+    if (g_current != 0)
         return 0; /* dispatch hanya dari bootstrap */
     /* Callback work queue bukan bootstrap: menolak di sini berarti tidak ada
      * dequeue, tidak ada perubahan state, dan tidak ada context switch. */
     if (kwork_in_callback())
         return 0;
 
+    /* Satu critical section: pilih, tandai RUNNING, set identitas, lalu
+     * switch. Tidak ada TASK_RESTORE di antaranya (menutup W0). */
     uint64_t flags = TASK_SAVE();
     wos_task_id_t id = rq_pop();
-    TASK_RESTORE(flags);
-    if (id == 0)
+    if (id == 0) {
+        TASK_RESTORE(flags);
         return 0; /* tidak ada task READY: kontrol tetap di bootstrap */
+    }
 
-    int ran = task_run_once(id);
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0) {
+        /* rq_pop() hanya mengembalikan slot valid; jaga agar tidak ada task
+         * RUNNING yatim bila invariant dilanggar. */
+        TASK_RESTORE(flags);
+        return 0;
+    }
+
+    g_current = id;
+    g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+    t->preempt_count = 0;
+
+    int ran = task_start_locked(t, flags);
 
     /* Task berakhir: reap sekarang, masih di bootstrap context. */
     flags = TASK_SAVE();
-    task_slot_t *t = slot_by_id(id);
+    t = slot_by_id(id);
     int terminated = (t != 0 && t->state == WOS_TASK_TERMINATED) ? 1 : 0;
     TASK_RESTORE(flags);
     if (terminated)
         task_reap();
 
     return ran;
+}
+
+/* --- N8.2.2: akuntansi quantum dan keputusan preemption --- */
+
+void task_tick(void)
+{
+    /* Dipanggil handler timer (IF=0). Hanya counter/flag: tidak menyentuh
+     * state task, ready queue, atau context switch. */
+    if (g_quantum_left > 0)
+        g_quantum_left--;
+
+    /* Saturasi: counter berhenti di ambang, tidak pernah wrap. */
+    if (g_service_ticks < WOS_BOOTSTRAP_SERVICE_TICKS)
+        g_service_ticks++;
+    if (g_service_ticks >= WOS_BOOTSTRAP_SERVICE_TICKS)
+        g_service_due = 1;
+}
+
+int task_preempt_prepare(wos_preempt_plan_t *plan)
+{
+    if (plan == 0)
+        return 0;
+    /* Kontrak: hanya dari epilog IRQ, IF=0. */
+    if (TASK_IF_ENABLED()) {
+        g_preempt_bad_context = sat_inc(g_preempt_bad_context);
+        return 0;
+    }
+
+    if (g_current == 0) {
+        /* Bootstrap sedang berjalan: sudah terlayani. */
+        g_preempt_skipped_bootstrap = sat_inc(g_preempt_skipped_bootstrap);
+        g_service_ticks = 0;
+        g_service_due = 0;
+        return 0;
+    }
+
+    if (g_preempt_disable)
+        return 0; /* due tetap sticky; dicoba lagi setelah region selesai */
+
+    task_slot_t *cur = slot_by_id(g_current);
+    if (cur == 0 || cur->state != WOS_TASK_RUNNING) {
+        g_preempt_bad_state = sat_inc(g_preempt_bad_state);
+        return 0;
+    }
+
+    /* 1) Layanan bootstrap: deadline waktu, mendahului round-robin. Task yang
+     *    berjalan tetap masuk TAIL, jadi FIFO tidak berubah. */
+    if (g_service_due) {
+        cur->state = WOS_TASK_READY;
+        if (!rq_push(cur->id)) {
+            cur->state = WOS_TASK_RUNNING;
+            return 0;
+        }
+        g_current = 0;
+        plan->save_frame = &cur->irq_rsp;
+        plan->to_ctx = &g_bootstrap_ctx;
+        plan->to_frame = 0;
+        plan->kind = WOS_CTX_COOP;
+        g_service_decisions = sat_inc(g_service_decisions);
+        g_service_ticks = 0;
+        g_service_due = 0;
+        return 1;
+    }
+
+    /* 2) Round-robin: hanya ketika quantum habis. */
+    if (g_quantum_left != 0)
+        return 0;
+
+    wos_task_id_t next_id = rq_pop();
+    if (next_id == 0) {
+        g_preempt_skipped_no_ready = sat_inc(g_preempt_skipped_no_ready);
+        g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+        return 0;
+    }
+
+    task_slot_t *next = slot_by_id(next_id);
+    if (next == 0) {
+        g_preempt_bad_state = sat_inc(g_preempt_bad_state);
+        g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+        return 0;
+    }
+
+    cur->state = WOS_TASK_READY;
+    if (!rq_push(cur->id)) {
+        /* Tidak mungkin: satu entri baru saja di-pop. */
+        cur->state = WOS_TASK_RUNNING;
+        next->state = WOS_TASK_READY;
+        (void)rq_push(next_id);
+        g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+        return 0;
+    }
+
+    g_current = next_id;
+    g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+    if (next->preempt_count < 0xFFFFFFFFu)
+        next->preempt_count++;
+
+    plan->save_frame = &cur->irq_rsp;
+    plan->to_ctx = (next->ctx_kind == WOS_CTX_IRQ) ? 0 : &next->ctx;
+    plan->to_frame = (next->ctx_kind == WOS_CTX_IRQ) ? next->irq_rsp : 0;
+    plan->kind = next->ctx_kind;
+    if (next->ctx_kind == WOS_CTX_IRQ)
+        g_irq_frame_resumes = sat_inc(g_irq_frame_resumes);
+
+    g_preempt_decisions = sat_inc(g_preempt_decisions);
+    return 1;
 }
 
 #ifndef WOS_HOST_TEST
@@ -1423,8 +1679,10 @@ void task_exit(void)
 
     uint64_t flags = TASK_SAVE();
     t->state = WOS_TASK_TERMINATED;
+    t->ctx_kind = WOS_CTX_COOP;
+    g_current = 0; /* N8.2.2: identitas dilepas di region IF=0 yang sama */
     g_exited++;
-    TASK_RESTORE(flags);
+    (void)flags; /* noreturn: IF tidak pernah dipulihkan di jalur ini */
 
     /* Stack TIDAK dibebaskan di sini: CPU masih memakainya. Bootstrap yang
      * melakukan reclamation setelah perpindahan selesai. */
@@ -1439,13 +1697,14 @@ int task_run_once(wos_task_id_t id)
 {
     if (TASK_IN_ISR() || !TASK_IF_ENABLED())
         return 0;
-    if (g_in_task)
-        return 0; /* tidak ada task bersarang: scheduler belum ada */
+    if (g_current != 0)
+        return 0; /* tidak ada task bersarang */
     /* Callback work queue tidak boleh menjalankan task: tolak sebelum state
      * atau queue disentuh. */
     if (kwork_in_callback())
         return 0;
 
+    /* Satu critical section dari validasi sampai switch (menutup W0). */
     uint64_t flags = TASK_SAVE();
     task_slot_t *t = slot_by_id(id);
     if (t == 0 ||
@@ -1454,38 +1713,32 @@ int task_run_once(wos_task_id_t id)
         return 0;
     }
     /* rq_pop() sudah menandai RUNNING; jalur langsung (self-test) menandai di
-     * sini. Task yang sudah RUNNING tidak dijalankan dua kali karena
-     * g_in_task menjaga satu eksekusi pada satu waktu.
-     *
-     * Task yang dijalankan TIDAK boleh tertinggal di ready queue: jalur
-     * langsung (tanpa rq_pop) harus melepasnya di sini, kalau tidak task akan
-     * berstatus RUNNING sekaligus antre dan task_yield() akan ditolak karena
-     * dianggap duplikat. */
+     * sini. Task yang dijalankan tidak boleh tertinggal di ready queue. */
     if (t->queued) {
         rq_remove(id);
         t->queued = 0;
     }
     t->state = WOS_TASK_RUNNING;
-    g_in_task = 1;
-    TASK_RESTORE(flags);
+    g_current = id;
+    g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+    t->preempt_count = 0;
 
 #ifdef WOS_FAULT_SWITCH_WINDOW
     /* Uji detektor V01: buka jendela dengan IF=1 di tengah jalur switch.
-     * Interrupt timer harus melihat task_switch_guard dan menaikkan
-     * penghitung pelanggaran. Hanya ada di build fault injection. */
+     * Preemption diblokir selama jendela supaya task yang sudah RUNNING tidak
+     * di-preempt dari stack bootstrap (H2). */
+    g_preempt_disable++;
     task_switch_guard = 1;
     uint64_t t0 = timer_ticks();
+    __asm__ volatile("sti");
     while (timer_ticks() == t0)
         __asm__ volatile("pause");
+    __asm__ volatile("cli");
     task_switch_guard = 0;
+    g_preempt_disable--;
 #endif
 
-    g_switches++;
-    task_switch(&g_bootstrap_ctx, &t->ctx);
-
-    /* Kembali ke sini setelah task memanggil task_exit(). */
-    g_in_task = 0;
-    return 1;
+    return task_start_locked(t, flags);
 }
 
 /* --- uji runtime: task benar-benar berjalan di stack sendiri --- */
@@ -1775,7 +2028,7 @@ int task_run_once(wos_task_id_t id)
 {
     if (TASK_IN_ISR() || !TASK_IF_ENABLED())
         return 0;
-    if (g_in_task)
+    if (g_current != 0)
         return 0;
     if (kwork_in_callback())
         return 0;
@@ -1793,9 +2046,10 @@ int task_run_once(wos_task_id_t id)
         t->queued = 0;
     }
     t->state = WOS_TASK_RUNNING;
-    g_in_task = 1;
-    TASK_RESTORE(flags);
-    return 1;
+    g_current = id;
+    g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+    t->preempt_count = 0;
+    return task_start_locked(t, flags);
 }
 
 /* Mendekatkan generation sebuah slot ke batas atas tanpa iterasi miliaran
@@ -1824,14 +2078,15 @@ int task_test_begin_run(wos_task_id_t id)
         t->queued = 0;
     }
     t->state = WOS_TASK_RUNNING;
-    g_in_task = 1;
+    g_current = id;
+    g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
     TASK_RESTORE(flags);
     return 1;
 }
 
 void task_test_end_run(void)
 {
-    g_in_task = 0;
+    g_current = 0;
 }
 
 wos_task_id_t task_test_queue_pop(void)
@@ -1856,6 +2111,40 @@ int task_test_mark_terminated(wos_task_id_t id)
     return 1;
 }
 
+wos_task_id_t task_test_current_raw(void)
+{
+    return g_current;
+}
+
+uint32_t task_test_quantum_left(void)
+{
+    return g_quantum_left;
+}
+
+uint32_t task_test_service_ticks(void)
+{
+    return g_service_ticks;
+}
+
+int task_test_service_due(void)
+{
+    return g_service_due;
+}
+
+void task_test_set_preempt_disable(int on)
+{
+    g_preempt_disable = on ? 1 : 0;
+}
+
+int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind)
+{
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || kind > WOS_CTX_IRQ)
+        return 0;
+    t->ctx_kind = kind;
+    return 1;
+}
+
 void task_test_reset(void)
 {
     memset(g_tasks, 0, sizeof(g_tasks));
@@ -1872,7 +2161,18 @@ void task_test_reset(void)
     g_canary_failures = 0;
     g_switches = 0;
     g_switch_violations = 0;
-    g_in_task = 0;
+    g_current = 0;
+    g_quantum_left = 0;
+    g_service_ticks = 0;
+    g_service_due = 0;
+    g_preempt_disable = 0;
+    g_preempt_decisions = 0;
+    g_service_decisions = 0;
+    g_preempt_skipped_no_ready = 0;
+    g_preempt_skipped_bootstrap = 0;
+    g_preempt_bad_state = 0;
+    g_preempt_bad_context = 0;
+    g_irq_frame_resumes = 0;
     g_inq_head = 0;
     g_inq_tail = 0;
     g_inq_count = 0;

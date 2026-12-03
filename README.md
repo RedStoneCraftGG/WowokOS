@@ -2453,6 +2453,35 @@ dengan IF=0, sehingga IRQ1 tidak dapat melihat guard lebih baik daripada
 timer. Detektor V01 tetap dibuktikan bekerja lewat build
 `-DWOS_FAULT_SWITCH_WINDOW`.
 
+## N8.2.2: fondasi scheduler preemptive (bookkeeping)
+
+Milestone ini **belum mengaktifkan** preemption dari timer. Yang ditambahkan
+hanya identitas current, metadata jenis context, akuntansi quantum, deadline
+layanan bootstrap, dan keputusan preemption. `task_switch.S`, `irq_stubs.S`,
+`isr.S`, dan epilog IRQ tidak berubah; `task_preempt_prepare()` belum
+dipanggil dari mana pun di jalur runtime.
+
+- `g_current` menjadi satu-satunya identitas task di build kernel; flag lama
+  dihapus. Build host tetap memakai simulasi slot `RUNNING` agar seluruh test
+  lama berlaku.
+- TCB menyimpan `ctx_kind` (`WOS_CTX_COOP`/`WOS_CTX_IRQ`), `preempt_count`,
+  dan `irq_rsp`. Task baru selalu COOP; yield/block/exit menandai COOP.
+- `task_start_locked()` menutup jendela W0: pemilihan task, READY→RUNNING,
+  dan `g_current` berada dalam satu critical section yang berakhir tepat di
+  instruksi switch. Tidak ada pemulihan IF di antaranya.
+- Quantum 1 tick; deadline layanan bootstrap 10 tick (nominal 100 ms).
+  Counter layanan saturasi dan flag `due` tetap sticky selama preemption
+  dimatikan.
+- `task_preempt_prepare()` menghasilkan rencana lengkap (target task atau
+  bootstrap), menjaga FIFO (task yang berjalan masuk tail), dan menolak
+  bootstrap, state tidak sah, serta pemanggilan dengan IF=1.
+
+Batas bukti: test host hanya membuktikan bookkeeping dan keputusan. Context
+switch assembly, frame interrupt, pemulihan IF, dan HLT tetap hanya dapat
+dibuktikan di QEMU pada milestone berikutnya.
+
+Host: 26 suite, 10821 assertion, 0 gagal (preempt 148).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |
