@@ -567,6 +567,17 @@ grep -q "lc_queued = 0" "$NORM" || fail "ready queue tidak kosong setelah lifecy
 grep -q "lc_invariants = 0" "$NORM" || fail "invariant dilanggar setelah lifecycle"
 grep -q "lc_audit = 0" "$NORM" || fail "audit IPC melaporkan temuan setelah lifecycle"
 grep -q "lc_ok = 1" "$NORM" || fail "demo lifecycle gagal"
+
+# N8.2.3: preemption timer nyata (dua task CPU-bound tanpa yield).
+grep -q "pf_skipped = 0" "$NORM" || fail "demo preemption dilewati pada boot normal"
+grep -q "pf_iters_ok = 1" "$NORM" || fail "kedua task CPU-bound tidak membuat progres"
+grep -q "pf_preempt_ok = 1" "$NORM" || fail "tidak ada preemption timer yang dieksekusi"
+grep -q "pf_resume_ok = 1" "$NORM" || fail "tidak ada frame IRQ yang di-resume"
+grep -q "pf_service_ok = 1" "$NORM" || fail "layanan bootstrap tidak pernah kembali"
+grep -q "pf_interleave_ok = 1" "$NORM" || fail "task tidak saling bergantian (tidak interleaved)"
+grep -q "pf_clean_ok = 1" "$NORM" || fail "task hilang/duplikat/invariant rusak setelah preemption"
+grep -q "pf_used_left = 0" "$NORM" || fail "slot task tidak kembali kosong"
+grep -q "pf_ok = 1" "$NORM" || fail "demo preemption gagal"
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
@@ -749,6 +760,8 @@ grep -q "ipc_stress_skipped = 1" "$CNORM" || fail "tcal: demo stress IPC tidak d
 grep -q "ipc_stress_ok = 0" "$CNORM" || fail "tcal: demo stress IPC berjalan tanpa IF=1"
 grep -q "lc_skipped = 1" "$CNORM" || fail "tcal: demo lifecycle tidak ditandai dilewati"
 grep -q "lc_ok = 0" "$CNORM" || fail "tcal: demo lifecycle berjalan tanpa IF=1"
+grep -q "pf_skipped = 1" "$CNORM" || fail "tcal: demo preemption tidak ditandai dilewati"
+grep -q "pf_ok = 0" "$CNORM" || fail "tcal: demo preemption berjalan tanpa timer"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
 grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjadwal"
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"

@@ -1948,6 +1948,155 @@ static void dump_lifecycle(void)
     kprintf_kv("lc_ok", g_lc_ok);
 }
 
+/* ======================================================================
+ * N8.2.3: demonstrasi preemption timer (dua task CPU-bound tanpa yield)
+ * ==================================================================== */
+
+#define PF_RUN_TICKS 25u
+#define PF_LOOP_GUARD 200000u
+
+static volatile uint64_t g_pf_a_iters;
+static volatile uint64_t g_pf_b_iters;
+static volatile uint32_t g_pf_owner;
+static uint64_t g_pf_handoffs;
+static uint32_t g_pf_boot_runs;
+static uint32_t g_pf_switches;
+static uint32_t g_pf_resumes;
+static uint32_t g_pf_service;
+static uint32_t g_pf_used_left;
+static int g_pf_skipped;
+static int g_pf_ok;
+
+static void pf_spin(uint32_t who, volatile uint64_t *iters)
+{
+    uint64_t start = timer_ticks();
+    uint64_t n = 0;
+
+    /* CPU-bound: tidak pernah memanggil task_yield(). Berhenti berdasarkan
+     * waktu (tick) supaya demo selalu selesai, bahkan bila preemption rusak. */
+    while ((timer_ticks() - start) < PF_RUN_TICKS) {
+        n++;
+        *iters = n;
+        if (g_pf_owner != who) {
+            g_pf_owner = who;
+            __atomic_fetch_add(&g_pf_handoffs, 1, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static void pf_task_a(void *ctx)
+{
+    (void)ctx;
+    pf_spin(1u, &g_pf_a_iters);
+}
+
+static void pf_task_b(void *ctx)
+{
+    (void)ctx;
+    pf_spin(2u, &g_pf_b_iters);
+}
+
+/*
+ * Dijalankan dari bootstrap. Mengaktifkan preemption, membuat dua task
+ * CPU-bound, lalu melayani bootstrap (kwork) setiap kali kontrol kembali.
+ * Semua bukti berupa counter; tidak bergantung pada output task.
+ */
+static void task_demo_preempt(void)
+{
+    wos_task_stats_t s0, s1;
+
+    g_pf_a_iters = 0;
+    g_pf_b_iters = 0;
+    g_pf_owner = 0;
+    g_pf_handoffs = 0;
+    g_pf_boot_runs = 0;
+    g_pf_switches = 0;
+    g_pf_resumes = 0;
+    g_pf_service = 0;
+    g_pf_used_left = 0;
+    g_pf_ok = 0;
+
+    if (!timer_running() || !irq_interrupts_enabled() ||
+        irq_in_interrupt_context()) {
+        g_pf_skipped = 1;
+        kprintf_kv("pf_skipped", 1);
+        kprintf_kv("pf_ok", 0);
+        return;
+    }
+    g_pf_skipped = 0;
+
+    task_get_stats(&s0);
+
+    /* Demo lama berjalan dengan preemption mati; mulai di sini. */
+    task_preempt_enable();
+
+    wos_task_id_t a = task_create("pf-a", pf_task_a, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t b = task_create("pf-b", pf_task_b, 0, WOS_TASK_STACK_MIN);
+
+    if (a != 0 && b != 0) {
+        for (uint32_t i = 0; i < PF_LOOP_GUARD; i++) {
+            task_get_stats(&s1);
+            if (s1.used == 0)
+                break;
+            if (!task_dispatch()) {
+                if (task_ready_count() == 0)
+                    break;
+                continue;
+            }
+            /* Bootstrap kembali: kesempatan layanan shell/work queue. */
+            g_pf_boot_runs++;
+            (void)kwork_run(KWORK_DEFAULT_BUDGET);
+        }
+    }
+
+    task_get_stats(&s1);
+    g_pf_switches = (uint32_t)(s1.preemptions - s0.preemptions);
+    g_pf_resumes = (uint32_t)(s1.irq_frame_resumes - s0.irq_frame_resumes);
+    g_pf_service = (uint32_t)(s1.service_returns - s0.service_returns);
+    g_pf_used_left = s1.used;
+
+    int iters_ok = (g_pf_a_iters > 0 && g_pf_b_iters > 0) ? 1 : 0;
+    int preempt_ok = (g_pf_switches > 0) ? 1 : 0;
+    int resume_ok = (g_pf_resumes > 0) ? 1 : 0;
+    int service_ok = (g_pf_service > 0) ? 1 : 0;
+    int interleave_ok = (g_pf_handoffs > 1) ? 1 : 0;
+#ifdef WOS_FAULT_SWITCH_WINDOW
+    /* Build fault-injection memang menyuntikkan pelanggaran guard. */
+    int violations_ok = 1;
+#else
+    int violations_ok = (s1.switch_violations == 0) ? 1 : 0;
+#endif
+    int clean_ok = (a != 0 && b != 0 && g_pf_used_left == 0 &&
+                    s1.queued == 0 && s1.stack_bytes == 0 &&
+                    violations_ok &&
+                    task_check_invariants() == 0 &&
+                    task_waitq_corruption() == 0)
+                       ? 1
+                       : 0;
+
+    g_pf_ok = (iters_ok && preempt_ok && resume_ok && service_ok &&
+               interleave_ok && clean_ok)
+                  ? 1
+                  : 0;
+
+    kprintf_kv("pf_a_iters", g_pf_a_iters);
+    kprintf_kv("pf_b_iters", g_pf_b_iters);
+    kprintf_kv("pf_handoffs", g_pf_handoffs);
+    kprintf_kv("pf_boot_runs", g_pf_boot_runs);
+    kprintf_kv("pf_switches", g_pf_switches);
+    kprintf_kv("pf_resumes", g_pf_resumes);
+    kprintf_kv("pf_service", g_pf_service);
+    kprintf_kv("pf_used_left", g_pf_used_left);
+    kprintf_kv("pf_iters_ok", iters_ok);
+    kprintf_kv("pf_preempt_ok", preempt_ok);
+    kprintf_kv("pf_resume_ok", resume_ok);
+    kprintf_kv("pf_service_ok", service_ok);
+    kprintf_kv("pf_interleave_ok", interleave_ok);
+    kprintf_kv("pf_clean_ok", clean_ok);
+    kprintf_kv("pf_skipped", 0);
+    kprintf_kv("pf_ok", g_pf_ok);
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -2283,6 +2432,9 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.6.3: X04-A producer task_exit, consumer melanjutkan. */
     task_demo_lifecycle();
     dump_lifecycle();
+
+    /* N8.2.3: preemption timer nyata (dua task CPU-bound). */
+    task_demo_preempt();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

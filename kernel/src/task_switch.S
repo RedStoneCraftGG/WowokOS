@@ -172,6 +172,75 @@ task_switch_blocked:
     .size task_switch_blocked, .-task_switch_blocked
 
 /*
+ * void task_irq_resume(uint64_t frame_rsp);
+ *
+ * Melanjutkan task dari frame interrupt yang tersimpan di stack-nya sendiri.
+ * rdi menunjuk field r15 pada frame (lihat wos_regs_t / irq_common).
+ *
+ * KONTRAK: dipanggil dengan IF=0 dan frame sudah tervalidasi (dalam stack
+ * task, cukup ruang untuk 160 byte). Tidak ada `sti`: IF dipulihkan oleh
+ * `iretq` dari frame, sehingga interrupt pertama berjalan di context target.
+ * `task_switch_guard` dibersihkan tepat sebelum pop, jadi ISR yang (keliru)
+ * masuk setelah iretq tidak melihat guard aktif.
+ */
+    .globl task_irq_resume
+    .type task_irq_resume, @function
+task_irq_resume:
+    movq %rdi, %rsp
+    incq task_irq_resume_count(%rip)
+    movl $0, task_switch_guard(%rip)
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    addq $16, %rsp          /* vector + error */
+    iretq
+    .size task_irq_resume, .-task_irq_resume
+
+/*
+ * void task_switch_irq_from_coop(wos_task_context_t *from, uint64_t frame_rsp);
+ *
+ * COOP -> IRQ: bootstrap (atau context kooperatif lain) men-dispatch task
+ * yang sebelumnya di-preempt. Context `from` disimpan sebagai COOP biasa
+ * (rip = .Lresume) supaya bootstrap dapat dilanjutkan nanti, lalu frame IRQ
+ * target dipulihkan lewat task_irq_resume(). Tidak ada `sti` di sini.
+ */
+    .globl task_switch_irq_from_coop
+    .type task_switch_irq_from_coop, @function
+task_switch_irq_from_coop:
+    cli
+    movl $1, task_switch_guard(%rip)
+
+    movq %r15, 0(%rdi)
+    movq %r14, 8(%rdi)
+    movq %r13, 16(%rdi)
+    movq %r12, 24(%rdi)
+    movq %rbx, 32(%rdi)
+    movq %rbp, 40(%rdi)
+    movq %rsp, 48(%rdi)
+    leaq .Lresume(%rip), %rax
+    movq %rax, 56(%rdi)
+    pushfq
+    popq %rax
+    movq %rax, 64(%rdi)
+    movq $0, 72(%rdi)
+
+    movq %rsi, %rdi
+    jmp task_irq_resume
+    .size task_switch_irq_from_coop, .-task_switch_irq_from_coop
+
+/*
  * uint64_t task_probe_rsp(void);
  *
  * Mengembalikan nilai rsp tepat di pintu masuk fungsi ini. Dipanggil dari

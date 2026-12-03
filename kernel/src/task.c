@@ -136,7 +136,22 @@ static uint64_t g_preempt_skipped_no_ready;
 static uint64_t g_preempt_skipped_bootstrap;
 static uint64_t g_preempt_bad_state;
 static uint64_t g_preempt_bad_context;
-static uint64_t g_irq_frame_resumes;
+static uint64_t g_preemptions;
+static uint64_t g_service_returns;
+static uint64_t g_irq_resume_planned;
+static volatile int g_preempt_enabled;
+static volatile int g_service_pending;
+
+/*
+ * N8.2.3: rencana preemption untuk epilog IRQ (ABI internal dengan
+ * irq_stubs.S). Single-core dan IF=0 selama dipakai, jadi satu instance
+ * statis aman. Offset field adalah kontrak: lihat irq_stubs.S.
+ */
+wos_preempt_plan_t task_preempt_plan;
+
+/* Dinaikkan task_irq_resume() di assembly setiap frame IRQ benar-benar
+ * di-iretq. Dibaca task_get_stats(). */
+volatile uint64_t task_irq_resume_count;
 
 static uint64_t g_exited;
 
@@ -371,7 +386,12 @@ int task_init(void)
     g_preempt_skipped_bootstrap = 0;
     g_preempt_bad_state = 0;
     g_preempt_bad_context = 0;
-    g_irq_frame_resumes = 0;
+    g_preemptions = 0;
+    g_service_returns = 0;
+    g_irq_resume_planned = 0;
+    g_preempt_enabled = 0;
+    g_service_pending = 0;
+    task_irq_resume_count = 0;
     g_ready = 1;
 
     TASK_RESTORE(flags);
@@ -573,6 +593,22 @@ wos_task_id_t task_current_id(void)
 #else
     return g_current;
 #endif
+}
+
+/* N8.2.3: frame IRQ harus berada di dalam stack milik task dan menyisakan
+ * ruang untuk 160 byte frame (15 GPR + vector + error + rip/cs/rflags). */
+static int ctx_irq_valid(const task_slot_t *t)
+{
+    if (t == 0 || t->stack_alloc == 0 || t->irq_rsp == 0)
+        return 0;
+    if ((t->irq_rsp & 7u) != 0)
+        return 0;
+    uintptr_t lo = (uintptr_t)t->stack_alloc + WOS_TASK_CANARY_BYTES;
+    uintptr_t hi = (uintptr_t)t->stack_top;
+    uintptr_t f = (uintptr_t)t->irq_rsp;
+    if (f < lo)
+        return 0;
+    return (f + WOS_IRQ_FRAME_BYTES) <= hi;
 }
 
 static int slot_canary_ok(const task_slot_t *t)
@@ -791,7 +827,10 @@ void task_get_stats(wos_task_stats_t *out)
     out->preempt_skipped_bootstrap = g_preempt_skipped_bootstrap;
     out->preempt_bad_state = g_preempt_bad_state;
     out->preempt_bad_context = g_preempt_bad_context;
-    out->irq_frame_resumes = g_irq_frame_resumes;
+    out->preemptions = g_preemptions;
+    out->service_returns = g_service_returns;
+    out->irq_resume_planned = g_irq_resume_planned;
+    out->irq_frame_resumes = task_irq_resume_count;
     TASK_RESTORE(flags);
 }
 
@@ -1471,11 +1510,21 @@ static int task_start_locked(task_slot_t *t, uint64_t flags)
 #ifndef WOS_HOST_TEST
     if (TASK_IF_ENABLED())
         kpanic("task_start_locked dengan IF=1");
-    if (t->ctx_kind != WOS_CTX_COOP)
-        kpanic("task_start_locked: ctx_kind IRQ belum didukung N8.2.2");
 
     g_switches++;
-    task_switch(&g_bootstrap_ctx, &t->ctx);
+    if (t->ctx_kind == WOS_CTX_IRQ) {
+        if (!ctx_irq_valid(t))
+            kpanic("task_start_locked: frame IRQ tidak valid");
+        task_switch_irq_from_coop(&g_bootstrap_ctx, t->irq_rsp);
+    } else {
+        task_switch(&g_bootstrap_ctx, &t->ctx);
+    }
+
+    /* Bootstrap kembali: bila ini layanan, catat return yang sebenarnya. */
+    if (g_service_pending) {
+        g_service_pending = 0;
+        g_service_returns = sat_inc(g_service_returns);
+    }
 
     /* Kontrol kembali di bootstrap: task sudah meninggalkan CPU. */
     if (g_current != 0)
@@ -1564,6 +1613,9 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
         g_preempt_bad_context = sat_inc(g_preempt_bad_context);
         return 0;
     }
+    /* Preemption hanya aktif setelah demo/layanan mengizinkannya. */
+    if (!g_preempt_enabled)
+        return 0;
 
     if (g_current == 0) {
         /* Bootstrap sedang berjalan: sudah terlayani. */
@@ -1590,12 +1642,17 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
             cur->state = WOS_TASK_RUNNING;
             return 0;
         }
+        /* Frame cur akan disimpan epilog tepat setelah prepare kembali. */
+        cur->ctx_kind = WOS_CTX_IRQ;
         g_current = 0;
         plan->save_frame = &cur->irq_rsp;
         plan->to_ctx = &g_bootstrap_ctx;
         plan->to_frame = 0;
         plan->kind = WOS_CTX_COOP;
         g_service_decisions = sat_inc(g_service_decisions);
+#ifndef WOS_HOST_TEST
+        g_service_pending = 1;
+#endif
         g_service_ticks = 0;
         g_service_due = 0;
         return 1;
@@ -1619,6 +1676,15 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
         return 0;
     }
 
+    /* Validasi sebelum commit: frame IRQ target harus berada di stack-nya. */
+    if (next->ctx_kind == WOS_CTX_IRQ && !ctx_irq_valid(next)) {
+        next->state = WOS_TASK_READY;
+        (void)rq_push(next_id);
+        g_preempt_bad_state = sat_inc(g_preempt_bad_state);
+        g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
+        return 0;
+    }
+
     cur->state = WOS_TASK_READY;
     if (!rq_push(cur->id)) {
         /* Tidak mungkin: satu entri baru saja di-pop. */
@@ -1629,6 +1695,8 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
         return 0;
     }
 
+    /* Frame cur akan disimpan epilog tepat setelah prepare kembali. */
+    cur->ctx_kind = WOS_CTX_IRQ;
     g_current = next_id;
     g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
     if (next->preempt_count < 0xFFFFFFFFu)
@@ -1639,10 +1707,25 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
     plan->to_frame = (next->ctx_kind == WOS_CTX_IRQ) ? next->irq_rsp : 0;
     plan->kind = next->ctx_kind;
     if (next->ctx_kind == WOS_CTX_IRQ)
-        g_irq_frame_resumes = sat_inc(g_irq_frame_resumes);
+        g_irq_resume_planned = sat_inc(g_irq_resume_planned);
 
+    g_preemptions = sat_inc(g_preemptions);
     g_preempt_decisions = sat_inc(g_preempt_decisions);
     return 1;
+}
+
+void task_preempt_enable(void)
+{
+    uint64_t flags = TASK_SAVE();
+    g_preempt_enabled = 1;
+    g_service_ticks = 0;
+    g_service_due = 0;
+    TASK_RESTORE(flags);
+}
+
+int task_preempt_enabled(void)
+{
+    return g_preempt_enabled;
 }
 
 #ifndef WOS_HOST_TEST
@@ -2136,6 +2219,20 @@ void task_test_set_preempt_disable(int on)
     g_preempt_disable = on ? 1 : 0;
 }
 
+int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp)
+{
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0)
+        return 0;
+    t->irq_rsp = rsp;
+    return 1;
+}
+
+int task_test_irq_frame_valid(wos_task_id_t id)
+{
+    return ctx_irq_valid(slot_by_id(id));
+}
+
 int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind)
 {
     task_slot_t *t = slot_by_id(id);
@@ -2172,7 +2269,12 @@ void task_test_reset(void)
     g_preempt_skipped_bootstrap = 0;
     g_preempt_bad_state = 0;
     g_preempt_bad_context = 0;
-    g_irq_frame_resumes = 0;
+    g_preemptions = 0;
+    g_service_returns = 0;
+    g_irq_resume_planned = 0;
+    g_preempt_enabled = 0;
+    g_service_pending = 0;
+    task_irq_resume_count = 0;
     g_inq_head = 0;
     g_inq_tail = 0;
     g_inq_count = 0;

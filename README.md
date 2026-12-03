@@ -2482,6 +2482,45 @@ dibuktikan di QEMU pada milestone berikutnya.
 
 Host: 26 suite, 10821 assertion, 0 gagal (preempt 148).
 
+## N8.2.3: preemption timer nyata (frame interrupt)
+
+Preemption dari timer kini aktif. Epilog IRQ bersama memanggil
+`task_preempt_prepare()` setelah `interrupt_dispatch()` kembali (depth 0) dan
+setelah handler melakukan EOI, lalu melakukan switch di assembly. Handler C
+tidak pernah melakukan context switch.
+
+- **IRQ → IRQ**: frame task saat ini disimpan ke `irq_rsp` (dan `ctx_kind`
+  menjadi `WOS_CTX_IRQ`), lalu `task_irq_resume()` memuat frame target,
+  melewati vector/error, dan `iretq`. Tidak ada `sti`.
+- **IRQ → COOP**: 10 field kooperatif dipulihkan; `sti` baru dieksekusi
+  setelah `rsp` target valid, diikuti `jmp *rip` (STI shadow).
+- **COOP → IRQ**: `task_switch_irq_from_coop()` menyimpan context bootstrap
+  lalu melanjutkan frame task yang sebelumnya di-preempt.
+- **IRQ → bootstrap**: jalur COOP yang sama menuju `g_bootstrap_ctx`; IF baru
+  hidup setelah stack bootstrap aktif.
+- Task → bootstrap lewat yield/block/exit tidak berubah: IF=0 sampai switch.
+
+Validasi: `irq_rsp` harus berada di dalam stack task, selaras 8 byte, dan
+menyisakan 160 byte frame. Frame yang tidak valid ditolak sebelum commit
+(`preempt_bad_state`), bukan di-`iretq`.
+
+Preemption diaktifkan eksplisit lewat `task_preempt_enable()` setelah demo
+lama selesai, sehingga demo pengukuran N7.x tetap deterministik. Demo N8.2.3
+menjalankan dua task CPU-bound tanpa `task_yield()`; bootstrap dilayani tiap
+10 tick.
+
+Diagnostik dipisah: `preemptions` (switch task-to-task yang dieksekusi),
+`service_decisions` vs `service_returns`, `irq_resume_planned` vs
+`irq_frame_resumes` (dinaikkan di assembly saat frame benar-benar di-`iretq`).
+
+Bukti QEMU normal: `pf_a_iters`/`pf_b_iters` > 0, `pf_handoffs` > 1,
+`pf_switches` = 24, `pf_resumes` = 26, `pf_service` = 2, `pf_used_left` = 0,
+`pf_ok` = 1, `task_switch_violations` = 0, `task_invariants` = 0.
+TCAL: `pf_skipped` = 1. V01: `task_switch_violations` = 3 (disuntikkan),
+`pf_ok` = 1.
+
+Host: 26 suite, 10851 assertion, 0 gagal (preempt 178).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

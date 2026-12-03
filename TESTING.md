@@ -2592,6 +2592,49 @@ HLT hanya dibuktikan di QEMU pada milestone berikutnya.
 
 26 suite, 10821 assertion, 0 gagal (preempt 148).
 
+## N8.2.3 — preemption timer nyata (frame interrupt)
+
+### Unit test host
+
+```
+ok  178 lulus, 0 gagal (scheduler preemptive: bookkeeping)
+```
+
+Tambahan atas N8.2.2:
+
+| Uji | Isi |
+|---|---|
+| P14 target IRQ | `ctx_kind=IRQ` + `irq_rsp` valid → plan `kind=IRQ`, `to_frame=irq_rsp`, `irq_resume_planned=1`, `irq_frame_resumes=0` (host tidak menjalankan asm) |
+| P17 frame nol | `irq_rsp=0` → prepare menolak, rollback queue, `preempt_bad_state=1` |
+| P18 batas frame | frame harus di dalam stack, selaras 8 B, menyisakan 160 B; di bawah canary / kurang ruang / tidak selaras / nol ditolak |
+
+**Batas bukti:** host tidak menjalankan `iretq`; `irq_frame_resumes` hanya
+dapat bertambah di QEMU.
+
+### Bukti runtime QEMU (boot normal)
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `pf_a_iters` / `pf_b_iters` | > 0 | kedua task CPU-bound membuat progres |
+| `pf_handoffs` | 26 | task benar-benar saling bergantian |
+| `pf_switches` | 24 | switch task-to-task yang dieksekusi |
+| `pf_resumes` | 26 | frame IRQ yang benar-benar di-`iretq` |
+| `pf_service` | 2 | bootstrap benar-benar di-resume oleh deadline |
+| `pf_boot_runs` | 4 | iterasi bootstrap (layanan + exit) |
+| `pf_used_left` | 0 | tidak ada task tersisa |
+| `pf_ok` | 1 | seluruh pemeriksaan lulus |
+
+- `task_switch_violations = 0`, `task_invariants = 0`,
+  `timer_eoi_matches = 1`, `timer_spurious = 0`, `timer_stray = 0`.
+- TCAL: `pf_skipped = 1`, `pf_ok = 0` (timer tidak aktif).
+- V01 (`WOS_FAULT_SWITCH_WINDOW`): `task_switch_violations = 3`, `pf_ok = 1`
+  (pelanggaran memang disuntikkan; `pf_clean_ok` mengabaikannya hanya pada
+  build tersebut).
+
+### Total host test
+
+26 suite, 10851 assertion, 0 gagal (preempt 178).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

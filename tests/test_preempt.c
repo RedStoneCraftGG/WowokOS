@@ -120,6 +120,8 @@ static void env_reset(void)
     kwork_test_reset();
     (void)task_init();
     (void)kwork_init();
+    /* N8.2.3: preemption harus diaktifkan eksplisit. */
+    task_preempt_enable();
 }
 
 static wos_task_id_t make_task(const char *name)
@@ -526,8 +528,14 @@ static void test_irq_target_plan(void)
     CHECK(a != 0 && b != 0);
     CHECK_EQ(task_dispatch(), 1);
 
-    /* Simulasikan b sebagai task hasil preemption (context IRQ). */
+    /* Simulasikan b sebagai task hasil preemption: context IRQ dengan frame
+     * yang benar-benar berada di dalam stack-nya. */
+    wos_task_info_t bi;
+    CHECK_EQ(task_get_info(b, &bi), 1);
+    uint64_t frame = (uint64_t)(uintptr_t)(bi.stack_top - WOS_IRQ_FRAME_BYTES);
     CHECK_EQ(task_test_set_ctx_kind(b, WOS_CTX_IRQ), 1);
+    CHECK_EQ(task_test_set_irq_rsp(b, frame), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 1);
 
     task_tick();
     wos_preempt_plan_t pl;
@@ -536,13 +544,87 @@ static void test_irq_target_plan(void)
 
     CHECK_EQ(pl.kind, WOS_CTX_IRQ);
     CHECK_EQ(pl.to_ctx, 0);
-    CHECK_EQ(pl.to_frame, 0); /* irq_rsp belum diisi pada N8.2.2 */
+    CHECK_EQ(pl.to_frame, frame);
     CHECK_EQ(task_test_current_raw(), b);
 
     wos_task_stats_t st;
     task_get_stats(&st);
-    CHECK_EQ(st.irq_frame_resumes, 1);
+    CHECK_EQ(st.irq_resume_planned, 1);
+    /* Host tidak menjalankan assembly: belum ada frame yang benar-benar
+     * di-iretq. */
+    CHECK_EQ(st.irq_frame_resumes, 0);
     CHECK_EQ(st.preempt_decisions, 1);
+    CHECK_EQ(st.preemptions, 1);
+
+    /* Task yang ditinggalkan ditandai IRQ (frame akan disimpan epilog). */
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.ctx_kind, WOS_CTX_IRQ);
+    CHECK_EQ(ai.state, WOS_TASK_READY);
+}
+
+static void test_invalid_irq_frame(void)
+{
+    printf("[P17 frame IRQ tidak valid ditolak]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    CHECK_EQ(task_test_set_ctx_kind(b, WOS_CTX_IRQ), 1);
+    CHECK_EQ(task_test_set_irq_rsp(b, 0), 1); /* nol */
+
+    task_tick();
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 0);
+
+    /* Rollback: b tetap READY+queued, a tetap RUNNING. */
+    CHECK_EQ(task_test_current_raw(), a);
+    CHECK_EQ(task_test_queue_count(), 1);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_bad_state, 1);
+    CHECK_EQ(st.preempt_decisions, 0);
+}
+
+static void test_irq_frame_bounds(void)
+{
+    printf("[P18 batas frame IRQ]\n");
+    env_reset();
+
+    wos_task_id_t b = make_task("b");
+    CHECK(b != 0);
+
+    wos_task_info_t bi;
+    CHECK_EQ(task_get_info(b, &bi), 1);
+    uintptr_t top = (uintptr_t)bi.stack_top;
+    uintptr_t base = (uintptr_t)bi.stack_alloc;
+
+    CHECK_EQ(task_test_set_irq_rsp(b, top - WOS_IRQ_FRAME_BYTES), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 1);
+
+    /* Kurang ruang untuk frame 160 byte. */
+    CHECK_EQ(task_test_set_irq_rsp(b, top - 8), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 0);
+
+    /* Di bawah batas canary. */
+    CHECK_EQ(task_test_set_irq_rsp(b, base), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 0);
+
+    /* Tidak selaras 8 byte. */
+    CHECK_EQ(task_test_set_irq_rsp(b, top - WOS_IRQ_FRAME_BYTES + 4), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 0);
+
+    /* Nol. */
+    CHECK_EQ(task_test_set_irq_rsp(b, 0), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 0);
+
+    /* Task tanpa stack (belum pernah dibuat) tidak valid. */
+    CHECK_EQ(task_test_irq_frame_valid(0xDEADull), 0);
 }
 
 static void test_service_reset_on_dispatch(void)
@@ -612,6 +694,8 @@ int main(void)
     test_if_required();
     test_run_once_guards();
     test_irq_target_plan();
+    test_invalid_irq_frame();
+    test_irq_frame_bounds();
     test_service_reset_on_dispatch();
     test_existing_lifecycle_still_ok();
 

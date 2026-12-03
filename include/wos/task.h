@@ -62,6 +62,10 @@ typedef enum {
     WOS_CTX_IRQ = 1
 } wos_ctx_kind_t;
 
+/* Ukuran frame interrupt ring 0 pada stack task: 15 GPR (120 B) + vector +
+ * error (16 B) + rip/cs/rflags (24 B). Dipakai untuk memvalidasi irq_rsp. */
+#define WOS_IRQ_FRAME_BYTES 160u
+
 /*
  * ID task: 0 tidak pernah valid (0 = "tidak ada task").
  * Bentuk: (generation << 8) | slot, generation 56 bit (maksimum
@@ -149,7 +153,10 @@ typedef struct {
     uint64_t preempt_skipped_bootstrap;  /* dipanggil saat bootstrap berjalan */
     uint64_t preempt_bad_state;          /* current bukan RUNNING / identitas salah */
     uint64_t preempt_bad_context;        /* dipanggil dengan IF=1 */
-    uint64_t irq_frame_resumes;          /* plan menuju target ber-context IRQ */
+    uint64_t preemptions;                /* switch task-to-task yang dieksekusi */
+    uint64_t service_returns;            /* bootstrap benar-benar di-resume layanan */
+    uint64_t irq_resume_planned;         /* plan memilih target ber-context IRQ */
+    uint64_t irq_frame_resumes;          /* frame IRQ benar-benar di-iretq (asm) */
 } wos_task_stats_t;
 
 /* Snapshot satu task untuk diagnostik dan pengujian. */
@@ -281,6 +288,21 @@ void task_switch_blocked(wos_task_context_t *from,
                          const wos_task_context_t *to);
 
 /*
+ * N8.2.3: primitif context switch berbasis frame interrupt.
+ *
+ * task_irq_resume(): melanjutkan frame yang sudah tersimpan di stack task.
+ *   rdi = frame_rsp (menunjuk field r15). Tidak kembali; IF dipulihkan iretq.
+ *
+ * task_switch_irq_from_coop(): menyimpan `from` sebagai context kooperatif
+ *   lalu melanjutkan frame IRQ target. Dipakai bootstrap saat men-dispatch
+ *   task yang sebelumnya di-preempt.
+ *
+ * Keduanya INTERNAL: pemanggil wajib IF=0 dan frame sudah tervalidasi.
+ */
+void task_irq_resume(uint64_t frame_rsp) __attribute__((noreturn));
+void task_switch_irq_from_coop(wos_task_context_t *from, uint64_t frame_rsp);
+
+/*
  * Demo/diagnostik N7.7.2: minta handler timer membangunkan `id` pada tick
  * berikutnya, untuk membuktikan wake dari ISR tanpa context switch di ISR.
  * `tick` 0 berarti tick berikutnya. Tidak dipakai jalur produksi.
@@ -361,6 +383,15 @@ typedef struct {
  * target menjadi RUNNING, dan g_current sudah diperbarui.
  */
 int task_preempt_prepare(wos_preempt_plan_t *plan);
+
+/*
+ * N8.2.3: mengaktifkan preemption timer. Sebelum dipanggil, timer tetap
+ * menghitung quantum/deadline tetapi epilog tidak pernah berpindah context.
+ * Demo lama berjalan dengan preemption mati agar determinisme pengukurannya
+ * tidak berubah.
+ */
+void task_preempt_enable(void);
+int task_preempt_enabled(void);
 
 /*
  * --- N7.7.2: wait queue dan blocking ---
@@ -599,6 +630,10 @@ void task_test_set_preempt_disable(int on);
 
 /* N8.2.2: memaksa ctx_kind sebuah task untuk menguji cabang plan. */
 int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind);
+
+/* N8.2.3: menyetel/memeriksa frame IRQ tersimpan (host test). */
+int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp);
+int task_test_irq_frame_valid(wos_task_id_t id);
 #endif
 
 #endif /* WOS_TASK_H */
