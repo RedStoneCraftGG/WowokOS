@@ -2509,9 +2509,11 @@ lama selesai, sehingga demo pengukuran N7.x tetap deterministik. Demo N8.2.3
 menjalankan dua task CPU-bound tanpa `task_yield()`; bootstrap dilayani tiap
 10 tick.
 
-Diagnostik dipisah: `preemptions` (switch task-to-task yang dieksekusi),
-`service_decisions` vs `service_returns`, `irq_resume_planned` vs
-`irq_frame_resumes` (dinaikkan di assembly saat frame benar-benar di-`iretq`).
+Diagnostik dipisah: `preemptions` = keberangkatan task yang benar-benar
+dieksekusi (task→task **dan** layanan bootstrap), dihitung di assembly;
+switch task→task murni = `preemptions - service_returns`; `preempt_decisions`
+= plan yang dihasilkan. `irq_resume_planned` vs `irq_frame_resumes`
+(dinaikkan di assembly saat frame benar-benar di-`iretq`).
 
 Bukti QEMU normal: `pf_a_iters`/`pf_b_iters` > 0, `pf_handoffs` > 1,
 `pf_switches` = 24, `pf_resumes` = 26, `pf_service` = 2, `pf_used_left` = 0,
@@ -2520,6 +2522,27 @@ TCAL: `pf_skipped` = 1. V01: `task_switch_violations` = 3 (disuntikkan),
 `pf_ok` = 1.
 
 Host: 26 suite, 10851 assertion, 0 gagal (preempt 178).
+
+## N8.2.4.2: kontrol preemption dan invariant context
+
+- **Block/unblock bersarang.** `task_preempt_block()` /
+  `task_preempt_unblock()` menahan keputusan scheduler tanpa mematikan
+  interrupt (berbeda dari critical section IF=0). Kedalaman `uint32` tidak
+  pernah wrap: block pada maksimum ditolak (`preempt_block_overflow`),
+  unblock pada 0 ditolak (`preempt_unblock_underflow`). Preemption baru
+  eligible saat kedalaman 0.
+- **Aktivasi hanya dari bootstrap.** `task_preempt_enable()` menolak
+  pemanggilan dari konteks task atau ISR tanpa mengubah state
+  (`preempt_enable_rejected`) dan idempoten bila sudah aktif.
+- **Invariant context.** Transisi ke COOP selalu membuang `irq_rsp` lama;
+  `task_check_invariants()` menolak `ctx_kind == IRQ` tanpa frame valid,
+  `ctx_kind == COOP` dengan pointer frame sisa, dan slot UNUSED/TERMINATED
+  yang menyimpan frame hidup (err 19).
+- **`preemptions` dihitung di assembly** tepat setelah frame task disimpan,
+  sehingga hanya switch yang benar-benar dieksekusi yang dihitung; plan tetap
+  di `preempt_decisions`.
+
+Host: 26 suite, 10940 assertion, 0 gagal (preempt 267).
 
 ## Temuan yang ditunda (status N7.7.6)
 

@@ -2057,6 +2057,11 @@ static void task_demo_preempt(void)
 
     int iters_ok = (g_pf_a_iters > 0 && g_pf_b_iters > 0) ? 1 : 0;
     int preempt_ok = (g_pf_switches > 0) ? 1 : 0;
+    /* N8.2.4.2: preemptions menghitung seluruh keberangkatan task; kurangi
+     * return layanan untuk mendapatkan switch task-to-task yang murni. */
+    uint32_t task_switches =
+        (g_pf_switches >= g_pf_service) ? (g_pf_switches - g_pf_service) : 0;
+    int task_ok = (task_switches > 0) ? 1 : 0;
     int resume_ok = (g_pf_resumes > 0) ? 1 : 0;
     int service_ok = (g_pf_service > 0) ? 1 : 0;
     int interleave_ok = (g_pf_handoffs > 1) ? 1 : 0;
@@ -2074,7 +2079,7 @@ static void task_demo_preempt(void)
                        ? 1
                        : 0;
 
-    g_pf_ok = (iters_ok && preempt_ok && resume_ok && service_ok &&
+    g_pf_ok = (iters_ok && preempt_ok && task_ok && resume_ok && service_ok &&
                interleave_ok && clean_ok)
                   ? 1
                   : 0;
@@ -2084,11 +2089,13 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_handoffs", g_pf_handoffs);
     kprintf_kv("pf_boot_runs", g_pf_boot_runs);
     kprintf_kv("pf_switches", g_pf_switches);
+    kprintf_kv("pf_task_switches", task_switches);
     kprintf_kv("pf_resumes", g_pf_resumes);
     kprintf_kv("pf_service", g_pf_service);
     kprintf_kv("pf_used_left", g_pf_used_left);
     kprintf_kv("pf_iters_ok", iters_ok);
     kprintf_kv("pf_preempt_ok", preempt_ok);
+    kprintf_kv("pf_task_ok", task_ok);
     kprintf_kv("pf_resume_ok", resume_ok);
     kprintf_kv("pf_service_ok", service_ok);
     kprintf_kv("pf_interleave_ok", interleave_ok);

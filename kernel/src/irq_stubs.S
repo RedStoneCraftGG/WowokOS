@@ -79,6 +79,9 @@ irq_common:
     /* Simpan frame task saat ini ke TCB-nya (ctx_kind sudah diset C). */
     movq task_preempt_plan+0(%rip), %rcx
     movq %rsp, (%rcx)
+    /* N8.2.4.2: hitung keberangkatan task yang benar-benar dieksekusi
+     * (task->task maupun layanan bootstrap). Satu increment per switch. */
+    incq task_preempt_switch_count(%rip)
     movl $1, task_switch_guard(%rip)
 
     cmpl $0, task_preempt_plan+24(%rip)

@@ -2635,6 +2635,49 @@ dapat bertambah di QEMU.
 
 26 suite, 10851 assertion, 0 gagal (preempt 178).
 
+## N8.2.4.2 — kontrol preemption dan invariant context
+
+### Unit test host
+
+```
+ok  267 lulus, 0 gagal (scheduler preemptive: bookkeeping)
+```
+
+Tambahan atas N8.2.3:
+
+| Uji | Isi |
+|---|---|
+| P19 block bersarang | kedalaman 1/2/3 menolak prepare; unblock bertahap; prepare kembali 1 setelah 0 |
+| P20 batas | unblock di 0 → tetap 0 + `preempt_unblock_underflow=1`; block di `UINT32_MAX` → tetap + `preempt_block_overflow=1` |
+| P21 enable bootstrap-only | dari task ditolak, dari ISR ditolak, dari bootstrap diterima; `preempt_enable_rejected` |
+| P22 enable idempoten | panggilan kedua tidak mereset `service_ticks` |
+| P23 transisi COOP | yield dan block membuang `irq_rsp` (0) dan menandai COOP |
+| P24 invariant | IRQ tanpa frame / COOP dengan frame sisa / TERMINATED dengan frame hidup → `task_check_invariants()==19` |
+| P25 transisi berulang | 3× IRQ→COOP tidak menyisakan pointer basi; invariant 0 setelah reap |
+
+**Batas bukti:** host tidak menjalankan assembly. `preemptions` (hitungan
+eksekusi) tetap 0 di host; yang diuji adalah `preempt_decisions` dan invariant
+bookkeeping.
+
+### Bukti runtime QEMU (boot normal)
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `pf_switches` | 26 | keberangkatan task yang dieksekusi (task→task + layanan) |
+| `pf_task_switches` | 24 | switch task→task murni (`switches - service`) |
+| `pf_service` | 2 | bootstrap benar-benar di-resume layanan |
+| `pf_task_ok` / `pf_ok` | 1 / 1 | preemption task-to-task dan seluruh pemeriksaan lulus |
+
+- `task_switch_violations = 0`, `task_invariants = 0`,
+  `timer_eoi_matches = 1`.
+- TCAL: `pf_skipped = 1`, `pf_ok = 0`.
+- V01: `task_switch_violations = 3`, `pf_ok = 1`, `pf_task_ok = 1`
+  (block/unblock di jendela fault bekerja).
+
+### Total host test
+
+26 suite, 10940 assertion, 0 gagal (preempt 267).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

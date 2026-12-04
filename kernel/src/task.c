@@ -107,6 +107,8 @@ typedef struct {
 static task_slot_t g_tasks[WOS_TASK_MAX];
 static int g_ready;
 
+static void ctx_set_coop(task_slot_t *t);
+
 static uint64_t g_created;
 static uint64_t g_rejected_invalid;
 static uint64_t g_rejected_no_slot;
@@ -128,7 +130,7 @@ static volatile wos_task_id_t g_current;
 static volatile uint32_t g_quantum_left;
 static volatile uint32_t g_service_ticks;
 static volatile int g_service_due;
-static volatile int g_preempt_disable;
+static volatile uint32_t g_preempt_disable;
 
 static uint64_t g_preempt_decisions;
 static uint64_t g_service_decisions;
@@ -136,7 +138,9 @@ static uint64_t g_preempt_skipped_no_ready;
 static uint64_t g_preempt_skipped_bootstrap;
 static uint64_t g_preempt_bad_state;
 static uint64_t g_preempt_bad_context;
-static uint64_t g_preemptions;
+static uint64_t g_preempt_block_overflow;
+static uint64_t g_preempt_unblock_underflow;
+static uint64_t g_preempt_enable_rejected;
 static uint64_t g_service_returns;
 static uint64_t g_irq_resume_planned;
 static volatile int g_preempt_enabled;
@@ -152,6 +156,10 @@ wos_preempt_plan_t task_preempt_plan;
 /* Dinaikkan task_irq_resume() di assembly setiap frame IRQ benar-benar
  * di-iretq. Dibaca task_get_stats(). */
 volatile uint64_t task_irq_resume_count;
+
+/* Dinaikkan irq_stubs.S tepat setelah frame task disimpan: satu hitungan per
+ * keberangkatan task yang benar-benar dieksekusi (task->task atau layanan). */
+volatile uint64_t task_preempt_switch_count;
 
 static uint64_t g_exited;
 
@@ -352,7 +360,7 @@ static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *
     *(uint64_t *)(uintptr_t)(t->stack_top - 8) = 0;
 
     /* N8.2.2: task baru selalu memakai context kooperatif. */
-    t->ctx_kind = WOS_CTX_COOP;
+    ctx_set_coop(t);
 }
 
 int task_init(void)
@@ -386,12 +394,15 @@ int task_init(void)
     g_preempt_skipped_bootstrap = 0;
     g_preempt_bad_state = 0;
     g_preempt_bad_context = 0;
-    g_preemptions = 0;
+    g_preempt_block_overflow = 0;
+    g_preempt_unblock_underflow = 0;
+    g_preempt_enable_rejected = 0;
     g_service_returns = 0;
     g_irq_resume_planned = 0;
     g_preempt_enabled = 0;
     g_service_pending = 0;
     task_irq_resume_count = 0;
+    task_preempt_switch_count = 0;
     g_ready = 1;
 
     TASK_RESTORE(flags);
@@ -595,6 +606,14 @@ wos_task_id_t task_current_id(void)
 #endif
 }
 
+/* N8.2.4.2: transisi ke context kooperatif selalu membuang frame IRQ lama.
+ * Pointer basi tidak boleh tetap terlihat "valid" bila kind keliru di-set. */
+static void ctx_set_coop(task_slot_t *t)
+{
+    t->ctx_kind = WOS_CTX_COOP;
+    t->irq_rsp = 0;
+}
+
 /* N8.2.3: frame IRQ harus berada di dalam stack milik task dan menyisakan
  * ruang untuk 160 byte frame (15 GPR + vector + error + rip/cs/rflags). */
 static int ctx_irq_valid(const task_slot_t *t)
@@ -728,6 +747,23 @@ int task_check_invariants(void)
     for (int i = 0; i < WOS_TASK_MAX && err == 0; i++) {
         const task_slot_t *t = &g_tasks[i];
 
+        /* N8.2.4.2: ctx_kind harus cocok dengan context yang benar-benar
+         * tersimpan. IRQ wajib punya frame valid; COOP tidak boleh menyimpan
+         * pointer frame lama; slot mati tidak boleh menyimpan frame hidup. */
+        if (t->ctx_kind == WOS_CTX_IRQ) {
+            if (t->state == WOS_TASK_UNUSED ||
+                t->state == WOS_TASK_TERMINATED)
+                err = 19;
+            else if (!ctx_irq_valid(t))
+                err = 19;
+        } else if (t->ctx_kind != WOS_CTX_COOP) {
+            err = 19;
+        } else if (t->irq_rsp != 0) {
+            err = 19;
+        }
+        if (err != 0)
+            break;
+
         /* N7.7.2: back-pointer wait queue hanya sah untuk BLOCKED. */
         if (t->wq != 0 && t->state != WOS_TASK_BLOCKED) {
             err = 17;
@@ -827,7 +863,11 @@ void task_get_stats(wos_task_stats_t *out)
     out->preempt_skipped_bootstrap = g_preempt_skipped_bootstrap;
     out->preempt_bad_state = g_preempt_bad_state;
     out->preempt_bad_context = g_preempt_bad_context;
-    out->preemptions = g_preemptions;
+    out->preempt_block_overflow = g_preempt_block_overflow;
+    out->preempt_unblock_underflow = g_preempt_unblock_underflow;
+    out->preempt_enable_rejected = g_preempt_enable_rejected;
+    out->preempt_depth = g_preempt_disable;
+    out->preemptions = task_preempt_switch_count;
     out->service_returns = g_service_returns;
     out->irq_resume_planned = g_irq_resume_planned;
     out->irq_frame_resumes = task_irq_resume_count;
@@ -1279,7 +1319,7 @@ int task_block_on(wos_waitq_t *wq)
         return 0; /* queue pensiun: tidak pernah tidur */
     }
 
-    t->ctx_kind = WOS_CTX_COOP;
+    ctx_set_coop(t);
 #ifndef WOS_HOST_TEST
     g_current = 0; /* identitas dilepas di region IF=0 yang sama */
 #endif
@@ -1315,7 +1355,7 @@ int task_wait_on(wos_waitq_t *wq, int (*pred)(void *), void *arg)
             TASK_RESTORE(flags);
             return 0;
         }
-        t->ctx_kind = WOS_CTX_COOP;
+        ctx_set_coop(t);
 #ifndef WOS_HOST_TEST
         g_current = 0; /* identitas dilepas di region IF=0 yang sama */
 #endif
@@ -1477,7 +1517,7 @@ int task_yield(void)
         return 0;
     }
     g_yields++;
-    t->ctx_kind = WOS_CTX_COOP;
+    ctx_set_coop(t);
 
 #ifndef WOS_HOST_TEST
     /* N8.2.2: state READY dan g_current=0 adalah satu region atomik dengan
@@ -1625,7 +1665,7 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
         return 0;
     }
 
-    if (g_preempt_disable)
+    if (g_preempt_disable != 0)
         return 0; /* due tetap sticky; dicoba lagi setelah region selesai */
 
     task_slot_t *cur = slot_by_id(g_current);
@@ -1642,8 +1682,10 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
             cur->state = WOS_TASK_RUNNING;
             return 0;
         }
-        /* Frame cur akan disimpan epilog tepat setelah prepare kembali. */
+        /* Frame cur akan disimpan epilog tepat setelah prepare kembali;
+         * kosongkan pointer lama supaya tidak pernah terlihat valid. */
         cur->ctx_kind = WOS_CTX_IRQ;
+        cur->irq_rsp = 0;
         g_current = 0;
         plan->save_frame = &cur->irq_rsp;
         plan->to_ctx = &g_bootstrap_ctx;
@@ -1697,6 +1739,7 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
 
     /* Frame cur akan disimpan epilog tepat setelah prepare kembali. */
     cur->ctx_kind = WOS_CTX_IRQ;
+    cur->irq_rsp = 0;
     g_current = next_id;
     g_quantum_left = WOS_PREEMPT_QUANTUM_TICKS;
     if (next->preempt_count < 0xFFFFFFFFu)
@@ -1709,18 +1752,55 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
     if (next->ctx_kind == WOS_CTX_IRQ)
         g_irq_resume_planned = sat_inc(g_irq_resume_planned);
 
-    g_preemptions = sat_inc(g_preemptions);
     g_preempt_decisions = sat_inc(g_preempt_decisions);
     return 1;
 }
 
 void task_preempt_enable(void)
 {
+    /* Kontrak: hanya dari bootstrap. Task yang mengaktifkan preemption untuk
+     * dirinya sendiri (atau ISR yang melakukannya) ditolak tanpa mengubah
+     * state apa pun. */
+    if (TASK_IN_ISR() || g_current != 0) {
+        g_preempt_enable_rejected = sat_inc(g_preempt_enable_rejected);
+        return;
+    }
+    /* Idempoten: panggilan berulang tidak mereset akuntansi layanan. */
+    if (g_preempt_enabled)
+        return;
+
     uint64_t flags = TASK_SAVE();
     g_preempt_enabled = 1;
     g_service_ticks = 0;
     g_service_due = 0;
     TASK_RESTORE(flags);
+}
+
+void task_preempt_block(void)
+{
+    uint64_t flags = TASK_SAVE();
+    if (g_preempt_disable == 0xFFFFFFFFu) {
+        g_preempt_block_overflow = sat_inc(g_preempt_block_overflow);
+    } else {
+        g_preempt_disable++;
+    }
+    TASK_RESTORE(flags);
+}
+
+void task_preempt_unblock(void)
+{
+    uint64_t flags = TASK_SAVE();
+    if (g_preempt_disable == 0) {
+        g_preempt_unblock_underflow = sat_inc(g_preempt_unblock_underflow);
+    } else {
+        g_preempt_disable--;
+    }
+    TASK_RESTORE(flags);
+}
+
+uint32_t task_preempt_depth(void)
+{
+    return g_preempt_disable;
 }
 
 int task_preempt_enabled(void)
@@ -1762,7 +1842,7 @@ void task_exit(void)
 
     uint64_t flags = TASK_SAVE();
     t->state = WOS_TASK_TERMINATED;
-    t->ctx_kind = WOS_CTX_COOP;
+    ctx_set_coop(t);
     g_current = 0; /* N8.2.2: identitas dilepas di region IF=0 yang sama */
     g_exited++;
     (void)flags; /* noreturn: IF tidak pernah dipulihkan di jalur ini */
@@ -1810,7 +1890,7 @@ int task_run_once(wos_task_id_t id)
     /* Uji detektor V01: buka jendela dengan IF=1 di tengah jalur switch.
      * Preemption diblokir selama jendela supaya task yang sudah RUNNING tidak
      * di-preempt dari stack bootstrap (H2). */
-    g_preempt_disable++;
+    task_preempt_block();
     task_switch_guard = 1;
     uint64_t t0 = timer_ticks();
     __asm__ volatile("sti");
@@ -1818,7 +1898,7 @@ int task_run_once(wos_task_id_t id)
         __asm__ volatile("pause");
     __asm__ volatile("cli");
     task_switch_guard = 0;
-    g_preempt_disable--;
+    task_preempt_unblock();
 #endif
 
     return task_start_locked(t, flags);
@@ -2214,9 +2294,15 @@ int task_test_service_due(void)
     return g_service_due;
 }
 
-void task_test_set_preempt_disable(int on)
+void task_test_set_preempt_depth(uint32_t depth)
 {
-    g_preempt_disable = on ? 1 : 0;
+    g_preempt_disable = depth;
+}
+
+uint64_t task_test_get_irq_rsp(wos_task_id_t id)
+{
+    task_slot_t *t = slot_by_id(id);
+    return t ? t->irq_rsp : 0;
 }
 
 int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp)
@@ -2269,12 +2355,15 @@ void task_test_reset(void)
     g_preempt_skipped_bootstrap = 0;
     g_preempt_bad_state = 0;
     g_preempt_bad_context = 0;
-    g_preemptions = 0;
+    g_preempt_block_overflow = 0;
+    g_preempt_unblock_underflow = 0;
+    g_preempt_enable_rejected = 0;
     g_service_returns = 0;
     g_irq_resume_planned = 0;
     g_preempt_enabled = 0;
     g_service_pending = 0;
     task_irq_resume_count = 0;
+    task_preempt_switch_count = 0;
     g_inq_head = 0;
     g_inq_tail = 0;
     g_inq_count = 0;

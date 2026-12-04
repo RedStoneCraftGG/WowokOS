@@ -153,7 +153,11 @@ typedef struct {
     uint64_t preempt_skipped_bootstrap;  /* dipanggil saat bootstrap berjalan */
     uint64_t preempt_bad_state;          /* current bukan RUNNING / identitas salah */
     uint64_t preempt_bad_context;        /* dipanggil dengan IF=1 */
-    uint64_t preemptions;                /* switch task-to-task yang dieksekusi */
+    uint64_t preempt_block_overflow;     /* task_preempt_block() melewati batas */
+    uint64_t preempt_unblock_underflow;  /* task_preempt_unblock() tanpa block */
+    uint64_t preempt_enable_rejected;    /* enable dari task/ISR ditolak */
+    uint64_t preempt_depth;              /* kedalaman block saat snapshot */
+    uint64_t preemptions;                /* keberangkatan dari task yang dieksekusi (asm) */
     uint64_t service_returns;            /* bootstrap benar-benar di-resume layanan */
     uint64_t irq_resume_planned;         /* plan memilih target ber-context IRQ */
     uint64_t irq_frame_resumes;          /* frame IRQ benar-benar di-iretq (asm) */
@@ -394,6 +398,25 @@ void task_preempt_enable(void);
 int task_preempt_enabled(void);
 
 /*
+ * N8.2.4.2: penahan preemption bersarang.
+ *
+ * block()/unblock() TIDAK mematikan interrupt; keduanya hanya menahan
+ * keputusan scheduler. Ini berbeda dari critical section IF=0: selama
+ * di-block, interrupt tetap dilayani dan timer tetap menghitung, tetapi
+ * epilog IRQ tidak akan berpindah context.
+ *
+ * Kedalaman bertipe uint32 dan tidak pernah wrap:
+ *   - block() pada kedalaman maksimum ditolak dan dihitung di
+ *     preempt_block_overflow;
+ *   - unblock() pada kedalaman 0 ditolak dan dihitung di
+ *     preempt_unblock_underflow.
+ * Preemption baru eligible ketika kedalaman kembali 0.
+ */
+void task_preempt_block(void);
+void task_preempt_unblock(void);
+uint32_t task_preempt_depth(void);
+
+/*
  * --- N7.7.2: wait queue dan blocking ---
  *
  * Wait queue statis, FIFO untuk waiter yang sudah terdaftar. Objek milik
@@ -625,8 +648,8 @@ uint32_t task_test_quantum_left(void);
 uint32_t task_test_service_ticks(void);
 int task_test_service_due(void);
 
-/* N8.2.2: menonaktifkan preemption sementara (meniru region non-preemptible). */
-void task_test_set_preempt_disable(int on);
+/* N8.2.4.2: menyetel kedalaman block langsung untuk menguji overflow. */
+void task_test_set_preempt_depth(uint32_t depth);
 
 /* N8.2.2: memaksa ctx_kind sebuah task untuk menguji cabang plan. */
 int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind);
@@ -634,6 +657,7 @@ int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind);
 /* N8.2.3: menyetel/memeriksa frame IRQ tersimpan (host test). */
 int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp);
 int task_test_irq_frame_valid(wos_task_id_t id);
+uint64_t task_test_get_irq_rsp(wos_task_id_t id);
 #endif
 
 #endif /* WOS_TASK_H */

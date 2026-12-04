@@ -107,7 +107,7 @@ static void entry_noop(void *ctx)
     (void)ctx;
 }
 
-static void env_reset(void)
+static void env_reset_common(void)
 {
     g_in_isr = 0;
     g_if = 1;
@@ -120,6 +120,11 @@ static void env_reset(void)
     kwork_test_reset();
     (void)task_init();
     (void)kwork_init();
+}
+
+static void env_reset(void)
+{
+    env_reset_common();
     /* N8.2.3: preemption harus diaktifkan eksplisit. */
     task_preempt_enable();
 }
@@ -383,7 +388,7 @@ static void test_service_sticky_while_disabled(void)
         task_tick();
     CHECK_EQ(task_test_service_due(), 1);
 
-    task_test_set_preempt_disable(1);
+    task_preempt_block();
     wos_preempt_plan_t pl;
     memset(&pl, 0, sizeof(pl));
     CHECK_EQ(prepare(&pl), 0);
@@ -391,7 +396,7 @@ static void test_service_sticky_while_disabled(void)
     CHECK_EQ(task_test_service_ticks(), WOS_BOOTSTRAP_SERVICE_TICKS);
     CHECK_EQ(task_test_current_raw(), a);
 
-    task_test_set_preempt_disable(0);
+    task_preempt_unblock();
     CHECK_EQ(prepare(&pl), 1);
     CHECK_EQ(pl.kind, WOS_CTX_COOP);
     CHECK_EQ(task_test_current_raw(), 0);
@@ -551,10 +556,10 @@ static void test_irq_target_plan(void)
     task_get_stats(&st);
     CHECK_EQ(st.irq_resume_planned, 1);
     /* Host tidak menjalankan assembly: belum ada frame yang benar-benar
-     * di-iretq. */
+     * di-iretq dan belum ada switch yang dieksekusi. */
     CHECK_EQ(st.irq_frame_resumes, 0);
+    CHECK_EQ(st.preemptions, 0);
     CHECK_EQ(st.preempt_decisions, 1);
-    CHECK_EQ(st.preemptions, 1);
 
     /* Task yang ditinggalkan ditandai IRQ (frame akan disimpan epilog). */
     wos_task_info_t ai;
@@ -647,6 +652,241 @@ static void test_service_reset_on_dispatch(void)
     end_task(a);
 }
 
+static void test_preempt_block_nested(void)
+{
+    printf("[P19 block/unblock bersarang]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    task_tick();
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(task_preempt_depth(), 0);
+    CHECK_EQ(prepare(&pl), 1); /* baseline: preemption eligible */
+
+    env_reset();
+    a = make_task("a2");
+    b = make_task("b2");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    task_tick();
+
+    task_preempt_block();
+    CHECK_EQ(task_preempt_depth(), 1);
+    CHECK_EQ(prepare(&pl), 0);
+
+    task_preempt_block();
+    CHECK_EQ(task_preempt_depth(), 2);
+    CHECK_EQ(prepare(&pl), 0);
+
+    task_preempt_block();
+    CHECK_EQ(task_preempt_depth(), 3);
+    CHECK_EQ(prepare(&pl), 0);
+
+    task_preempt_unblock();
+    CHECK_EQ(task_preempt_depth(), 2);
+    CHECK_EQ(prepare(&pl), 0);
+
+    task_preempt_unblock();
+    CHECK_EQ(task_preempt_depth(), 1);
+    CHECK_EQ(prepare(&pl), 0);
+
+    task_preempt_unblock();
+    CHECK_EQ(task_preempt_depth(), 0);
+    CHECK_EQ(prepare(&pl), 1); /* eligible lagi */
+    CHECK_EQ(task_test_current_raw(), b);
+}
+
+static void test_preempt_block_bounds(void)
+{
+    printf("[P20 underflow/overflow block]\n");
+    env_reset();
+
+    /* Underflow: unblock tanpa block. */
+    CHECK_EQ(task_preempt_depth(), 0);
+    task_preempt_unblock();
+    CHECK_EQ(task_preempt_depth(), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_unblock_underflow, 1);
+
+    /* Overflow: kedalaman maksimum tidak boleh wrap. */
+    task_test_set_preempt_depth(0xFFFFFFFFu);
+    task_preempt_block();
+    CHECK_EQ(task_preempt_depth(), 0xFFFFFFFFu);
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_block_overflow, 1);
+
+    task_test_set_preempt_depth(0);
+    CHECK_EQ(task_preempt_depth(), 0);
+}
+
+static void test_enable_bootstrap_only(void)
+{
+    printf("[P21 enable hanya dari bootstrap]\n");
+    env_reset_common();
+
+    CHECK_EQ(task_preempt_enabled(), 0);
+
+    /* Dari konteks task: ditolak. */
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    task_preempt_enable();
+    CHECK_EQ(task_preempt_enabled(), 0);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_enable_rejected, 1);
+
+    /* Dari konteks ISR: ditolak. */
+    task_test_end_run();
+    g_in_isr = 1;
+    task_preempt_enable();
+    g_in_isr = 0;
+    CHECK_EQ(task_preempt_enabled(), 0);
+    task_get_stats(&st);
+    CHECK_EQ(st.preempt_enable_rejected, 2);
+
+    /* Dari bootstrap: diterima. */
+    task_preempt_enable();
+    CHECK_EQ(task_preempt_enabled(), 1);
+
+    task_test_mark_terminated(a);
+    task_reap();
+}
+
+static void test_enable_idempotent(void)
+{
+    printf("[P22 enable idempoten]\n");
+    env_reset_common();
+
+    task_preempt_enable();
+    CHECK_EQ(task_preempt_enabled(), 1);
+    for (uint32_t i = 0; i < 5; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_ticks(), 5);
+
+    /* Panggilan kedua tidak mereset akuntansi layanan. */
+    task_preempt_enable();
+    CHECK_EQ(task_preempt_enabled(), 1);
+    CHECK_EQ(task_test_service_ticks(), 5);
+}
+
+static void test_ctx_lifecycle_clears_frame(void)
+{
+    printf("[P23 transisi COOP membuang frame IRQ]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    wos_task_info_t bi;
+    CHECK_EQ(task_get_info(a, &bi), 1);
+    uint64_t frame = (uint64_t)(uintptr_t)(bi.stack_top - WOS_IRQ_FRAME_BYTES);
+
+    CHECK_EQ(task_test_set_ctx_kind(a, WOS_CTX_IRQ), 1);
+    CHECK_EQ(task_test_set_irq_rsp(a, frame), 1);
+    CHECK_EQ(task_test_get_irq_rsp(a), frame);
+
+    /* Yield: context kooperatif baru, pointer frame lama dibuang. */
+    CHECK_EQ(task_yield(), 1);
+    CHECK_EQ(task_test_get_irq_rsp(a), 0);
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.ctx_kind, WOS_CTX_COOP);
+
+    /* Block: sama. */
+    CHECK_EQ(task_test_begin_run(a), 1);
+    wos_waitq_t wq;
+    memset(&wq, 0, sizeof(wq));
+    CHECK_EQ(wos_waitq_init(&wq), 1);
+    CHECK_EQ(task_block_on(&wq), 1);
+    CHECK_EQ(task_test_get_irq_rsp(a), 0);
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.ctx_kind, WOS_CTX_COOP);
+
+    task_test_end_run();
+    task_test_mark_terminated(a);
+    task_test_mark_terminated(b);
+    task_reap();
+}
+
+static void test_ctx_invariants(void)
+{
+    printf("[P24 invariant ctx_kind]\n");
+    env_reset();
+
+    /* IRQ tanpa frame. */
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_test_set_ctx_kind(a, WOS_CTX_IRQ), 1);
+    CHECK_EQ(task_test_set_irq_rsp(a, 0), 1);
+    CHECK_EQ(task_check_invariants(), 19);
+
+    /* COOP dengan pointer frame basi. */
+    env_reset();
+    a = make_task("a2");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(task_test_set_irq_rsp(
+                 a, (uint64_t)(uintptr_t)(ai.stack_top - WOS_IRQ_FRAME_BYTES)),
+             1);
+    CHECK_EQ(task_check_invariants(), 19);
+
+    /* TERMINATED tidak boleh menyimpan frame hidup. */
+    env_reset();
+    a = make_task("a3");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(task_test_set_ctx_kind(a, WOS_CTX_IRQ), 1);
+    CHECK_EQ(task_test_set_irq_rsp(
+                 a, (uint64_t)(uintptr_t)(ai.stack_top - WOS_IRQ_FRAME_BYTES)),
+             1);
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_check_invariants(), 19);
+}
+
+static void test_ctx_repeated_transitions(void)
+{
+    printf("[P25 transisi COOP<->IRQ berulang]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    uint64_t frame = (uint64_t)(uintptr_t)(ai.stack_top - WOS_IRQ_FRAME_BYTES);
+
+    for (int i = 0; i < 3; i++) {
+        CHECK_EQ(task_test_set_ctx_kind(a, WOS_CTX_IRQ), 1);
+        CHECK_EQ(task_test_set_irq_rsp(a, frame), 1);
+        CHECK_EQ(task_yield(), 1);
+        CHECK_EQ(task_test_get_irq_rsp(a), 0);
+        CHECK_EQ(task_test_begin_run(a), 1);
+    }
+
+    task_test_end_run();
+    task_test_mark_terminated(a);
+    task_test_mark_terminated(b);
+    task_reap();
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
 static void test_existing_lifecycle_still_ok(void)
 {
     printf("[P16 regresi lifecycle ringkas]\n");
@@ -697,6 +937,13 @@ int main(void)
     test_invalid_irq_frame();
     test_irq_frame_bounds();
     test_service_reset_on_dispatch();
+    test_preempt_block_nested();
+    test_preempt_block_bounds();
+    test_enable_bootstrap_only();
+    test_enable_idempotent();
+    test_ctx_lifecycle_clears_frame();
+    test_ctx_invariants();
+    test_ctx_repeated_transitions();
     test_existing_lifecycle_still_ok();
 
     printf("%d lulus, %d gagal\n", g_pass, g_fail);
