@@ -887,6 +887,103 @@ static void test_ctx_repeated_transitions(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+static void test_single_task_service(void)
+{
+    printf("[P26 layanan bootstrap satu task]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_test_current_raw(), a);
+
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_due(), 1);
+
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+
+    /* Satu-satunya task dikembalikan ke READY dan bootstrap terlayani. */
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK_EQ(task_test_current_raw(), 0);
+    CHECK_EQ(task_test_queue_count(), 1);
+
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.state, WOS_TASK_READY);
+
+    /* Dispatch berikutnya mengembalikan task yang sama. */
+    CHECK_EQ(task_dispatch(), 1);
+    CHECK_EQ(task_test_current_raw(), a);
+    CHECK_EQ(task_test_service_ticks(), 0);
+    CHECK_EQ(task_test_service_due(), 0);
+
+    end_task(a);
+}
+
+static void test_handoff_ring(void)
+{
+    printf("[P27 rekaman urutan handoff]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    task_handoff_record_start();
+    CHECK_EQ(task_handoff_count(), 0);
+
+    CHECK_EQ(task_test_begin_run(a), 1);
+    task_tick();
+    task_tick(); /* duplikat berurutan dibuang */
+    CHECK_EQ(task_handoff_count(), 1);
+    CHECK_EQ(task_handoff_at(0), a);
+    task_test_end_run();
+
+    CHECK_EQ(task_test_begin_run(b), 1);
+    task_tick();
+    CHECK_EQ(task_handoff_count(), 2);
+    CHECK_EQ(task_handoff_at(1), b);
+    task_test_end_run();
+
+    CHECK_EQ(task_test_begin_run(a), 1);
+    task_tick();
+    CHECK_EQ(task_handoff_count(), 3);
+    CHECK_EQ(task_handoff_at(2), a);
+    task_test_end_run();
+
+    task_handoff_record_stop();
+    /* Di luar jendela rekam, tick tidak menambah entri. */
+    CHECK_EQ(task_test_begin_run(b), 1);
+    task_tick();
+    CHECK_EQ(task_handoff_count(), 3);
+    task_test_end_run();
+
+    CHECK_EQ(task_handoff_at(3), 0);
+}
+
+static void test_canary_corruption(void)
+{
+    printf("[P28 kontrol negatif canary]\n");
+    env_reset();
+
+    wos_task_id_t a = make_task("a");
+    CHECK(a != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    task_test_end_run();
+
+    CHECK_EQ(task_test_corrupt_canary(a), 1);
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_reap(), 1);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.canary_failures, 1);
+    CHECK_EQ(st.used, 0);
+}
+
 static void test_existing_lifecycle_still_ok(void)
 {
     printf("[P16 regresi lifecycle ringkas]\n");
@@ -944,6 +1041,9 @@ int main(void)
     test_ctx_lifecycle_clears_frame();
     test_ctx_invariants();
     test_ctx_repeated_transitions();
+    test_single_task_service();
+    test_handoff_ring();
+    test_canary_corruption();
     test_existing_lifecycle_still_ok();
 
     printf("%d lulus, %d gagal\n", g_pass, g_fail);

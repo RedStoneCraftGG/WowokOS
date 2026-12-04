@@ -146,6 +146,13 @@ static uint64_t g_irq_resume_planned;
 static volatile int g_preempt_enabled;
 static volatile int g_service_pending;
 
+/* N8.2.4.3: rekaman urutan task nyata untuk uji FIFO. Diisi dari task_tick
+ * (IF=0) hanya saat perekaman aktif; tidak ada alokasi. */
+static volatile int g_handoff_record;
+static volatile wos_task_id_t g_handoff[WOS_HANDOFF_RING];
+static volatile uint32_t g_handoff_head;
+static volatile uint32_t g_handoff_count;
+
 /*
  * N8.2.3: rencana preemption untuk epilog IRQ (ABI internal dengan
  * irq_stubs.S). Single-core dan IF=0 selama dipakai, jadi satu instance
@@ -401,6 +408,9 @@ int task_init(void)
     g_irq_resume_planned = 0;
     g_preempt_enabled = 0;
     g_service_pending = 0;
+    g_handoff_record = 0;
+    g_handoff_head = 0;
+    g_handoff_count = 0;
     task_irq_resume_count = 0;
     task_preempt_switch_count = 0;
     g_ready = 1;
@@ -1642,6 +1652,56 @@ void task_tick(void)
         g_service_ticks++;
     if (g_service_ticks >= WOS_BOOTSTRAP_SERVICE_TICKS)
         g_service_due = 1;
+
+    /* N8.2.4.3: catat task yang benar-benar berjalan pada tick ini. Bootstrap
+     * (g_current == 0) tidak dicatat; duplikat berurutan dibuang. */
+    if (g_handoff_record) {
+        wos_task_id_t cur = g_current;
+        if (cur != 0) {
+            uint32_t n = g_handoff_count;
+            wos_task_id_t last =
+                (n == 0)
+                    ? 0
+                    : g_handoff[(g_handoff_head + WOS_HANDOFF_RING - 1u) %
+                                WOS_HANDOFF_RING];
+            if (last != cur) {
+                g_handoff[g_handoff_head] = cur;
+                g_handoff_head = (g_handoff_head + 1u) % WOS_HANDOFF_RING;
+                if (n < WOS_HANDOFF_RING)
+                    g_handoff_count = n + 1u;
+            }
+        }
+    }
+}
+
+void task_handoff_record_start(void)
+{
+    uint64_t flags = TASK_SAVE();
+    g_handoff_head = 0;
+    g_handoff_count = 0;
+    g_handoff_record = 1;
+    TASK_RESTORE(flags);
+}
+
+void task_handoff_record_stop(void)
+{
+    uint64_t flags = TASK_SAVE();
+    g_handoff_record = 0;
+    TASK_RESTORE(flags);
+}
+
+uint32_t task_handoff_count(void)
+{
+    return g_handoff_count;
+}
+
+wos_task_id_t task_handoff_at(uint32_t index)
+{
+    if (index >= g_handoff_count)
+        return 0;
+    uint32_t start = (g_handoff_head + WOS_HANDOFF_RING - g_handoff_count) %
+                     WOS_HANDOFF_RING;
+    return g_handoff[(start + index) % WOS_HANDOFF_RING];
 }
 
 int task_preempt_prepare(wos_preempt_plan_t *plan)
@@ -2305,6 +2365,15 @@ uint64_t task_test_get_irq_rsp(wos_task_id_t id)
     return t ? t->irq_rsp : 0;
 }
 
+int task_test_corrupt_canary(wos_task_id_t id)
+{
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->stack_alloc == 0)
+        return 0;
+    ((uint64_t *)(void *)t->stack_alloc)[0] ^= 0xFFFFFFFFFFFFFFFFull;
+    return 1;
+}
+
 int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp)
 {
     task_slot_t *t = slot_by_id(id);
@@ -2362,6 +2431,9 @@ void task_test_reset(void)
     g_irq_resume_planned = 0;
     g_preempt_enabled = 0;
     g_service_pending = 0;
+    g_handoff_record = 0;
+    g_handoff_head = 0;
+    g_handoff_count = 0;
     task_irq_resume_count = 0;
     task_preempt_switch_count = 0;
     g_inq_head = 0;

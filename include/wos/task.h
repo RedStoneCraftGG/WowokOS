@@ -417,6 +417,21 @@ void task_preempt_unblock(void);
 uint32_t task_preempt_depth(void);
 
 /*
+ * N8.2.4.3: rekaman urutan task yang berjalan, diambil dari handler timer
+ * (satu entri per tick, duplikat berurutan dibuang). Dipakai untuk
+ * membuktikan urutan round-robin yang sebenarnya, bukan plan.
+ *
+ * Ring statis; tidak ada alokasi di jalur interrupt. Maksimum
+ * WOS_HANDOFF_RING entri; entri tertua hilang saat penuh.
+ */
+#define WOS_HANDOFF_RING 24u
+
+void task_handoff_record_start(void);
+void task_handoff_record_stop(void);
+uint32_t task_handoff_count(void);
+wos_task_id_t task_handoff_at(uint32_t index);
+
+/*
  * --- N7.7.2: wait queue dan blocking ---
  *
  * Wait queue statis, FIFO untuk waiter yang sudah terdaftar. Objek milik
@@ -650,6 +665,9 @@ int task_test_service_due(void);
 
 /* N8.2.4.2: menyetel kedalaman block langsung untuk menguji overflow. */
 void task_test_set_preempt_depth(uint32_t depth);
+
+/* N8.2.4.3: merusak canary sebuah task untuk kontrol negatif host. */
+int task_test_corrupt_canary(wos_task_id_t id);
 
 /* N8.2.2: memaksa ctx_kind sebuah task untuk menguji cabang plan. */
 int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind);

@@ -57,7 +57,9 @@ static uint64_t g_text_hi;
 
 /* Ditulis hanya oleh ISR, dibaca oleh kernel. 64-bit aligned load/store
  * atomik pada x86_64, dan ISR hanya menambah. */
-static volatile uint64_t g_ticks;
+/* N8.2.4.3: diekspor agar task sentinel dapat menunggu tick tanpa
+ * memanggil fungsi (panggilan akan mengacaukan register uji). */
+volatile uint64_t timer_tick_count;
 static volatile uint64_t g_irqs;
 static volatile uint64_t g_eois;
 static volatile uint64_t g_bad_frames;
@@ -236,7 +238,7 @@ static void timer_irq_handler(const wos_regs_t *r)
     if (irq_in_interrupt_context())
         g_irq_ctx_seen = 1;
 
-    g_ticks++;
+    timer_tick_count++;
     g_irqs++;
     irqres_count_irq(g_res);
     /* Frame yang tidak masuk akal dihitung, bukan diabaikan diam-diam. */
@@ -256,9 +258,9 @@ static void timer_irq_handler(const wos_regs_t *r)
      * memasukkan entri ke ring buffer di bawah critical section singkat.
      * Dijalankan setelah EOI supaya urutan EOI tidak berubah.
      */
-    if (g_demo_state == 0 && g_ticks >= WOS_KWORK_DEMO_TICK) {
+    if (g_demo_state == 0 && timer_tick_count >= WOS_KWORK_DEMO_TICK) {
         g_demo_state = 1;
-        g_demo_scheduled_tick = g_ticks;
+        g_demo_scheduled_tick = timer_tick_count;
         g_demo_scheduled_ok = kwork_schedule(kwork_demo_callback, 0);
     }
 
@@ -402,26 +404,26 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
     g_t.ready = 1;
 
     /* Bukti pertama: minimal satu tick benar-benar datang. */
-    uint64_t start = g_ticks;
+    uint64_t start = timer_tick_count;
     for (uint64_t spin = 0; spin < TICK_SPIN_LIMIT; spin++) {
-        if (g_ticks != start)
+        if (timer_tick_count != start)
             break;
         __asm__ volatile("pause");
     }
-    if (g_ticks == start) {
+    if (timer_tick_count == start) {
         timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_NO_TICK);
         return 0;
     }
 
     /* Bukti kedua: laju tick sesuai target, diukur dengan referensi PIT. */
-    uint64_t t0 = g_ticks;
+    uint64_t t0 = timer_tick_count;
     if (!pit_wait_total(500000)) {
         timer_rollback();
         fail(&g_t, WOS_TIMER_FAIL_PIT);
         return 0;
     }
-    uint64_t t1 = g_ticks;
+    uint64_t t1 = timer_tick_count;
     g_t.verify_delta = t1 - t0;
     uint64_t measured = (t1 - t0) * 2; /* jendela 500 ms -> resolusi 2 Hz */
     g_t.measured_hz = measured;
@@ -443,7 +445,7 @@ int timer_init(const wos_bootinfo_t *bi, apic_state_t *apic)
 
 uint64_t timer_ticks(void)
 {
-    return g_ticks;
+    return timer_tick_count;
 }
 
 int timer_running(void)
@@ -453,7 +455,7 @@ int timer_running(void)
 
 uint64_t timer_uptime_us(void)
 {
-    return timer_ticks_to_us(g_ticks, WOS_TIMER_TARGET_HZ);
+    return timer_ticks_to_us(timer_tick_count, WOS_TIMER_TARGET_HZ);
 }
 
 /* Callback platform untuk dispatcher: hanya dipakai jalur stray. */
@@ -475,7 +477,7 @@ static uint32_t timer_platform_probe(void)
 
 void timer_dump(void)
 {
-    g_t.ticks = g_ticks;
+    g_t.ticks = timer_tick_count;
     g_t.irqs = g_irqs;
     g_t.eois = g_eois;
     g_t.spurious = irq_dispatch_spurious_count();

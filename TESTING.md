@@ -2678,6 +2678,57 @@ bookkeeping.
 
 26 suite, 10940 assertion, 0 gagal (preempt 267).
 
+## N8.2.4.3 — hardening runtime preemption
+
+### Unit test host
+
+```
+ok  302 lulus, 0 gagal (scheduler preemptive: bookkeeping)
+```
+
+Tambahan atas N8.2.4.2:
+
+| Uji | Isi |
+|---|---|
+| P26 layanan satu task | satu task RUNNING + deadline → prepare memilih bootstrap, task READY di tail, dispatch mengembalikannya, counter layanan reset |
+| P27 ring handoff | urutan terekam, duplikat berurutan dibuang, perekaman berhenti menambah entri |
+| P28 canary | canary dirusak via hook → `canary_failures=1` setelah reap (kontrol negatif M1) |
+
+### Bukti runtime QEMU (boot normal)
+
+| Field | Nilai | Arti |
+|---|---|---|
+| `pf_sentinel_ok` / `pf_sentinel_preempted` | 1 / 1 | 14 GPR utuh melintasi preemption nyata |
+| `pf_sentinel_fail_reg` | 0 | tidak ada register gagal |
+| `pf_sent_loops` | > 0 | loop sentinel benar-benar berjalan |
+| `pf_order_len` / `pf_order_dups` / `pf_order_ok` | 24 / 0 / 1 | urutan berselang-seling tanpa duplikat |
+| `pf_order_a` / `pf_order_b` | ID task | identitas dua task CPU-bound |
+| `pf_ord0..pf_ord5` | A,B,A,B,A,B | potongan urutan yang diamati |
+| `pf_canary` / `pf_canary_ok` | 0 / 1 | canary utuh setelah reap |
+| `pf_single_service` / `pf_single_ok` | 1 / 1 | layanan bootstrap satu task |
+| `pf_bootstrap_skips` / `pf_bootstrap_skip_ok` | 2 / 1 | preemption dilewati saat bootstrap |
+| `pf_yb_ok` / `pf_yb_blocked` / `pf_yb_woken` / `pf_yb_yields` | 1 / 1 / 1 / 3 | yield + block/wake di bawah preemption |
+
+- TCAL: `pf_skipped=1`, `pf_ok=0`.
+- V01: `task_switch_violations=3`, `pf_ok=1`, `pf_sentinel_ok=1`,
+  `pf_order_ok=1`, `pf_canary=0`.
+
+### Kontrol negatif
+
+| Mutasi | Hasil |
+|---|---|
+| Tukar `popq %r9/%r10` di `task_irq_resume` | `pf_sentinel_ok=0`, `pf_sentinel_fail_reg=9`, `pf_ok=0` |
+| Hilangkan `rq_push` task yang di-preempt | `pf_order_ok=0`, `pf_ok=0` |
+| Rusak canary (hook host) | `canary_failures=1` (P28) |
+
+**Catatan:** uji sentinel memverifikasi register **di dalam loop**. Tanpa itu,
+swap register bersifat involusi dan jumlah resume genap dapat menyembunyikan
+korupsi pada pemeriksaan akhir.
+
+### Total host test
+
+26 suite, 10975 assertion, 0 gagal (preempt 302).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

@@ -2544,6 +2544,37 @@ Host: 26 suite, 10851 assertion, 0 gagal (preempt 178).
 
 Host: 26 suite, 10940 assertion, 0 gagal (preempt 267).
 
+## N8.2.4.3: hardening runtime preemption
+
+- **Sentinel register (assembly).** `task_sentinel_entry` memuat pola unik ke
+  14 GPR (rax, rcx, rdx, rbx, rbp, rsi, rdi, r8–r15) dan memverifikasinya **di
+  dalam loop** selama ≥3 tick tanpa `call`. rsp diperiksa sebagai invarian
+  posisi stack; rcx memakai target tick sebagai nilai yang diverifikasi.
+  Pemeriksaan per iterasi penting karena bug urutan pop yang menukar dua
+  register bersifat involusi: pemeriksaan akhir saja bisa lolos bila jumlah
+  resume genap.
+- **Canary.** `pf_canary` diambil dari statistik setelah seluruh task direap;
+  `pf_canary_ok` menjadi bagian dari `pf_clean_ok`.
+- **Urutan ketat.** `task_tick()` merekam task yang benar-benar berjalan ke
+  ring statis 24 entri (duplikat berurutan dibuang, bootstrap dilewati).
+  Demo mengassert pola berselang-seling tanpa duplikat untuk dua task
+  CPU-bound; urutan dicetak sebagai `pf_ord0..pf_ord5`.
+- **Layanan satu task.** Fase terpisah menjalankan satu task CPU-bound sampai
+  deadline layanan jatuh tempo, lalu memastikan task kembali READY dan
+  di-dispatch lagi.
+- **Bootstrap skip.** Jendela bootstrap 2 tick yang disengaja membuktikan
+  `preempt_skipped_bootstrap` bertambah (preemption ditolak saat
+  `g_current == 0`).
+- **Yield/block/wake.** Fase tiga task: waiter BLOCKED, yielder 3×, spinner
+  CPU-bound yang membangunkan waiter; seluruh state dan invariant diperiksa.
+
+Kontrol negatif: menukar `popq %r9/%r10` di `task_irq_resume` →
+`pf_sentinel_ok=0`, `pf_sentinel_fail_reg=9`; menghilangkan `rq_push` task
+yang di-preempt → `pf_order_ok=0`; canary dirusak lewat hook host →
+`canary_failures=1`.
+
+Host: 26 suite, 10975 assertion, 0 gagal (preempt 302).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

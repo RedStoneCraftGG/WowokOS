@@ -101,6 +101,13 @@ void timer_shutdown(void);
 /* Pembacaan aman: 64-bit aligned load bersifat atomik pada x86_64, dan ISR
  * hanya menambah (bukan menulis ulang), jadi tidak perlu seqlock. */
 uint64_t timer_ticks(void);
+
+/*
+ * N8.2.4.3: counter tick mentah, diekspor untuk pembaca assembly yang tidak
+ * boleh memanggil fungsi (uji preservasi register). Tidak untuk pemakaian
+ * umum; gunakan timer_ticks().
+ */
+extern volatile uint64_t timer_tick_count;
 uint64_t timer_uptime_us(void);
 
 /* 1 bila timer LAPIC berjalan dan karenanya interrupt periodik aktif. Dipakai

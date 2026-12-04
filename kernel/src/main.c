@@ -1949,14 +1949,28 @@ static void dump_lifecycle(void)
 }
 
 /* ======================================================================
- * N8.2.3: demonstrasi preemption timer (dua task CPU-bound tanpa yield)
+ * N8.2.3/N8.2.4.3: demonstrasi preemption timer dan hardening runtime
  * ==================================================================== */
 
 #define PF_RUN_TICKS 25u
 #define PF_LOOP_GUARD 200000u
 
+/* Hasil uji sentinel (dibaca/ditulis assembly). */
+volatile uint64_t g_sent_fail;
+volatile uint64_t g_sent_fail_reg;
+volatile uint64_t g_sent_preempted;
+volatile uint64_t g_sent_rsp;
+volatile uint64_t g_sent_target;
+volatile uint64_t g_sent_sw_before;
+volatile uint64_t g_sent_loops;
+volatile uint64_t g_sent_r10;
+
+extern void task_sentinel_entry(void *context);
+
 static volatile uint64_t g_pf_a_iters;
 static volatile uint64_t g_pf_b_iters;
+static volatile uint64_t g_pf_h_iters;
+static volatile uint64_t g_pf_long_iters;
 static volatile uint32_t g_pf_owner;
 static uint64_t g_pf_handoffs;
 static uint32_t g_pf_boot_runs;
@@ -1964,8 +1978,28 @@ static uint32_t g_pf_switches;
 static uint32_t g_pf_resumes;
 static uint32_t g_pf_service;
 static uint32_t g_pf_used_left;
+static wos_task_id_t g_pf_order_a;
+static wos_task_id_t g_pf_order_b;
+static uint32_t g_pf_order_len;
+static wos_task_id_t g_pf_ord[6];
+static uint32_t g_pf_order_dups;
 static int g_pf_skipped;
 static int g_pf_ok;
+static int g_pf_order_ok;
+static int g_pf_sentinel_ok;
+static uint32_t g_pf_sent_switches;
+
+static int g_pf_single_ok;
+static uint32_t g_pf_single_service;
+static uint32_t g_pf_bootstrap_skips;
+static int g_pf_bootstrap_ok;
+static int g_pf_yb_ok;
+static volatile uint32_t g_yb_blocked;
+static volatile uint32_t g_yb_woken;
+static volatile uint32_t g_yb_yields;
+static volatile uint64_t g_yb_iters;
+static wos_task_id_t g_yb_waiter_id;
+static wos_waitq_t g_yb_wq;
 
 static void pf_spin(uint32_t who, volatile uint64_t *iters)
 {
@@ -1996,17 +2030,239 @@ static void pf_task_b(void *ctx)
     pf_spin(2u, &g_pf_b_iters);
 }
 
-/*
- * Dijalankan dari bootstrap. Mengaktifkan preemption, membuat dua task
- * CPU-bound, lalu melayani bootstrap (kwork) setiap kali kontrol kembali.
- * Semua bukti berupa counter; tidak bergantung pada output task.
- */
-static void task_demo_preempt(void)
+/* Helper CPU-bound untuk fase sentinel: menjaga CPU tetap sibuk agar task
+ * sentinel benar-benar di-preempt. */
+static void pf_task_h(void *ctx)
+{
+    (void)ctx;
+    uint64_t start = timer_ticks();
+    uint64_t n = 0;
+    while ((timer_ticks() - start) < 12u) {
+        n++;
+        g_pf_h_iters = n;
+    }
+}
+
+/* Satu task CPU-bound untuk fase layanan bootstrap satu task. */
+static void pf_task_long(void *ctx)
+{
+    (void)ctx;
+    uint64_t start = timer_ticks();
+    uint64_t n = 0;
+    while ((timer_ticks() - start) < 15u) {
+        n++;
+        g_pf_long_iters = n;
+    }
+}
+
+static void yb_waiter(void *ctx)
+{
+    (void)ctx;
+    g_yb_blocked = 1;
+    (void)task_block_on(&g_yb_wq);
+    g_yb_woken = 1;
+}
+
+static void yb_spinner(void *ctx)
+{
+    (void)ctx;
+    uint64_t start = timer_ticks();
+    uint64_t n = 0;
+    while ((timer_ticks() - start) < 8u) {
+        n++;
+        g_yb_iters = n;
+    }
+    (void)task_wake(g_yb_waiter_id);
+    while ((timer_ticks() - start) < 14u) {
+        n++;
+        g_yb_iters = n;
+    }
+}
+
+static void yb_yielder(void *ctx)
+{
+    (void)ctx;
+    for (int i = 0; i < 3; i++) {
+        for (volatile int k = 0; k < 2000; k++) {
+        }
+        (void)task_yield();
+        g_yb_yields++;
+    }
+}
+
+/* Bootstrap melayani work queue setiap kali kontrol kembali. */
+static void pf_drain(uint32_t guard)
+{
+    for (uint32_t i = 0; i < guard; i++) {
+        wos_task_stats_t st;
+        task_get_stats(&st);
+        if (st.used == 0)
+            break;
+        if (!task_dispatch()) {
+            if (task_ready_count() == 0)
+                break;
+            continue;
+        }
+        g_pf_boot_runs++;
+        (void)kwork_run(KWORK_DEFAULT_BUDGET);
+    }
+}
+
+/* Urutan harus berselang-seling antara a dan b, tanpa duplikat berurutan. */
+static int pf_check_order(wos_task_id_t a, wos_task_id_t b, uint32_t *len,
+                          uint32_t *dups)
+{
+    uint32_t n = task_handoff_count();
+    *len = n;
+    *dups = 0;
+    if (n < 4)
+        return 0;
+
+    wos_task_id_t prev = 0;
+    int seen_a = 0, seen_b = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        wos_task_id_t id = task_handoff_at(i);
+        if (id != a && id != b)
+            return 0;
+        if (id == prev)
+            (*dups)++;
+        if (id == a)
+            seen_a = 1;
+        if (id == b)
+            seen_b = 1;
+        prev = id;
+    }
+    return (seen_a && seen_b && *dups == 0) ? 1 : 0;
+}
+
+static void pf_phase_two_cpu(void)
 {
     wos_task_stats_t s0, s1;
+    task_get_stats(&s0);
+
+    task_handoff_record_start();
+    wos_task_id_t a = task_create("pf-a", pf_task_a, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t b = task_create("pf-b", pf_task_b, 0, WOS_TASK_STACK_MIN);
+    if (a != 0 && b != 0)
+        pf_drain(PF_LOOP_GUARD);
+    task_handoff_record_stop();
+
+    task_get_stats(&s1);
+    g_pf_switches = (uint32_t)(s1.preemptions - s0.preemptions);
+    g_pf_service = (uint32_t)(s1.service_returns - s0.service_returns);
+    g_pf_resumes = (uint32_t)(s1.irq_frame_resumes - s0.irq_frame_resumes);
+    g_pf_used_left = s1.used;
+
+    g_pf_order_a = a;
+    g_pf_order_b = b;
+    g_pf_order_ok = pf_check_order(a, b, &g_pf_order_len, &g_pf_order_dups);
+    for (uint32_t i = 0; i < 6; i++)
+        g_pf_ord[i] = task_handoff_at(i);
+}
+
+static void pf_phase_sentinel(void)
+{
+    g_sent_fail = 0;
+    g_sent_fail_reg = 0;
+    g_sent_preempted = 0;
+    g_sent_rsp = 0;
+    g_sent_target = 0;
+    g_sent_sw_before = 0;
+    g_pf_h_iters = 0;
+
+    wos_task_stats_t s0, s1;
+    task_get_stats(&s0);
+    wos_task_id_t s = task_create("pf-s", task_sentinel_entry, 0,
+                                  WOS_TASK_STACK_MIN);
+    wos_task_id_t h = task_create("pf-h", pf_task_h, 0, WOS_TASK_STACK_MIN);
+    if (s == 0 || h == 0) {
+        g_pf_sentinel_ok = 0;
+        return;
+    }
+    task_handoff_record_start();
+    pf_drain(PF_LOOP_GUARD);
+    task_handoff_record_stop();
+    task_get_stats(&s1);
+    g_pf_sent_switches = (uint32_t)(s1.preemptions - s0.preemptions);
+
+
+    g_pf_sentinel_ok = (g_sent_fail == 0 && g_sent_preempted == 1 &&
+                        g_sent_rsp != 0)
+                           ? 1
+                           : 0;
+}
+
+static void pf_phase_single(void)
+{
+    wos_task_stats_t s0, s1;
+    task_get_stats(&s0);
+    g_pf_long_iters = 0;
+
+    wos_task_id_t t = task_create("pf-1", pf_task_long, 0, WOS_TASK_STACK_MIN);
+    if (t != 0)
+        pf_drain(PF_LOOP_GUARD);
+
+    task_get_stats(&s1);
+    g_pf_single_service = (uint32_t)(s1.service_returns - s0.service_returns);
+    g_pf_single_ok = (t != 0 && g_pf_single_service > 0 &&
+                      g_pf_long_iters > 0 && s1.used == 0)
+                         ? 1
+                         : 0;
+}
+
+static void pf_phase_yield_block(void)
+{
+    g_yb_blocked = 0;
+    g_yb_woken = 0;
+    g_yb_yields = 0;
+    g_yb_iters = 0;
+    memset(&g_yb_wq, 0, sizeof(g_yb_wq));
+    if (!wos_waitq_init(&g_yb_wq)) {
+        g_pf_yb_ok = 0;
+        return;
+    }
+
+    g_yb_waiter_id = task_create("pf-w", yb_waiter, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t y = task_create("pf-y", yb_yielder, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t z = task_create("pf-z", yb_spinner, 0, WOS_TASK_STACK_MIN);
+    if (g_yb_waiter_id == 0 || y == 0 || z == 0) {
+        g_pf_yb_ok = 0;
+        return;
+    }
+    pf_drain(PF_LOOP_GUARD);
+
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    g_pf_yb_ok = (g_yb_blocked == 1 && g_yb_woken == 1 && g_yb_yields == 3 &&
+                  st.used == 0 && st.queued == 0 &&
+                  task_check_invariants() == 0)
+                     ? 1
+                     : 0;
+}
+
+/* Jendela bootstrap yang disengaja: timer harus memanggil prepare dan
+ * menolak preemption karena g_current == 0. */
+static void pf_bootstrap_window(void)
+{
+    wos_task_stats_t s0, s1;
+    task_get_stats(&s0);
+    uint64_t t0 = timer_ticks();
+    while ((timer_ticks() - t0) < 2u)
+        __asm__ volatile("pause");
+    task_get_stats(&s1);
+    g_pf_bootstrap_skips = (uint32_t)(s1.preempt_skipped_bootstrap -
+                                      s0.preempt_skipped_bootstrap);
+    g_pf_bootstrap_ok = (g_pf_bootstrap_skips > 0) ? 1 : 0;
+}
+
+static void task_demo_preempt(void)
+{
+    wos_task_stats_t st;
 
     g_pf_a_iters = 0;
     g_pf_b_iters = 0;
+    g_pf_h_iters = 0;
+    g_pf_long_iters = 0;
     g_pf_owner = 0;
     g_pf_handoffs = 0;
     g_pf_boot_runs = 0;
@@ -2014,7 +2270,15 @@ static void task_demo_preempt(void)
     g_pf_resumes = 0;
     g_pf_service = 0;
     g_pf_used_left = 0;
-    g_pf_ok = 0;
+    g_pf_order_len = 0;
+    g_pf_order_dups = 0;
+    g_pf_order_ok = 0;
+    g_pf_sentinel_ok = 0;
+    g_pf_single_ok = 0;
+    g_pf_single_service = 0;
+    g_pf_bootstrap_skips = 0;
+    g_pf_bootstrap_ok = 0;
+    g_pf_yb_ok = 0;
 
     if (!timer_running() || !irq_interrupts_enabled() ||
         irq_in_interrupt_context()) {
@@ -2025,62 +2289,42 @@ static void task_demo_preempt(void)
     }
     g_pf_skipped = 0;
 
-    task_get_stats(&s0);
-
     /* Demo lama berjalan dengan preemption mati; mulai di sini. */
     task_preempt_enable();
 
-    wos_task_id_t a = task_create("pf-a", pf_task_a, 0, WOS_TASK_STACK_MIN);
-    wos_task_id_t b = task_create("pf-b", pf_task_b, 0, WOS_TASK_STACK_MIN);
+    pf_phase_two_cpu();
+    pf_phase_sentinel();
+    pf_phase_single();
+    pf_phase_yield_block();
+    pf_bootstrap_window();
 
-    if (a != 0 && b != 0) {
-        for (uint32_t i = 0; i < PF_LOOP_GUARD; i++) {
-            task_get_stats(&s1);
-            if (s1.used == 0)
-                break;
-            if (!task_dispatch()) {
-                if (task_ready_count() == 0)
-                    break;
-                continue;
-            }
-            /* Bootstrap kembali: kesempatan layanan shell/work queue. */
-            g_pf_boot_runs++;
-            (void)kwork_run(KWORK_DEFAULT_BUDGET);
-        }
-    }
-
-    task_get_stats(&s1);
-    g_pf_switches = (uint32_t)(s1.preemptions - s0.preemptions);
-    g_pf_resumes = (uint32_t)(s1.irq_frame_resumes - s0.irq_frame_resumes);
-    g_pf_service = (uint32_t)(s1.service_returns - s0.service_returns);
-    g_pf_used_left = s1.used;
+    task_get_stats(&st);
 
     int iters_ok = (g_pf_a_iters > 0 && g_pf_b_iters > 0) ? 1 : 0;
     int preempt_ok = (g_pf_switches > 0) ? 1 : 0;
-    /* N8.2.4.2: preemptions menghitung seluruh keberangkatan task; kurangi
-     * return layanan untuk mendapatkan switch task-to-task yang murni. */
-    uint32_t task_switches =
-        (g_pf_switches >= g_pf_service) ? (g_pf_switches - g_pf_service) : 0;
-    int task_ok = (task_switches > 0) ? 1 : 0;
+    int task_ok = (g_pf_switches > g_pf_service) ? 1 : 0;
     int resume_ok = (g_pf_resumes > 0) ? 1 : 0;
     int service_ok = (g_pf_service > 0) ? 1 : 0;
     int interleave_ok = (g_pf_handoffs > 1) ? 1 : 0;
+    int canary_ok = (st.canary_failures == 0) ? 1 : 0;
+
 #ifdef WOS_FAULT_SWITCH_WINDOW
-    /* Build fault-injection memang menyuntikkan pelanggaran guard. */
-    int violations_ok = 1;
+    int violations_ok = 1; /* build fault-injection menyuntikkan pelanggaran */
 #else
-    int violations_ok = (s1.switch_violations == 0) ? 1 : 0;
+    int violations_ok = (st.switch_violations == 0) ? 1 : 0;
 #endif
-    int clean_ok = (a != 0 && b != 0 && g_pf_used_left == 0 &&
-                    s1.queued == 0 && s1.stack_bytes == 0 &&
-                    violations_ok &&
+
+    int clean_ok = (g_pf_used_left == 0 && st.used == 0 && st.queued == 0 &&
+                    st.stack_bytes == 0 && violations_ok && canary_ok &&
                     task_check_invariants() == 0 &&
                     task_waitq_corruption() == 0)
                        ? 1
                        : 0;
 
-    g_pf_ok = (iters_ok && preempt_ok && task_ok && resume_ok && service_ok &&
-               interleave_ok && clean_ok)
+    g_pf_ok = (iters_ok && preempt_ok && task_ok && resume_ok &&
+               service_ok && interleave_ok && g_pf_order_ok &&
+               g_pf_sentinel_ok && g_pf_single_ok && g_pf_bootstrap_ok &&
+               g_pf_yb_ok && clean_ok)
                   ? 1
                   : 0;
 
@@ -2089,7 +2333,9 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_handoffs", g_pf_handoffs);
     kprintf_kv("pf_boot_runs", g_pf_boot_runs);
     kprintf_kv("pf_switches", g_pf_switches);
-    kprintf_kv("pf_task_switches", task_switches);
+    kprintf_kv("pf_task_switches",
+               (g_pf_switches > g_pf_service) ? (g_pf_switches - g_pf_service)
+                                              : 0);
     kprintf_kv("pf_resumes", g_pf_resumes);
     kprintf_kv("pf_service", g_pf_service);
     kprintf_kv("pf_used_left", g_pf_used_left);
@@ -2099,6 +2345,33 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_resume_ok", resume_ok);
     kprintf_kv("pf_service_ok", service_ok);
     kprintf_kv("pf_interleave_ok", interleave_ok);
+    kprintf_kv("pf_order_len", g_pf_order_len);
+    kprintf_kv("pf_order_dups", g_pf_order_dups);
+    kprintf_kv("pf_order_ok", g_pf_order_ok);
+    kprintf_kv("pf_order_a", g_pf_order_a);
+    kprintf_kv("pf_order_b", g_pf_order_b);
+    kprintf_kv("pf_ord0", g_pf_ord[0]);
+    kprintf_kv("pf_ord1", g_pf_ord[1]);
+    kprintf_kv("pf_ord2", g_pf_ord[2]);
+    kprintf_kv("pf_ord3", g_pf_ord[3]);
+    kprintf_kv("pf_ord4", g_pf_ord[4]);
+    kprintf_kv("pf_ord5", g_pf_ord[5]);
+    kprintf_kv("pf_h_iters", g_pf_h_iters);
+    kprintf_kv("pf_sent_switches", g_pf_sent_switches);
+    kprintf_kv("pf_sent_loops", g_sent_loops);
+    kprintf_kv("pf_sentinel_ok", g_pf_sentinel_ok);
+    kprintf_kv("pf_sentinel_fail_reg", g_sent_fail_reg);
+    kprintf_kv("pf_sentinel_preempted", g_sent_preempted);
+    kprintf_kv("pf_canary", st.canary_failures);
+    kprintf_kv("pf_canary_ok", canary_ok);
+    kprintf_kv("pf_single_service", g_pf_single_service);
+    kprintf_kv("pf_single_ok", g_pf_single_ok);
+    kprintf_kv("pf_bootstrap_skips", g_pf_bootstrap_skips);
+    kprintf_kv("pf_bootstrap_skip_ok", g_pf_bootstrap_ok);
+    kprintf_kv("pf_yb_ok", g_pf_yb_ok);
+    kprintf_kv("pf_yb_blocked", g_yb_blocked);
+    kprintf_kv("pf_yb_woken", g_yb_woken);
+    kprintf_kv("pf_yb_yields", g_yb_yields);
     kprintf_kv("pf_clean_ok", clean_ok);
     kprintf_kv("pf_skipped", 0);
     kprintf_kv("pf_ok", g_pf_ok);

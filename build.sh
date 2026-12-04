@@ -67,7 +67,7 @@ for src in $KSRC; do
     KOBJS+=("$OBJK/$src.o")
     echo "   cc  kernel/$src.c"
 done
-for src in entry isr irq_stubs task_switch; do
+for src in entry isr irq_stubs task_switch task_sentinel; do
     "$CC" --target=x86_64-unknown-none -c "$ROOT/kernel/src/$src.S" -o "$OBJK/$src.o"
     KOBJS+=("$OBJK/$src.o")
     echo "   as  kernel/$src.S"
