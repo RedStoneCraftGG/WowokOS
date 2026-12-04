@@ -2729,6 +2729,80 @@ korupsi pada pemeriksaan akhir.
 
 26 suite, 10975 assertion, 0 gagal (preempt 302).
 
+## N8.2 — Preemptive Scheduler (CLOSED)
+
+### Ringkasan suite host
+
+| Suite | Assertion |
+|---|---|
+| `test_preempt.exe` | **302** |
+| 25 suite lain (N1–N7.7) | 10673 |
+| **Total** | **26 suite / 10975 assertion, 0 gagal** |
+
+### Cakupan test N8.2
+
+| Area | Host | QEMU |
+|---|---|---|
+| Identitas `g_current` / W0 | P01–P02, P13 | boot normal |
+| `ctx_kind` + invariant | P03, P23–P25 | invariant 0 |
+| Quantum + FIFO plan | P04–P05 | urutan runtime |
+| Deadline layanan | P06–P09, P15, P26 | `pf_service`, `pf_single_ok` |
+| Nested block/unblock | P19–P20 | V01 (block di jendela fault) |
+| Enable bootstrap-only | P21–P22 | demo |
+| Frame IRQ validasi | P14, P17–P18 | `pf_sentinel_ok` |
+| Ring handoff | P27 | `pf_order_ok` |
+| Canary | P28 | `pf_canary` |
+| Register sentinel | — (butuh asm) | `pf_sentinel_ok` |
+| Yield/block/wake | — | `pf_yb_ok` |
+| Bootstrap skip | P11 | `pf_bootstrap_skip_ok` |
+
+### Bukti QEMU+OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `BOOTOK` 1×, `pf_ok=1` |
+| Register sentinel | `pf_sentinel_ok=1`, `pf_sentinel_fail_reg=0`, `pf_sentinel_preempted=1`, `pf_sent_loops>0` |
+| Canary | `pf_canary=0`, `pf_canary_ok=1` |
+| Urutan round-robin | `pf_order_len=24`, `pf_order_dups=0`, `pf_order_ok=1`, ID 5888/4609 berselang |
+| Layanan satu task | `pf_single_service=1`, `pf_single_ok=1` |
+| Bootstrap skip | `pf_bootstrap_skips=2`, `pf_bootstrap_skip_ok=1` |
+| Yield/block/wake | `pf_yb_ok=1`, `pf_yb_blocked=1`, `pf_yb_woken=1`, `pf_yb_yields=3` |
+| Invarian | `task_switch_violations=0`, `task_invariants=0`, `timer_eoi_matches=1`, `timer_spurious=0`, `timer_stray=0` |
+| TCAL | exit 33, `timer_ready=0`, `pf_skipped=1`, `pf_ok=0` |
+| V01 | exit 33, `task_switch_violations=3`, `pf_ok=1` |
+| QMP keyboard | `input: 14 assert` lulus |
+| IPC keyboard | `ipc-kbd: 11 assert` lulus |
+| CI penuh | **89 ok, exit 0, 19m02s** |
+
+Catatan bukti: hanya **6 dari 24** ID round-robin dicetak ke serial
+(`pf_ord0..pf_ord5`). Dua puluh empat entri penuh diperiksa di dalam kernel
+oleh `pf_check_order()`; 18 sisanya tidak tersedia sebagai observasi mentah di
+log. Urutan lengkap ditentukan oleh invariant yang diperiksa (hanya dua ID,
+tanpa duplikat berurutan).
+
+### Kontrol negatif
+
+| Mutasi | Bukti |
+|---|---|
+| Tukar `popq %r9/%r10` di `task_irq_resume` | `pf_sentinel_ok=0`, `pf_sentinel_fail_reg=9`, `pf_ok=0` |
+| Hilangkan `rq_push` task yang di-preempt | `pf_order_ok=0`, `pf_clean_ok=0`, `pf_ok=0` |
+| Rusak canary via `task_test_corrupt_canary` | `canary_failures=1` (P28) |
+
+### Temuan L2/L3/L5/L6/L7
+
+| ID | Status | Alasan |
+|---|---|---|
+| L2 | Ditunda | Counter asm `incq` wrap di 2⁶⁴; tidak saturasi. Tidak tercapai praktis; perubahan akan menyentuh jalur assembly |
+| L3 | Intentional | Switch tertunda dapat dieksekusi epilog IRQ mana pun setelah prepare ditahan; frame lengkap, bukan defect |
+| L5 | Intentional | Quantum didekrementasi saat bootstrap; dispatch selalu mereset |
+| L6 | Dokumentasi | `task_get_info().context` hanya valid untuk `ctx_kind == COOP` |
+| L7 | Ditunda | Batas 16 dispatch `ipckbd`; return layanan mengonsumsi iterasi. Tidak terbukti defect |
+
+### Lingkungan
+
+Seluruh bukti runtime berasal dari **QEMU + OVMF**. Tidak ada klaim validasi
+hardware fisik, VMware, atau SMP.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

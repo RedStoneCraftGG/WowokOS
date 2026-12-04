@@ -2575,6 +2575,114 @@ yang di-preempt → `pf_order_ok=0`; canary dirusak lewat hook host →
 
 Host: 26 suite, 10975 assertion, 0 gagal (preempt 302).
 
+## N8.2 — Preemptive Scheduler (CLOSED)
+
+### Kontrak scheduler
+
+- x86-64, single-core, ring 0. Tanpa SMP, tanpa prioritas, tanpa FPU/SSE.
+- Round-robin preemptive dengan LAPIC periodik 100 Hz; quantum **satu tick**
+  (nominal 10 ms).
+- Bootstrap adalah konteks ID 0, bukan task, dan **tidak dapat di-preempt**.
+- Deadline layanan bootstrap **10 tick** (nominal 100 ms) supaya shell dan
+  work queue tetap terlayani saat ada task CPU-bound.
+- `task_yield()` kooperatif tetap didukung; yield/block/exit selalu kembali
+  ke bootstrap.
+- Preemption diaktifkan eksplisit dari bootstrap (`task_preempt_enable()`);
+  demo lama berjalan dengan preemption mati agar determinisme pengukurannya
+  tidak berubah.
+
+### Jalur context switch
+
+| Jalur | Mekanisme | IF |
+|---|---|---|
+| IRQ → IRQ | frame target dimuat, pop 15 GPR, `iretq` | 0 sampai `iretq` |
+| IRQ → COOP | 10 field kooperatif, `sti` setelah `rsp` target valid, `jmp` | 0→1 via `sti` |
+| COOP → IRQ | `task_switch_irq_from_coop()` simpan bootstrap, lalu `iretq` | 0 sampai `iretq` |
+| IRQ → bootstrap | jalur COOP menuju `g_bootstrap_ctx` | 0→1 via `sti` |
+| Task → bootstrap | yield/block/exit; IF=0 sampai switch | 0→1 di ekor switch |
+
+- **Frame IRQ: 160 byte** — 15 GPR (120 B) + vector + error (16 B) +
+  rip/cs/rflags (24 B). Tidak ada rsp/ss karena interrupt ring 0.
+- **Context kooperatif: 80 byte** — r15, r14, r13, r12, rbx, rbp, rsp, rip,
+  rflags, rdi (static assert utuh).
+- **`ctx_kind`** — `WOS_CTX_COOP` atau `WOS_CTX_IRQ`; hanya IRQ yang boleh
+  dilanjutkan lewat `irq_rsp`.
+- **`irq_rsp`** — diisi epilog IRQ tepat setelah frame disimpan; dikosongkan
+  pada setiap transisi COOP (yield/block/exit/task baru); divalidasi harus di
+  dalam stack task, selaras 8 byte, dan menyisakan 160 byte.
+- **IF/guard** — interrupt gate menahan IF=0 sepanjang handler; tidak ada
+  nesting; `sti` hanya dieksekusi setelah stack target valid; `iretq`
+  memulihkan IF dari frame. `task_switch_guard` adalah **detektor**, bukan
+  pelindung: nilainya 1 hanya selama pertukaran register/stack.
+- **RSP** — diuji sebagai invarian posisi stack, bukan ditimpa sentinel.
+- **GPR sentinel** — seluruh **15 GPR** yang disimpan stub IRQ diuji
+  (rax, rcx, rdx, rbx, rbp, rsi, rdi, r8–r15); `rcx` memakai target tick.
+- **FPU/SSE tidak disimpan** — kernel dibangun dengan `-mgeneral-regs-only`,
+  `-mno-sse`, `-mno-80387`.
+
+### Kontrol preemption
+
+- `task_preempt_block()` / `task_preempt_unblock()` bersarang dengan kedalaman
+  `uint32`; **tidak** mematikan interrupt, hanya menahan keputusan scheduler.
+- Overflow (block pada maksimum) dan underflow (unblock pada 0) ditolak dan
+  dihitung; kedalaman tidak pernah wrap. Preemption eligible hanya di
+  kedalaman 0.
+- `task_preempt_enable()` hanya dari bootstrap (`g_current == 0`, bukan ISR),
+  idempoten, dan menolak tanpa mengubah state bila dipanggil dari task/ISR.
+
+### Diagnostik
+
+| Metrik | Arti tepat |
+|---|---|
+| `switches` | total context switch yang dieksekusi (kooperatif + preemption) |
+| `preempt_decisions` | jumlah **plan** task→task dari `task_preempt_prepare()` |
+| `preemptions` | keberangkatan task yang **dieksekusi**, dihitung di `irq_stubs.S` setelah frame disimpan (task→task + layanan) |
+| `task_switches` | **turunan**: `preemptions - service_returns`; tidak ada counter terpisah |
+| `service_decisions` | jumlah plan yang memilih bootstrap |
+| `service_returns` | jumlah bootstrap yang benar-benar di-resume lewat layanan |
+| `irq_resume_planned` | jumlah plan yang memilih target ber-`ctx_kind` IRQ |
+| `irq_frame_resumes` | jumlah `task_irq_resume` yang benar-benar dieksekusi (asm) |
+| `pf_switches` | delta `preemptions` selama fase dua task |
+| `pf_task_switches` | `pf_switches - pf_service` |
+| `pf_service` | delta `service_returns` |
+| `pf_order_len` | jumlah entri ring handoff yang diperiksa (maks 24) |
+| `pf_order_dups` | jumlah ID sama berurutan (harus 0) |
+| `pf_sentinel_ok` | 1 bila 15 GPR utuh dan preemption nyata terjadi |
+| `pf_canary` | `canary_failures` setelah seluruh task direap |
+| `pf_single_ok` | layanan bootstrap dengan satu task berhasil |
+| `pf_bootstrap_skip_ok` | `preempt_skipped_bootstrap` bertambah di jendela bootstrap |
+| `pf_yb_ok` | fase yield/block/wake berhasil |
+
+Plan, eksekusi, dan simulasi host tidak dicampur: `preemptions` dan
+`irq_frame_resumes` hanya bertambah di runtime (0 di host), sedangkan
+`preempt_decisions`/`irq_resume_planned` adalah plan.
+
+### Bukti runtime
+
+- Lingkungan: **QEMU + OVMF saja**; tidak ada klaim validasi hardware fisik.
+- Boot normal: `pf_ok=1`, `pf_order_a=5888`, `pf_order_b=4609`, urutan
+  berselang-seling, `pf_sentinel_ok=1`, `pf_canary=0`, `pf_single_ok=1`,
+  `pf_bootstrap_skip_ok=1`, `pf_yb_ok=1`, `task_switch_violations=0`,
+  `task_invariants=0`, `timer_eoi_matches=1`.
+- TCAL: `pf_skipped=1`, `pf_ok=0`.
+- V01 (`WOS_FAULT_SWITCH_WINDOW`): `task_switch_violations=3`, `pf_ok=1`.
+- QMP keyboard dan IPC-keyboard (`ipc-kbd: 11 assert`) lulus.
+- Kontrol negatif: swap `popq %r9/%r10` → `pf_sentinel_fail_reg=9`;
+  menghapus `rq_push` task yang di-preempt → `pf_order_ok=0`; canary dirusak
+  lewat hook host → `canary_failures=1`.
+- Hanya **6 dari 24** ID round-robin yang dicetak ke serial; 24 entri penuh
+  diperiksa di dalam kernel (alternasi tanpa duplikat).
+
+### Temuan L2/L3/L5/L6/L7 (status)
+
+| ID | Status | Catatan |
+|---|---|---|
+| L2 | **Ditunda (dokumentasi)** | `task_preempt_switch_count`/`task_irq_resume_count` memakai `incq` dan wrap di 2⁶⁴; tidak saturasi. Tidak tercapai secara praktis; tidak diubah karena menyentuh jalur assembly |
+| L3 | **Intentional (dokumentasi)** | Epilog IRQ bersama dapat mengeksekusi switch tertunda dari vektor non-timer setelah prepare ditahan (mis. `g_preempt_disable`). Frame tetap lengkap; bukan defect |
+| L5 | **Intentional (dokumentasi)** | `task_tick()` mendekrementasi quantum juga saat bootstrap berjalan; setiap dispatch mereset quantum sehingga tidak berpengaruh |
+| L6 | **Dokumentasi** | `task_get_info().context` hanya bermakna bila `ctx_kind == WOS_CTX_COOP`; untuk IRQ ia menyimpan context kooperatif lama dan tidak boleh dipakai untuk resume |
+| L7 | **Ditunda (dokumentasi)** | Loop `ipckbd` dibatasi 16 dispatch; return layanan mengonsumsi satu iterasi. Tidak terbukti sebagai defect (CI hijau); batas dapat dilonggarkan di milestone lain |
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |
