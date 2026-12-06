@@ -1,0 +1,543 @@
+/*
+ * WowokOS Next - unit test system call (N8.3.2)
+ *
+ * Seluruh test di sini HOST test. Yang dibuktikan: layout frame, kebijakan
+ * dispatch, validasi nomor, akuntansi counter, dan urutan inisialisasi MSR.
+ *
+ * TIDAK dibuktikan di sini: instruksi SYSCALL, IRETQ, sanitasi RFLAGS oleh
+ * stub, atau restorasi register oleh assembly. Itu hanya dapat dibuktikan di
+ * QEMU (lihat demo syscall di kernel/src/main.c).
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wos/cpu.h"
+#include "wos/syscall.h"
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (cond) {                                                     \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);    \
+        }                                                               \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                  \
+    do {                                                                \
+        long long _a = (long long)(a);                                  \
+        long long _b = (long long)(b);                                  \
+        if (_a == _b) {                                                 \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s == %s (%lld != %lld)\n", __FILE__, \
+                   __LINE__, #a, #b, _a, _b);                           \
+        }                                                               \
+    } while (0)
+
+/* ------------------------- shim host ------------------------- */
+
+static int g_if = 1;
+static int g_in_isr;
+static uint64_t g_ticks = 1000;
+static uint64_t g_task_id;
+static int g_yield_result = 1;
+
+uint64_t sys_test_irq_save(void)
+{
+    uint64_t flags = (uint64_t)(g_if & 1);
+    g_if = 0;
+    return flags;
+}
+
+void sys_test_irq_restore(uint64_t flags)
+{
+    g_if = (int)(flags & 1u);
+}
+
+int sys_test_if_enabled(void)
+{
+    return g_if;
+}
+
+int sys_test_in_interrupt(void)
+{
+    return g_in_isr;
+}
+
+uint64_t sys_test_ticks(void)
+{
+    return g_ticks;
+}
+
+uint64_t sys_test_task_id(void)
+{
+    return g_task_id;
+}
+
+int sys_test_yield(void)
+{
+    return g_yield_result;
+}
+
+/* ------------------------- mock MSR ------------------------- */
+
+#define MSR_EFER_T 0xC0000080u
+#define MSR_STAR_T 0xC0000081u
+#define MSR_LSTAR_T 0xC0000082u
+#define MSR_FMASK_T 0xC0000084u
+
+static uint64_t g_efer = (1ULL << 11); /* NXE aktif, SCE mati */
+static uint64_t g_star;
+static uint64_t g_lstar;
+static uint64_t g_fmask;
+static int g_msr_order[8];
+static int g_msr_order_n;
+static int g_star_stuck;   /* baca STAR selalu salah */
+static int g_lstar_stuck;
+static int g_fmask_stuck;
+static int g_sce_stuck;    /* tulis EFER tidak pernah menyalakan SCE */
+
+uint64_t sys_test_read_msr(uint32_t msr)
+{
+    switch (msr) {
+    case MSR_EFER_T: return g_efer;
+    case MSR_STAR_T: return g_star_stuck ? (g_star ^ 1u) : g_star;
+    case MSR_LSTAR_T: return g_lstar_stuck ? (g_lstar ^ 1u) : g_lstar;
+    case MSR_FMASK_T: return g_fmask_stuck ? 0u : g_fmask;
+    default: return 0;
+    }
+}
+
+void sys_test_write_msr(uint32_t msr, uint64_t value)
+{
+    if (g_msr_order_n < 8)
+        g_msr_order[g_msr_order_n++] = (int)msr;
+
+    switch (msr) {
+    case MSR_EFER_T:
+        g_efer = g_sce_stuck ? (value & ~1ULL) : value;
+        break;
+    case MSR_STAR_T: g_star = value; break;
+    case MSR_LSTAR_T: g_lstar = value; break;
+    case MSR_FMASK_T: g_fmask = value; break;
+    default: break;
+    }
+}
+
+int sys_test_cpu_has(const wos_cpu_t *c, int feat)
+{
+    if (feat != WOS_FEAT_SYSCALL)
+        return 0;
+    return c != 0 && c->has_ext && (c->e_edx & (1u << 11)) != 0;
+}
+
+static void msr_reset(void)
+{
+    g_efer = (1ULL << 11);
+    g_star = g_lstar = g_fmask = 0;
+    g_msr_order_n = 0;
+    g_star_stuck = g_lstar_stuck = g_fmask_stuck = g_sce_stuck = 0;
+}
+
+static wos_cpu_t cpu_with_syscall(void)
+{
+    wos_cpu_t c;
+    memset(&c, 0, sizeof(c));
+    c.has_ext = 1;
+    c.e_edx = (1u << 11);
+    return c;
+}
+
+static wos_cpu_t cpu_without_syscall(void)
+{
+    wos_cpu_t c;
+    memset(&c, 0, sizeof(c));
+    c.has_ext = 1;
+    c.e_edx = 0;
+    return c;
+}
+
+/* ------------------------- helper frame ------------------------- */
+
+static wos_syscall_frame_t make_frame(uint64_t nr)
+{
+    wos_syscall_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.rax = nr;
+    f.rflags = 0x202; /* IF=1 */
+    f.cs = 0x08;
+    return f;
+}
+
+static void env_reset(void)
+{
+    g_if = 1;
+    g_in_isr = 0;
+    g_task_id = 0;
+    g_yield_result = 1;
+    g_ticks = 1000;
+    msr_reset();
+    syscall_test_reset();
+}
+
+/* ------------------------- test layout ------------------------- */
+
+static void test_frame_layout(void)
+{
+    CHECK_EQ(sizeof(wos_syscall_frame_t), 160);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r15), 0);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r14), 8);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r13), 16);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r12), 24);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r11), 32);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r10), 40);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r9), 48);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, r8), 56);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rbp), 64);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rdi), 72);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rsi), 80);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rdx), 88);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rcx), 96);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rbx), 104);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rax), 112);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, vector), 120);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, error), 128);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rip), 136);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, cs), 144);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rflags), 152);
+
+    /* Prefiks harus identik dengan frame exception, tetapi ukuran berbeda. */
+    CHECK_EQ(sizeof(wos_regs_t), 176);
+    CHECK_EQ(offsetof(wos_regs_t, rax), offsetof(wos_syscall_frame_t, rax));
+    CHECK_EQ(offsetof(wos_regs_t, rflags), offsetof(wos_syscall_frame_t, rflags));
+    CHECK_EQ(offsetof(wos_regs_t, rsp), 160);
+    CHECK_EQ(offsetof(wos_regs_t, ss), 168);
+}
+
+/* ------------------------- test dispatch ------------------------- */
+
+static void test_basic_calls(void)
+{
+    env_reset();
+    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+
+    env_reset();
+    f = make_frame(WOS_SYS_GET_TASK_ID);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0); /* bootstrap */
+
+    g_task_id = 0x1234;
+    f = make_frame(WOS_SYS_GET_TASK_ID);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0x1234);
+
+    g_ticks = 424242;
+    f = make_frame(WOS_SYS_GET_TICKS);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 424242);
+
+    env_reset();
+    f = make_frame(WOS_SYS_YIELD);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY); /* bootstrap */
+
+    g_task_id = 7;
+    g_yield_result = 1;
+    f = make_frame(WOS_SYS_YIELD);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+
+    g_yield_result = 0;
+    f = make_frame(WOS_SYS_YIELD);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY);
+
+    env_reset();
+    f = make_frame(4); /* reserved, NULL */
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
+
+    f = make_frame(WOS_SYS_COUNT);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
+
+    f = make_frame(9999);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.enosys, 3);
+}
+
+static void test_isr_rejected(void)
+{
+    env_reset();
+    g_in_isr = 1;
+    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.from_isr, 1);
+    CHECK_EQ(st.in_dispatch, 0); /* keluar seimbang */
+
+    /* Kembali normal: tidak ada sisa status ISR. */
+    g_in_isr = 0;
+    f = make_frame(WOS_SYS_NOP);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+    syscall_get_stats(&st);
+    CHECK_EQ(st.from_isr, 1);
+}
+
+static void test_frame_write_through(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+    memset(&f, 0xCC, sizeof(f));
+    f.rax = WOS_SYS_NOP;
+    f.rflags = 0x202;
+    f.cs = 0x08;
+
+    wos_syscall_frame_t before = f;
+    syscall_dispatch(&f);
+
+    CHECK_EQ((int64_t)f.rax, 0);
+    /* Hanya rax yang boleh berubah: r15..rbx (14 field) dan vector..rflags
+     * (5 field) harus identik. */
+    CHECK_EQ(memcmp(&before.r15, &f.r15, 8 * 14), 0);
+    CHECK_EQ(memcmp(&before.vector, &f.vector, 8 * 5), 0);
+    CHECK_EQ(f.rflags, before.rflags);
+}
+
+static void test_guard_words(void)
+{
+    env_reset();
+    struct {
+        wos_syscall_frame_t f;
+        uint64_t guard[2];
+    } g;
+    memset(&g, 0, sizeof(g));
+    g.f.rax = WOS_SYS_NOP;
+    g.f.rflags = 0x202;
+    g.guard[0] = 0xA5A5A5A5A5A5A5A5ull;
+    g.guard[1] = 0x5A5A5A5A5A5A5A5Aull;
+
+    syscall_dispatch(&g.f);
+
+    CHECK_EQ(g.guard[0], 0xA5A5A5A5A5A5A5A5ull);
+    CHECK_EQ(g.guard[1], 0x5A5A5A5A5A5A5A5Aull);
+}
+
+static void test_null_frame(void)
+{
+    env_reset();
+    syscall_dispatch(0); /* tidak boleh crash */
+    CHECK(1);
+}
+
+/* ------------------------- test counter ------------------------- */
+
+static void test_counter_balance(void)
+{
+    env_reset();
+    for (int i = 0; i < 5; i++) {
+        wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+        syscall_dispatch(&f);
+    }
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.calls, 5);
+    CHECK_EQ(st.in_dispatch, 0);
+    CHECK_EQ(st.in_dispatch_max, 1);
+    CHECK_EQ(st.overflow, 0);
+    CHECK_EQ(st.underflow, 0);
+    CHECK_EQ(st.if_mismatch, 0);
+}
+
+static void test_counter_interleave(void)
+{
+    env_reset();
+    /* Simulasikan task lain yang sedang berada di dalam syscall. */
+    syscall_test_set_in_dispatch(1);
+
+    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    syscall_dispatch(&f);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.calls, 1);
+    CHECK_EQ(st.in_dispatch, 1); /* kembali ke nilai task lain */
+    CHECK_EQ(st.in_dispatch_max, 2);
+
+    syscall_test_leave(); /* task lain selesai */
+    syscall_get_stats(&st);
+    CHECK_EQ(st.in_dispatch, 0);
+    CHECK_EQ(st.underflow, 0);
+}
+
+static void test_counter_overflow(void)
+{
+    env_reset();
+    syscall_test_set_in_dispatch(0xFFFFFFFFu);
+
+    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    syscall_dispatch(&f);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.overflow, 1);
+    CHECK_EQ(st.underflow, 0); /* overflow TIDAK dihitung sebagai underflow */
+    /* Kebijakan terdokumentasi: entry yang tersaturasi tidak menaikkan
+     * in_dispatch, sedangkan leave tetap menurunkan. Selisih satu ini
+     * disengaja dan hanya mungkin terjadi pada nilai yang tak tercapai. */
+    CHECK_EQ(st.in_dispatch, 0xFFFFFFFEu);
+    CHECK_EQ(st.calls, 1);
+}
+
+static void test_counter_underflow(void)
+{
+    env_reset();
+    syscall_test_leave();
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.underflow, 1);
+    CHECK_EQ(st.overflow, 0);
+    CHECK_EQ(st.in_dispatch, 0);
+}
+
+static void test_if_accounting(void)
+{
+    env_reset();
+    g_if = 1;
+    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    syscall_dispatch(&f);
+    CHECK_EQ(g_if, 1); /* IF pemanggil dipertahankan */
+
+    g_if = 0;
+    f = make_frame(WOS_SYS_NOP);
+    f.rflags = 0x2; /* frame mencerminkan IF pemanggil = 0 */
+    syscall_dispatch(&f);
+    CHECK_EQ(g_if, 0);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.calls_if1, 1);
+    CHECK_EQ(st.calls_if0, 1);
+    CHECK_EQ(st.if_mismatch, 0);
+}
+
+/* ------------------------- test init ------------------------- */
+
+static void test_init_no_cpu(void)
+{
+    env_reset();
+    wos_cpu_t c = cpu_without_syscall();
+    CHECK_EQ(syscall_init(&c), 0);
+    CHECK_EQ(syscall_enabled(), 0);
+    CHECK_EQ(g_msr_order_n, 0); /* tidak ada MSR disentuh */
+    CHECK_EQ((int)(g_efer & 1u), 0);
+
+    CHECK_EQ(syscall_init(0), 0);
+    CHECK_EQ(syscall_enabled(), 0);
+}
+
+static void test_init_order_and_values(void)
+{
+    env_reset();
+    wos_cpu_t c = cpu_with_syscall();
+    CHECK_EQ(syscall_init(&c), 1);
+    CHECK_EQ(syscall_enabled(), 1);
+
+    /* STAR, LSTAR, FMASK ditulis sebelum EFER. */
+    CHECK_EQ(g_msr_order_n, 4);
+    CHECK_EQ(g_msr_order[0], (int)MSR_STAR_T);
+    CHECK_EQ(g_msr_order[1], (int)MSR_LSTAR_T);
+    CHECK_EQ(g_msr_order[2], (int)MSR_FMASK_T);
+    CHECK_EQ(g_msr_order[3], (int)MSR_EFER_T);
+
+    CHECK_EQ(g_star, (uint64_t)0x08u << 32);
+    CHECK_EQ(g_lstar, (uint64_t)0x1000u);
+    CHECK_EQ(g_fmask & 0x44700u, (uint64_t)0x44700u);
+    CHECK_EQ((int)(g_efer & 1u), 1);          /* SCE */
+    CHECK((g_efer & (1ULL << 11)) != 0); /* NXE dipertahankan */
+
+    /* Idempoten. */
+    CHECK_EQ(syscall_init(&c), 1);
+    CHECK_EQ(syscall_enabled(), 1);
+}
+
+static void test_init_preserves_nxe_zero(void)
+{
+    env_reset();
+    g_efer = 0; /* NXE tidak aktif sebelum init */
+    wos_cpu_t c = cpu_with_syscall();
+    CHECK_EQ(syscall_init(&c), 1);
+    CHECK_EQ((int)(g_efer & (1ULL << 11)), 0);
+    CHECK_EQ((int)(g_efer & 1u), 1);
+}
+
+static void test_init_rollback_star(void)
+{
+    env_reset();
+    g_star_stuck = 1;
+    wos_cpu_t c = cpu_with_syscall();
+    CHECK_EQ(syscall_init(&c), 0);
+    CHECK_EQ(syscall_enabled(), 0);
+    CHECK_EQ((int)(g_efer & 1u), 0); /* SCE tidak ditinggalkan aktif */
+}
+
+static void test_init_rollback_fmask(void)
+{
+    env_reset();
+    g_fmask_stuck = 1;
+    wos_cpu_t c = cpu_with_syscall();
+    CHECK_EQ(syscall_init(&c), 0);
+    CHECK_EQ(syscall_enabled(), 0);
+    CHECK_EQ((int)(g_efer & 1u), 0);
+}
+
+static void test_init_sce_verify(void)
+{
+    env_reset();
+    g_sce_stuck = 1;
+    wos_cpu_t c = cpu_with_syscall();
+    CHECK_EQ(syscall_init(&c), 0);
+    CHECK_EQ(syscall_enabled(), 0);
+    CHECK_EQ((int)(g_efer & 1u), 0);
+}
+
+int main(void)
+{
+    test_frame_layout();
+    test_basic_calls();
+    test_isr_rejected();
+    test_frame_write_through();
+    test_guard_words();
+    test_null_frame();
+    test_counter_balance();
+    test_counter_interleave();
+    test_counter_overflow();
+    test_counter_underflow();
+    test_if_accounting();
+    test_init_no_cpu();
+    test_init_order_and_values();
+    test_init_preserves_nxe_zero();
+    test_init_rollback_star();
+    test_init_rollback_fmask();
+    test_init_sce_verify();
+
+    printf("%d lulus, %d gagal\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

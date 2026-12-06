@@ -160,6 +160,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-lifecycle.log") (lifecycle task 
     || { cat "$CI/test-preempt.log"; fail "unit test scheduler preemptive gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-preempt.log") (scheduler preemptive: bookkeeping)"
 
+"$ROOT/build/test_syscall.exe" > "$CI/test-syscall.log" 2>&1 \
+    || { cat "$CI/test-syscall.log"; fail "unit test syscall gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-syscall.log") (syscall: layout, dispatch, counter, MSR)"
+
 "$ROOT/build/test_input_ipc.exe" > "$CI/test-input-ipc.log" 2>&1 \
     || { cat "$CI/test-input-ipc.log"; fail "unit test input->ipc gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-input-ipc.log") (input -> ipc)"
@@ -597,6 +601,33 @@ grep -q "pf_canary = 0" "$NORM" || fail "canary stack rusak (hitungan)"
 grep -q "pf_single_ok = 1" "$NORM" || fail "layanan bootstrap satu task gagal"
 grep -q "pf_bootstrap_skip_ok = 1" "$NORM" || fail "tidak ada bukti preemption dilewati di bootstrap"
 grep -q "pf_yb_ok = 1" "$NORM" || fail "yield/block/wake di bawah preemption gagal"
+
+# N8.3.2: syscall (SYSCALL entry, frame 160 byte, dispatcher C).
+grep -q "sys_enabled = 1" "$NORM" || fail "fasilitas syscall tidak aktif"
+grep -q "sys_init_error = 0" "$NORM" || fail "inisialisasi MSR syscall gagal"
+grep -q "sys_ok = 1" "$NORM" || fail "demo syscall gagal"
+grep -q "sys_nop_ret = 0" "$NORM" || fail "SYS_NOP tidak mengembalikan 0"
+grep -q "sys_id_match = 1" "$NORM" || fail "SYS_GET_TASK_ID bootstrap bukan 0"
+grep -q "sys_ticks_monotonic = 1" "$NORM" || fail "SYS_GET_TICKS tidak monoton"
+grep -q "sys_yield_ret = 0" "$NORM" || fail "SYS_YIELD dari task tidak diterima"
+grep -q "sys_boot_yield_busy = 1" "$NORM" || fail "SYS_YIELD dari bootstrap tidak ditolak"
+grep -q "sys_enosys_ok = 1" "$NORM" || fail "nomor tidak dikenal tidak mengembalikan -ENOSYS"
+grep -q "sys_enosys = 1" "$NORM" || fail "hitungan ENOSYS tidak tepat satu"
+grep -q "sys_guard_ok = 1" "$NORM" || fail "dispatcher menulis melewati frame 160 byte"
+grep -q "sys_regs_ok = 1" "$NORM" || fail "register yang wajib dipertahankan berubah"
+grep -q "sys_regs_changed = 0" "$NORM" || fail "ada register berubah (bitmask bukan 0)"
+grep -q "sys_rsp_ok = 1" "$NORM" || fail "rsp pemanggil tidak dipulihkan tepat"
+grep -q "sys_if0_ok = 1" "$NORM" || fail "syscall IF=0 menyalakan interrupt"
+grep -q "sys_calls_if0 = 1" "$NORM" || fail "jalur IF=0 tidak diuji"
+grep -q "sys_in_dispatch = 0" "$NORM" || fail "akuntansi syscall tidak seimbang"
+grep -q "sys_in_dispatch_max = 2" "$NORM" || fail "syscall tidak pernah tumpang tindih oleh preemption"
+grep -q "sys_overflow = 0" "$NORM" || fail "counter syscall overflow"
+grep -q "sys_underflow = 0" "$NORM" || fail "counter syscall underflow"
+grep -q "sys_if_mismatch = 0" "$NORM" || fail "IF pemanggil tidak dicerminkan stub"
+grep -q "sys_from_isr = 0" "$NORM" || fail "ada syscall dari konteks ISR"
+grep -q "sys_calls = 77" "$NORM" || fail "jumlah syscall tidak tepat (hilang/duplikat)"
+ok "syscall: SYSCALL/return, frame 160 B, 12 GPR utuh, rsp tepat, preemption di tengah syscall"
+
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
 
@@ -779,6 +810,16 @@ grep -q "ipc_stress_skipped = 1" "$CNORM" || fail "tcal: demo stress IPC tidak d
 grep -q "ipc_stress_ok = 0" "$CNORM" || fail "tcal: demo stress IPC berjalan tanpa IF=1"
 grep -q "lc_skipped = 1" "$CNORM" || fail "tcal: demo lifecycle tidak ditandai dilewati"
 grep -q "lc_ok = 0" "$CNORM" || fail "tcal: demo lifecycle berjalan tanpa IF=1"
+grep -q "sys_skipped = 1" "$CNORM" || fail "tcal: demo syscall tidak ditandai dilewati"
+grep -q "sys_calls_if0 = 9" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
+grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
+grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
+grep -q "sys_ok = 1" "$CNORM" || fail "tcal: syscall bootstrap gagal"
+grep -q "sys_skipped = 1" "$CNORM" || fail "tcal: demo syscall tidak ditandai dilewati"
+grep -q "sys_calls_if0 = 9" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
+grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
+grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
+grep -q "sys_ok = 1" "$CNORM" || fail "tcal: syscall bootstrap gagal"
 grep -q "pf_skipped = 1" "$CNORM" || fail "tcal: demo preemption tidak ditandai dilewati"
 grep -q "pf_ok = 0" "$CNORM" || fail "tcal: demo preemption berjalan tanpa timer"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"

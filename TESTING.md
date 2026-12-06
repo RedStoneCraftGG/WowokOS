@@ -2803,6 +2803,79 @@ tanpa duplikat berurutan).
 Seluruh bukti runtime berasal dari **QEMU + OVMF**. Tidak ada klaim validasi
 hardware fisik, VMware, atau SMP.
 
+## N8.3.2 — Syscall Foundation (CLOSED)
+
+### Ringkasan suite host
+
+| Suite | Assertion |
+|---|---|
+| `test_syscall.exe` | **104** |
+| 26 suite lain (N1–N8.2) | 10975 |
+| **Total** | **27 suite / 11079 assertion, 0 gagal** |
+
+### Cakupan `test_syscall.c`
+
+| Area | Bukti host |
+|---|---|
+| Layout frame 160 B + seluruh offset | `sizeof`/`offsetof` runtime, 21 assertion |
+| Prefiks bersama dengan `wos_regs_t` (176 B) | `offsetof` silang, termasuk `rsp=160`/`ss=168` |
+| SYS_NOP / GET_TASK_ID / GET_TICKS / YIELD | dispatch langsung, termasuk bootstrap vs task |
+| Nomor 4, 32, 9999 | `-ENOSYS` dan hitungan `enosys` |
+| Konteks ISR | `-EBUSY` + `from_isr` |
+| Frame write-through | hanya `rax` berubah (r15..rbx dan vector..rflags dibandingkan) |
+| Guard word setelah frame | dua word di luar 160 B tidak tersentuh |
+| Counter seimbang / interleaving | `calls`, `in_dispatch`, `max=2` |
+| Overflow vs underflow | terpisah: `overflow=1` tidak menaikkan `underflow` |
+| IF=1 dan IF=0 | `calls_if1`, `calls_if0`, `if_mismatch=0`, IF dipertahankan |
+| Urutan MSR | STAR, LSTAR, FMASK, lalu EFER (direkam mock) |
+| NXE dipertahankan | EFER awal 0 maupun NXE=1 |
+| Rollback | STAR/FMASK/SCE gagal → `enabled=0`, SCE tidak tertinggal |
+
+Host **tidak** membuktikan instruksi SYSCALL, IRETQ/popfq, sanitasi RFLAGS
+oleh stub, atau preservasi register oleh assembly. Itu hanya dibuktikan di
+QEMU melalui `syscall_probe_preserved()` dan demo.
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `BOOTOK` 1×, `sys_ok=1` |
+| Jumlah panggilan | `sys_calls=77` (9 bootstrap + 35 task A + 33 task B) |
+| IF split | `sys_calls_if1=76`, `sys_calls_if0=1` |
+| Preservasi 12 GPR | `sys_regs_ok=1`, `sys_regs_changed=0` |
+| Restorasi rsp | `sys_rsp_ok=1` |
+| Guard 160 byte | `sys_guard_ok=1` |
+| Preemption di tengah syscall | `sys_in_dispatch_max=2`, `sys_in_dispatch=0` |
+| Counter | `sys_overflow=0`, `sys_underflow=0`, `sys_if_mismatch=0`, `sys_from_isr=0` |
+| ENOSYS | `sys_enosys=1`, `sys_enosys_ok=1` |
+| Yield | `sys_yield_ret=0` (task), `sys_boot_yield_busy=1` |
+| TCAL (IF=0, tanpa timer) | exit 33, `sys_skipped=1`, `sys_calls=9`, `sys_calls_if0=9`, `sys_if0_ok=1`, `sys_if_mismatch=0`, `sys_ok=1` |
+| Invarian lama | `pf_ok=1`, `task_invariants=0`, `task_switch_violations=0` |
+| CI penuh | **91 ok, exit 0, 25m36s** |
+
+### Kontrol negatif
+
+| Mutasi | Bukti yang diharapkan |
+|---|---|
+| Dispatcher menulis melewati 160 B | guard word berubah (host) / `sys_guard_ok=0` (QEMU) |
+| Stub tidak memulihkan satu GPR | `sys_regs_changed` bitmask ≠ 0, `sys_regs_ok=0` |
+| Stub tidak memulihkan rsp | `sys_rsp_ok=0` |
+| Counter tanpa critical section | test interleaving kehilangan satu increment |
+
+### Deviasi IRETQ
+
+`IRETQ` setelah `SYSCALL` gagal (`#GP`) di QEMU 11.1.0 pada `-cpu` default
+maupun `-cpu max`, sementara IRETQ yang sama dari context C, `LRETQ`, dan
+`popfq` + `jmp` berhasil. Frame diverifikasi benar tepat sebelum iretq dan
+error code mengikuti selector CS, sehingga kegagalan ada di jalur IRET
+lingkungan emulasi. Return memakai `popfq` + `jmp`; kontrak register dan
+RFLAGS tetap sama. Rincian di README bagian N8.3.2.
+
+### Lingkungan
+
+Seluruh bukti runtime berasal dari **QEMU + OVMF**. Tidak ada klaim validasi
+hardware fisik, VMware, ring 3, atau SMP.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

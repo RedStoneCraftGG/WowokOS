@@ -2683,6 +2683,164 @@ Plan, eksekusi, dan simulasi host tidak dicampur: `preemptions` dan
 | L6 | **Dokumentasi** | `task_get_info().context` hanya bermakna bila `ctx_kind == WOS_CTX_COOP`; untuk IRQ ia menyimpan context kooperatif lama dan tidak boleh dipakai untuk resume |
 | L7 | **Ditunda (dokumentasi)** | Loop `ipckbd` dibatasi 16 dispatch; return layanan mengonsumsi satu iterasi. Tidak terbukti sebagai defect (CI hijau); batas dapat dilonggarkan di milestone lain |
 
+## N8.3.2 — Syscall Foundation (CLOSED)
+
+### Kontrak
+
+- x86-64, single-core, **ring 0 saja**. Tidak ada mode user, tidak ada
+  perpindahan privilege, tidak ada perpindahan stack.
+- Entry: instruksi **SYSCALL**; `STAR[47:32] = 0x08` sehingga CS=0x08 dan
+  SS=0x10 dimuat ulang dari GDT, CPL tetap 0.
+- Return: **`popfq` + `jmp`** — lihat deviasi IRETQ di bawah.
+- `SYSRET` tidak dipakai (butuh deskriptor user; akan `#GP`).
+- Tidak ada `SWAPGS`, tidak ada GS base, tidak ada TSS.RSP0 per task.
+- Tidak ada syscall pointer dan tidak ada syscall blocking.
+
+### MSR
+
+| MSR | Nilai | Catatan |
+|---|---|---|
+| `IA32_STAR` (0xC0000081) | `0x08 << 32` | high half 0: SYSRET tidak dipakai |
+| `IA32_LSTAR` (0xC0000082) | `&syscall_entry` | alamat higher-half |
+| `IA32_FMASK` (0xC0000084) | `0x44700` | TF \| IF \| DF \| NT \| AC |
+| `IA32_EFER` (0xC0000080) | baca-ubah-tulis, set `SCE` | `NXE` dipertahankan dan diverifikasi |
+
+Urutan: STAR, LSTAR, FMASK ditulis dan dibaca kembali **sebelum** `EFER.SCE`
+diaktifkan, sehingga tidak ada jendela dengan SYSCALL legal tetapi entry
+belum siap. Kegagalan pada tahap mana pun membatalkan seluruh fasilitas
+(`syscall_rollback()` membersihkan SCE) dan `syscall_init()` mengembalikan 0.
+CPU tanpa `CPUID.80000001h:EDX[11]` ditolak sebelum MSR apa pun disentuh.
+
+### Frame syscall (160 byte)
+
+| Offset | Field | Offset | Field |
+|---:|---|---:|---|
+| 0 | r15 | 80 | rsi |
+| 8 | r14 | 88 | rdx |
+| 16 | r13 | 96 | rcx (= return RIP) |
+| 24 | r12 | 104 | rbx |
+| 32 | r11 (= RFLAGS masuk) | 112 | rax (nomor → hasil) |
+| 40 | r10 | 120 | vector (sentinel 0x80) |
+| 48 | r9 | 128 | error (0) |
+| 56 | r8 | 136 | rip |
+| 64 | rbp | 144 | cs (0x08) |
+| 72 | rdi | 152 | rflags (disanitasi) |
+
+`wos_syscall_frame_t` adalah tipe tersendiri; **tidak pernah** dipakai sebagai
+`wos_regs_t *`. `rsp`/`ss` tidak ada karena frame ring 0 tidak menyertakannya.
+Seluruh offset dan prefiks bersama dengan `wos_regs_t` (176 byte) dijaga
+`_Static_assert`, termasuk `offsetof(wos_regs_t, rsp) == 160`.
+
+### Preservasi register
+
+| Register | Setelah return |
+|---|---|
+| rax | hasil syscall (satu-satunya field yang boleh ditulis handler) |
+| rbx, rbp, rdi, rsi, rdx, r8, r9, r10, r12–r15 | **utuh** (dipulihkan dari frame) |
+| rcx | return RIP (diubah instruksi SYSCALL; nilai asli hilang) |
+| r11 | RFLAGS masuk (diubah instruksi SYSCALL) |
+| rsp | **tepat** nilai pemanggil |
+
+Karena stub memulihkan seluruh 15 GPR, kontrak ini lebih kuat daripada
+System V: hanya `rax`, `rcx`, `r11`, dan `rflags` yang berbeda dari nilai
+masuk. Dispatcher dan handler hanya boleh menulis `frame->rax`.
+
+### IF dan RFLAGS
+
+- IF live dibaca **sebelum** critical section counter; stub mengeksekusi
+  `sti` **hanya** bila IF pemanggil = 1. Tidak pernah `sti` buta.
+- Sanitasi keluar: `rflags & ~0x67500 | 0x2` — TF, DF, IOPL, NT, VM, AC
+  dibersihkan; IF, flag aritmetika, RF, dan ID mengikuti nilai pemanggil.
+- `sys_if_mismatch` membandingkan IF live saat masuk dengan IF di frame;
+  harus 0 pada setiap panggilan, termasuk bootstrap dan build TCAL.
+
+### Tabel syscall dan errno
+
+| Nomor | Nama | Perilaku |
+|---:|---|---|
+| 0 | `SYS_NOP` | 0 |
+| 1 | `SYS_GET_TASK_ID` | ID task, 0 di bootstrap |
+| 2 | `SYS_GET_TICKS` | `timer_ticks()` |
+| 3 | `SYS_YIELD` | `task_yield()`, 0 atau `-EBUSY` |
+| 4–31 | dicadangkan | `-ENOSYS` (entri NULL) |
+| ≥32 | tidak didukung | `-ENOSYS` (ditolak sebelum tabel diakses) |
+
+`ENOSYS=1`, `EINVAL=2`, `EFAULT=3` (dicadangkan), `EBUSY=4`; hasil negatif
+berarti `-errno`. Syscall dari konteks ISR ditolak dengan `-EBUSY` dan
+dihitung di `sys_from_isr`.
+
+### Scheduler dan preemption
+
+Syscall berjalan di context task normal (`irq_in_interrupt_context() == 0`),
+bukan di context dispatch IRQ. Setelah stub memulihkan IF, timer dapat
+mempreempt di tengah syscall: frame tetap di stack task, `ctx_kind` menjadi
+`WOS_CTX_IRQ`, dan resume mengembalikan eksekusi ke titik di dalam dispatcher.
+`SYS_YIELD` dari task memakai jalur `task_yield()` yang sudah ada; dari
+bootstrap mengembalikan `-EBUSY`. Bootstrap tetap tidak dapat di-preempt.
+
+### Diagnostik
+
+| Metrik | Arti |
+|---|---|
+| `sys_calls` | jumlah entri dispatcher |
+| `sys_calls_if1` / `sys_calls_if0` | dipisah menurut IF pemanggil |
+| `sys_in_dispatch` | syscall yang sedang berjalan (global, bukan kedalaman) |
+| `sys_in_dispatch_max` | high-water; **≥2 normal** bila syscall dipreempt |
+| `sys_overflow` | saturasi `in_dispatch` di `UINT32_MAX` |
+| `sys_underflow` | `leave` saat `in_dispatch == 0` (pasangan hilang) |
+| `sys_if_mismatch` | IF live ≠ IF frame |
+| `sys_from_isr` | syscall ditolak karena konteks ISR |
+| `sys_enosys` | nomor tidak dikenal/dicadangkan |
+
+Seluruh mutasi counter berada di `irq_save()`/`irq_restore()`; snapshot juga
+di critical section (pola `task_get_stats`). Counter tidak pernah dipakai
+untuk keputusan scheduler.
+
+### Bukti runtime
+
+- Boot normal: `sys_ok=1`, `sys_calls=77`, `sys_calls_if1=76`,
+  `sys_calls_if0=1`, `sys_in_dispatch=0`, `sys_in_dispatch_max=2`,
+  `sys_overflow=0`, `sys_underflow=0`, `sys_if_mismatch=0`, `sys_from_isr=0`,
+  `sys_enosys=1`, `sys_guard_ok=1`, `sys_regs_ok=1`, `sys_regs_changed=0`,
+  `sys_rsp_ok=1`, `sys_if0_ok=1`, `pf_ok=1`, `task_invariants=0`.
+- `sys_regs_changed=0` berasal dari `syscall_probe_preserved()` yang
+  menyetel sentinel di 12 GPR lalu menjalankan `SYS_NOP` dari assembly.
+- `sys_guard_ok=1` menempatkan nilai penjaga tepat di `frame+160` (offset
+  field `rsp` pada `wos_regs_t`), membuktikan dispatcher tidak menulis
+  melewati 160 byte.
+- `sys_in_dispatch_max=2` membuktikan dua syscall benar-benar tumpang tindih
+  saat timer mempreempt task A di tengah `SYS_NOP`.
+- Build TCAL (IF=0, tanpa timer): `sys_skipped=1`, `sys_calls=9`,
+  `sys_calls_if0=9`, `sys_if0_ok=1`, `sys_if_mismatch=0`, `sys_ok=1` —
+  membuktikan syscall tidak menyalakan interrupt.
+
+### Deviasi: IRETQ tidak dipakai
+
+Kontrak awal menetapkan `IRETQ`. Di lingkungan uji (QEMU 11.1.0, TCG,
+`-cpu` default maupun `-cpu max`) **IRETQ setelah SYSCALL selalu `#GP`**,
+sementara:
+
+- IRETQ dengan frame dan nilai identik dari context C biasa **berhasil**;
+- `LRETQ` ke CS=0x08 setelah SYSCALL **berhasil**;
+- `popfq` + `jmp` setelah SYSCALL **berhasil**.
+
+Frame diverifikasi benar tepat sebelum `iretq` (rip, cs=0x08, rflags, rsp),
+dan error code mengikuti selector CS (`CS=0x10` → `#GP(0x10)`), sehingga
+kegagalan berada di jalur IRET lingkungan emulasi, bukan di frame, GDT, atau
+dispatcher. Karena kernel ini ring 0 tanpa perpindahan privilege, `popfq` +
+`jmp` setara secara arsitektural dan mempertahankan kontrak register yang
+sama. **IRETQ tetap menjadi target arsitektural** dan wajib diuji ulang saat
+lingkungan emulasi diperbaiki; ini deviasi yang perlu persetujuan owner.
+
+### Batas milestone dan prasyarat N8.4
+
+Tidak termasuk: mode user, SYSRET, SWAPGS/GS base, kernel stack per task,
+pembaruan TSS.RSP0, validasi pointer, syscall blocking, sinyal, perpindahan
+address space/CR3, SMP, dan context FPU/SSE. N8.4 memerlukan setidaknya:
+deskriptor user di GDT, TSS.RSP0 per task (atau stack kernel per task),
+`SWAPGS`/GS base, validasi pointer, dan sanitasi RFLAGS yang sama sebelum
+`iretq` ke ring 3.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

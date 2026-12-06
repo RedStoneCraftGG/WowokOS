@@ -58,7 +58,7 @@ if [ -n "${WOS_EXTRA_KERNEL_CFLAGS:-}" ]; then
     KCFLAGS+=(${WOS_EXTRA_KERNEL_CFLAGS})
 fi
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task sync ipc input_ipc"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task sync ipc input_ipc syscall"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -67,7 +67,7 @@ for src in $KSRC; do
     KOBJS+=("$OBJK/$src.o")
     echo "   cc  kernel/$src.c"
 done
-for src in entry isr irq_stubs task_switch task_sentinel; do
+for src in entry isr irq_stubs task_switch task_sentinel syscall_entry; do
     "$CC" --target=x86_64-unknown-none -c "$ROOT/kernel/src/$src.S" -o "$OBJK/$src.o"
     KOBJS+=("$OBJK/$src.o")
     echo "   as  kernel/$src.S"
@@ -232,6 +232,12 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_preempt.exe"
+
+    echo "== unit test host (syscall) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_syscall.exe" \
+          "$ROOT/tests/test_syscall.c" \
+          "$ROOT/kernel/src/syscall.c"
+    echo "   ld  test_syscall.exe"
 
     echo "== unit test host (wait queue) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \

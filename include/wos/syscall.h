@@ -1,0 +1,214 @@
+#ifndef WOS_SYSCALL_H
+#define WOS_SYSCALL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "wos/cpu.h"
+#include "wos/exception.h"
+
+/*
+ * WowokOS Next - fondasi system call (N8.3.2).
+ *
+ * Kontrak yang dibekukan (lihat README bagian N8.3):
+ *   - Entry  : instruksi SYSCALL, CS/SS dari STAR (0x08/0x10), CPL tetap 0.
+ *   - Return : IRETQ dari frame sintetis 160 byte. SYSRET tidak dipakai.
+ *   - Tidak ada perpindahan stack: frame dibangun di stack pemanggil.
+ *   - Tidak ada SWAPGS / GS base. Tidak ada mode user.
+ *
+ * Urutan register argumen: rax=nr, rdi, rsi, rdx, r10, r8, r9.
+ * rcx dan r11 ditimpa instruksi SYSCALL (rcx=return rip, r11=rflags).
+ */
+
+/* --- nomor syscall (ABI beku N8.3.2) --- */
+#define WOS_SYS_NOP 0
+#define WOS_SYS_GET_TASK_ID 1
+#define WOS_SYS_GET_TICKS 2
+#define WOS_SYS_YIELD 3
+
+/*
+ * Nomor 4..31 dicadangkan: entri tabel NULL sehingga mengembalikan -ENOSYS.
+ * Nomor >= WOS_SYS_COUNT ditolak sebelum tabel diakses.
+ */
+#define WOS_SYS_COUNT 32u
+
+/* --- errno (nilai positif; hasil negatif = -errno) --- */
+#define WOS_SYS_ENOSYS 1
+#define WOS_SYS_EINVAL 2
+#define WOS_SYS_EFAULT 3 /* dicadangkan; belum ada syscall pointer */
+#define WOS_SYS_EBUSY 4
+
+/* Ukuran frame syscall: 15 GPR + vector + error + rip/cs/rflags. */
+#define WOS_SYSCALL_FRAME_BYTES 160u
+
+/*
+ * Frame syscall. Offset adalah kontrak dengan kernel/src/syscall_entry.S.
+ *
+ * Berbeda dari wos_regs_t: TIDAK ada field rsp/ss, karena frame ring 0 tidak
+ * pernah menyertakannya (tidak ada perpindahan privilege). Nilai rcx dan r11
+ * adalah nilai yang ditulis instruksi SYSCALL, bukan GPR yang diinterupsi.
+ */
+typedef struct {
+    uint64_t r15;    /*   0 */
+    uint64_t r14;    /*   8 */
+    uint64_t r13;    /*  16 */
+    uint64_t r12;    /*  24 */
+    uint64_t r11;    /*  32 */
+    uint64_t r10;    /*  40 */
+    uint64_t r9;     /*  48 */
+    uint64_t r8;     /*  56 */
+    uint64_t rbp;    /*  64 */
+    uint64_t rdi;    /*  72 */
+    uint64_t rsi;    /*  80 */
+    uint64_t rdx;    /*  88 */
+    uint64_t rcx;    /*  96 */
+    uint64_t rbx;    /* 104 */
+    uint64_t rax;    /* 112 */
+    uint64_t vector; /* 120 */
+    uint64_t error;  /* 128 */
+    uint64_t rip;    /* 136 */
+    uint64_t cs;     /* 144 */
+    uint64_t rflags; /* 152 */
+} wos_syscall_frame_t;
+
+_Static_assert(sizeof(wos_syscall_frame_t) == WOS_SYSCALL_FRAME_BYTES,
+               "frame syscall harus 160 byte");
+_Static_assert(offsetof(wos_syscall_frame_t, r15) == 0, "offset r15");
+_Static_assert(offsetof(wos_syscall_frame_t, r14) == 8, "offset r14");
+_Static_assert(offsetof(wos_syscall_frame_t, r13) == 16, "offset r13");
+_Static_assert(offsetof(wos_syscall_frame_t, r12) == 24, "offset r12");
+_Static_assert(offsetof(wos_syscall_frame_t, r11) == 32, "offset r11");
+_Static_assert(offsetof(wos_syscall_frame_t, r10) == 40, "offset r10");
+_Static_assert(offsetof(wos_syscall_frame_t, r9) == 48, "offset r9");
+_Static_assert(offsetof(wos_syscall_frame_t, r8) == 56, "offset r8");
+_Static_assert(offsetof(wos_syscall_frame_t, rbp) == 64, "offset rbp");
+_Static_assert(offsetof(wos_syscall_frame_t, rdi) == 72, "offset rdi");
+_Static_assert(offsetof(wos_syscall_frame_t, rsi) == 80, "offset rsi");
+_Static_assert(offsetof(wos_syscall_frame_t, rdx) == 88, "offset rdx");
+_Static_assert(offsetof(wos_syscall_frame_t, rcx) == 96, "offset rcx");
+_Static_assert(offsetof(wos_syscall_frame_t, rbx) == 104, "offset rbx");
+_Static_assert(offsetof(wos_syscall_frame_t, rax) == 112, "offset rax");
+_Static_assert(offsetof(wos_syscall_frame_t, vector) == 120, "offset vector");
+_Static_assert(offsetof(wos_syscall_frame_t, error) == 128, "offset error");
+_Static_assert(offsetof(wos_syscall_frame_t, rip) == 136, "offset rip");
+_Static_assert(offsetof(wos_syscall_frame_t, cs) == 144, "offset cs");
+_Static_assert(offsetof(wos_syscall_frame_t, rflags) == 152, "offset rflags");
+
+/*
+ * Frame exception/IRQ tetap 176 byte (menyertakan rsp/ss). Prefiks 160 byte
+ * pertama WAJIB identik agar kedua tipe dapat didokumentasikan berdampingan,
+ * tetapi pointer TIDAK boleh dipertukarkan: rsp/ss tidak ada di frame syscall.
+ */
+_Static_assert(sizeof(wos_regs_t) == 176u, "frame exception harus 176 byte");
+_Static_assert(offsetof(wos_regs_t, r15) == 0, "regs r15");
+_Static_assert(offsetof(wos_regs_t, r14) == 8, "regs r14");
+_Static_assert(offsetof(wos_regs_t, r13) == 16, "regs r13");
+_Static_assert(offsetof(wos_regs_t, r12) == 24, "regs r12");
+_Static_assert(offsetof(wos_regs_t, r11) == 32, "regs r11");
+_Static_assert(offsetof(wos_regs_t, r10) == 40, "regs r10");
+_Static_assert(offsetof(wos_regs_t, r9) == 48, "regs r9");
+_Static_assert(offsetof(wos_regs_t, r8) == 56, "regs r8");
+_Static_assert(offsetof(wos_regs_t, rbp) == 64, "regs rbp");
+_Static_assert(offsetof(wos_regs_t, rdi) == 72, "regs rdi");
+_Static_assert(offsetof(wos_regs_t, rsi) == 80, "regs rsi");
+_Static_assert(offsetof(wos_regs_t, rdx) == 88, "regs rdx");
+_Static_assert(offsetof(wos_regs_t, rcx) == 96, "regs rcx");
+_Static_assert(offsetof(wos_regs_t, rbx) == 104, "regs rbx");
+_Static_assert(offsetof(wos_regs_t, rax) == 112, "regs rax");
+_Static_assert(offsetof(wos_regs_t, vector) == 120, "regs vector");
+_Static_assert(offsetof(wos_regs_t, error) == 128, "regs error");
+_Static_assert(offsetof(wos_regs_t, rip) == 136, "regs rip");
+_Static_assert(offsetof(wos_regs_t, cs) == 144, "regs cs");
+_Static_assert(offsetof(wos_regs_t, rflags) == 152, "regs rflags");
+_Static_assert(offsetof(wos_regs_t, rsp) == 160, "regs rsp");
+_Static_assert(offsetof(wos_regs_t, ss) == 168, "regs ss");
+
+_Static_assert(offsetof(wos_regs_t, rax) == offsetof(wos_syscall_frame_t, rax),
+               "prefiks rax harus sama");
+_Static_assert(offsetof(wos_regs_t, r15) == offsetof(wos_syscall_frame_t, r15),
+               "prefiks r15 harus sama");
+_Static_assert(offsetof(wos_regs_t, rbp) == offsetof(wos_syscall_frame_t, rbp),
+               "prefiks rbp harus sama");
+_Static_assert(offsetof(wos_regs_t, vector) == offsetof(wos_syscall_frame_t, vector),
+               "prefiks vector harus sama");
+_Static_assert(offsetof(wos_regs_t, error) == offsetof(wos_syscall_frame_t, error),
+               "prefiks error harus sama");
+_Static_assert(offsetof(wos_regs_t, rip) == offsetof(wos_syscall_frame_t, rip),
+               "prefiks rip harus sama");
+_Static_assert(offsetof(wos_regs_t, cs) == offsetof(wos_syscall_frame_t, cs),
+               "prefiks cs harus sama");
+_Static_assert(offsetof(wos_regs_t, rflags) == offsetof(wos_syscall_frame_t, rflags),
+               "prefiks rflags harus sama");
+
+/* Handler: nilai balik ditulis dispatcher ke frame->rax. */
+typedef int64_t (*wos_syscall_fn_t)(wos_syscall_frame_t *f);
+
+typedef struct {
+    uint64_t calls;
+    uint64_t calls_if1;
+    uint64_t calls_if0;
+    uint64_t if_mismatch;
+    uint64_t from_isr;
+    uint64_t overflow;  /* saturasi in_dispatch di UINT32_MAX */
+    uint64_t underflow; /* leave saat in_dispatch == 0 */
+    uint64_t enosys;
+    uint32_t in_dispatch;
+    uint32_t in_dispatch_max;
+    int enabled;
+} wos_syscall_stats_t;
+
+/*
+ * Inisialisasi MSR. Mengembalikan 1 bila aktif, 0 bila CPU tidak mendukung
+ * atau verifikasi gagal (dalam hal itu SCE tidak dibiarkan aktif).
+ * Idempoten: panggilan kedua mengembalikan status yang sama.
+ */
+int syscall_init(const wos_cpu_t *cpu);
+int syscall_enabled(void);
+
+/* Titik masuk assembly; hanya ada di build kernel. */
+#ifndef WOS_HOST_TEST
+void syscall_entry(void);
+#endif
+
+/* Dispatcher C. Hanya frame->rax yang boleh diubah. */
+void syscall_dispatch(wos_syscall_frame_t *f);
+
+/* Snapshot di bawah critical section (pola task_get_stats). */
+void syscall_get_stats(wos_syscall_stats_t *out);
+
+/* Diagnostik boot; tidak dipanggil dari jalur syscall. */
+void syscall_dump(void);
+
+/* Pemanggil syscall dari C (build kernel). */
+#ifndef WOS_HOST_TEST
+static inline int64_t wos_syscall0(uint64_t nr)
+{
+    int64_t ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr) : "rcx", "r11", "memory");
+    return ret;
+}
+
+/*
+ * Uji asm: menyetel sentinel di seluruh GPR yang wajib dipertahankan,
+ * menjalankan SYS_NOP, lalu mengembalikan bitmask register yang berubah
+ * (0 = semua utuh). rcx/r11/rax tidak diperiksa (diubah arsitektur).
+ */
+uint64_t syscall_probe_preserved(void);
+
+/* rsp tepat sebelum/sesudah instruksi syscall di probe (uji restorasi). */
+extern volatile uint64_t syscall_probe_rsp_before;
+extern volatile uint64_t syscall_probe_rsp_after;
+
+/* Instrumentasi demo: bila != 0, SYS_NOP berputar selama N tick sehingga
+ * preemption timer masuk di tengah syscall. Nol pada jalur produksi. */
+extern volatile uint32_t syscall_demo_delay_ticks;
+#endif
+
+#ifdef WOS_HOST_TEST
+void syscall_test_reset(void);
+void syscall_test_set_in_dispatch(uint32_t value);
+void syscall_test_leave(void);
+uint32_t syscall_test_dispatch_enter(void);
+#endif
+
+#endif /* WOS_SYSCALL_H */

@@ -19,6 +19,7 @@
 #include "wos/kmem.h"
 #include "wos/input.h"
 #include "wos/idle.h"
+#include "wos/io.h"
 #include "wos/irq.h"
 #include "wos/irq_dispatch.h"
 #include "wos/irqres.h"
@@ -33,6 +34,7 @@
 #include "wos/string.h"
 #include "wos/ipc.h"
 #include "wos/sync.h"
+#include "wos/syscall.h"
 #include "wos/task.h"
 #include "wos/terminal.h"
 #include "wos/timer.h"
@@ -2377,6 +2379,180 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_ok", g_pf_ok);
 }
 
+/* --- N8.3.2: bukti runtime system call --------------------------------- */
+
+#define SC_TASK_CALLS 32u
+
+static volatile uint32_t g_sc_done_a;
+static volatile uint32_t g_sc_done_b;
+static volatile int g_sc_ticks_ok;
+static volatile int32_t g_sc_yield_ret;
+
+/*
+ * Task A: satu SYS_NOP yang diperpanjang (memaksa timer masuk di tengah
+ * syscall), satu SYS_YIELD dari context task, lalu SYS_GET_TICKS berulang.
+ */
+static void sc_task_a(void *ctx)
+{
+    (void)ctx;
+    (void)wos_syscall0(WOS_SYS_NOP);
+    g_sc_yield_ret = (int32_t)wos_syscall0(WOS_SYS_YIELD);
+
+    uint64_t prev = (uint64_t)wos_syscall0(WOS_SYS_GET_TICKS);
+    for (uint32_t i = 0; i < SC_TASK_CALLS; i++) {
+        uint64_t now = (uint64_t)wos_syscall0(WOS_SYS_GET_TICKS);
+        if (now < prev)
+            g_sc_ticks_ok = 0;
+        prev = now;
+        g_sc_done_a++;
+    }
+}
+
+static void sc_task_b(void *ctx)
+{
+    (void)ctx;
+    uint64_t prev = (uint64_t)wos_syscall0(WOS_SYS_GET_TICKS);
+    for (uint32_t i = 0; i < SC_TASK_CALLS; i++) {
+        uint64_t now = (uint64_t)wos_syscall0(WOS_SYS_GET_TICKS);
+        if (now < prev)
+            g_sc_ticks_ok = 0;
+        prev = now;
+        g_sc_done_b++;
+    }
+}
+
+static void syscall_demo(void)
+{
+    if (!syscall_enabled()) {
+        kprintf_kv("sys_skipped", 1);
+        kprintf_kv("sys_ok", 0);
+        return;
+    }
+
+    int ok = 1;
+
+    /* --- IF=0: syscall tidak boleh menyalakan interrupt --- */
+    uint64_t flags = irq_save();
+    int64_t if0_ret = wos_syscall0(WOS_SYS_NOP);
+    int if0_after = irq_interrupts_enabled();
+    irq_restore(flags);
+    int if0_ok = (if0_ret == 0 && if0_after == 0) ? 1 : 0;
+    if (!if0_ok)
+        ok = 0;
+
+    /* --- bootstrap, non-blocking --- */
+    int64_t nop = wos_syscall0(WOS_SYS_NOP);
+    int64_t id = wos_syscall0(WOS_SYS_GET_TASK_ID);
+    int64_t t0 = wos_syscall0(WOS_SYS_GET_TICKS);
+    int64_t t1 = wos_syscall0(WOS_SYS_GET_TICKS);
+    int64_t boot_yield = wos_syscall0(WOS_SYS_YIELD);
+    int64_t bad = wos_syscall0(999);
+
+    int nop_ok = (nop == 0) ? 1 : 0;
+    int id_ok = (id == 0) ? 1 : 0;
+    int ticks_ok = (t1 >= t0) ? 1 : 0;
+    int boot_yield_busy = (boot_yield == -(int64_t)WOS_SYS_EBUSY) ? 1 : 0;
+    int enosys_ok = (bad == -(int64_t)WOS_SYS_ENOSYS) ? 1 : 0;
+    ok = ok && nop_ok && id_ok && ticks_ok && boot_yield_busy && enosys_ok;
+
+    /*
+     * Guard: push nilai, syscall, pop. Nilai berada tepat di frame+160 —
+     * offset field rsp pada wos_regs_t — sehingga membuktikan dispatcher
+     * tidak pernah menulis melewati 160 byte.
+     */
+    uint64_t guard = 0xA5A5A5A5A5A5A5A5ull;
+    uint64_t guard_out;
+    __asm__ volatile("pushq %[g]\n\t"
+                     "xorl %%eax, %%eax\n\t"
+                     "syscall\n\t"
+                     "popq %%rax\n\t"
+                     : "=a"(guard_out)
+                     : [g] "r"(guard)
+                     : "rcx", "r11", "memory");
+    int guard_ok = (guard_out == guard) ? 1 : 0;
+    ok = ok && guard_ok;
+
+    /* Sentinel seluruh GPR yang wajib dipertahankan + restorasi rsp. */
+    uint64_t regs_changed = syscall_probe_preserved();
+    int regs_ok = (regs_changed == 0) ? 1 : 0;
+    int rsp_ok = (syscall_probe_rsp_before == syscall_probe_rsp_after) ? 1 : 0;
+    ok = ok && regs_ok && rsp_ok;
+
+    /* --- dua task: preemption di tengah syscall --- */
+    uint32_t done_a = 0;
+    uint32_t done_b = 0;
+    int tasks_ran = 0;
+    if (timer_running() && irq_interrupts_enabled() && !irq_in_interrupt_context()) {
+        g_sc_done_a = 0;
+        g_sc_done_b = 0;
+        g_sc_ticks_ok = 1;
+        g_sc_yield_ret = -1;
+        syscall_demo_delay_ticks = 2;
+
+        wos_task_id_t a = task_create("sc-a", sc_task_a, 0, WOS_TASK_STACK_DEFAULT);
+        wos_task_id_t b = task_create("sc-b", sc_task_b, 0, WOS_TASK_STACK_DEFAULT);
+        if (a != 0 && b != 0) {
+            tasks_ran = 1;
+            for (uint32_t i = 0; i < 400; i++) {
+                wos_task_stats_t ts;
+                task_get_stats(&ts);
+                if (ts.used == 0)
+                    break;
+                if (!task_dispatch()) {
+                    if (task_ready_count() == 0)
+                        break;
+                    continue;
+                }
+                (void)kwork_run(KWORK_DEFAULT_BUDGET);
+            }
+        }
+        syscall_demo_delay_ticks = 0;
+        done_a = g_sc_done_a;
+        done_b = g_sc_done_b;
+    }
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+
+    int tasks_ok = tasks_ran ? ((done_a == SC_TASK_CALLS && done_b == SC_TASK_CALLS &&
+                                 g_sc_ticks_ok && g_sc_yield_ret == 0)
+                                    ? 1
+                                    : 0)
+                             : 1;
+    int preempt_ok = tasks_ran ? ((st.in_dispatch_max >= 2) ? 1 : 0) : 1;
+    int balanced = (st.in_dispatch == 0) ? 1 : 0;
+    int counters_ok = (st.overflow == 0 && st.underflow == 0 &&
+                       st.if_mismatch == 0 && st.from_isr == 0)
+                          ? 1
+                          : 0;
+
+    /* Jumlah pasti: 9 panggilan bootstrap; task A = NOP + YIELD + ticks awal
+     * + SC_TASK_CALLS; task B = ticks awal + SC_TASK_CALLS. */
+    uint64_t expected = 9u;
+    if (tasks_ran)
+        expected += 3u + (uint64_t)SC_TASK_CALLS + 1u + (uint64_t)SC_TASK_CALLS;
+    int calls_ok = (st.calls == expected) ? 1 : 0;
+
+    ok = ok && tasks_ok && preempt_ok && balanced && counters_ok && calls_ok;
+
+    kprintf_kv("sys_nop_ret", (uint64_t)nop);
+    kprintf_kv("sys_id_match", (uint64_t)id_ok);
+    kprintf_kv("sys_ticks_monotonic", (uint64_t)ticks_ok);
+    kprintf_kv("sys_yield_ret", (uint64_t)(int64_t)g_sc_yield_ret);
+    kprintf_kv("sys_boot_yield_busy", (uint64_t)boot_yield_busy);
+    kprintf_kv("sys_enosys_ok", (uint64_t)enosys_ok);
+    kprintf_kv("sys_guard_ok", (uint64_t)guard_ok);
+    kprintf_kv("sys_regs_ok", (uint64_t)regs_ok);
+    kprintf_kv("sys_regs_changed", regs_changed);
+    kprintf_kv("sys_rsp_ok", (uint64_t)rsp_ok);
+    kprintf_kv("sys_if0_ok", (uint64_t)if0_ok);
+    kprintf_kv("sys_tasks_a", (uint64_t)done_a);
+    kprintf_kv("sys_tasks_b", (uint64_t)done_b);
+    kprintf_kv("sys_calls_ok", (uint64_t)calls_ok);
+    kprintf_kv("sys_skipped", tasks_ran ? 0 : 1);
+    kprintf_kv("sys_ok", (uint64_t)ok);
+}
+
 static void dump_task(void)
 {
     wos_task_stats_t st;
@@ -2508,6 +2684,13 @@ void kernel_main(const wos_bootinfo_t *bi)
 
     idt_init();
     klog(WOS_LOG_INFO, "IDT 256 entri terpasang; interrupt global tetap nonaktif (IF=0)");
+
+    /* N8.3.2: syscall memerlukan GDT (0x08/0x10) dan IDT (exception) siap.
+     * Kegagalan tidak fatal: kernel tetap berjalan tanpa fasilitas syscall. */
+    if (syscall_init(&g_cpu))
+        klog(WOS_LOG_INFO, "syscall aktif: SYSCALL/IRETQ, STAR/LSTAR/FMASK, EFER.SCE");
+    else
+        klog(WOS_LOG_WARN, "syscall tidak aktif (CPU tidak mendukung atau verifikasi MSR gagal)");
 
     cpu_dump(&g_cpu);
 
@@ -2715,6 +2898,10 @@ void kernel_main(const wos_bootinfo_t *bi)
 
     /* N8.2.3: preemption timer nyata (dua task CPU-bound). */
     task_demo_preempt();
+
+    /* N8.3.2: syscall dari bootstrap dan dari task yang di-preempt. */
+    syscall_demo();
+    syscall_dump();
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*
