@@ -613,10 +613,16 @@ grep -q "sys_yield_ret = 0" "$NORM" || fail "SYS_YIELD dari task tidak diterima"
 grep -q "sys_boot_yield_busy = 1" "$NORM" || fail "SYS_YIELD dari bootstrap tidak ditolak"
 grep -q "sys_enosys_ok = 1" "$NORM" || fail "nomor tidak dikenal tidak mengembalikan -ENOSYS"
 grep -q "sys_enosys = 1" "$NORM" || fail "hitungan ENOSYS tidak tepat satu"
-grep -q "sys_guard_ok = 1" "$NORM" || fail "dispatcher menulis melewati frame 160 byte"
+grep -q "sys_guard_ok = 1" "$NORM" || fail "dispatcher menulis melewati frame 176 byte"
+grep -q "sys_frame_ok = 1" "$NORM" || fail "slot rsp/ss frame tidak berisi (F+176, 0x10)"
+grep -q "sys_frame_ss = 16" "$NORM" || fail "slot ss frame bukan selector data kernel 0x10"
+grep -q "sys_frame_rsp_delta = 176" "$NORM" || fail "slot rsp frame bukan RSP pemanggil (F+176)"
 grep -q "sys_regs_ok = 1" "$NORM" || fail "register yang wajib dipertahankan berubah"
 grep -q "sys_regs_changed = 0" "$NORM" || fail "ada register berubah (bitmask bukan 0)"
 grep -q "sys_rsp_ok = 1" "$NORM" || fail "rsp pemanggil tidak dipulihkan tepat"
+grep -q "sys_rsp_repeat_ok = 1" "$NORM" || fail "rsp drift pada return berulang"
+grep -q "sys_rsp_repeat_bad = 0" "$NORM" || fail "ada iterasi return dengan rsp tidak tepat"
+grep -q "sys_ret_window_ok = 1" "$NORM" || fail "regresi balapan RAX di jendela return"
 grep -q "sys_if0_ok = 1" "$NORM" || fail "syscall IF=0 menyalakan interrupt"
 grep -q "sys_calls_if0 = 1" "$NORM" || fail "jalur IF=0 tidak diuji"
 grep -q "sys_in_dispatch = 0" "$NORM" || fail "akuntansi syscall tidak seimbang"
@@ -625,8 +631,8 @@ grep -q "sys_overflow = 0" "$NORM" || fail "counter syscall overflow"
 grep -q "sys_underflow = 0" "$NORM" || fail "counter syscall underflow"
 grep -q "sys_if_mismatch = 0" "$NORM" || fail "IF pemanggil tidak dicerminkan stub"
 grep -q "sys_from_isr = 0" "$NORM" || fail "ada syscall dari konteks ISR"
-grep -q "sys_calls = 77" "$NORM" || fail "jumlah syscall tidak tepat (hilang/duplikat)"
-ok "syscall: SYSCALL/return, frame 160 B, 12 GPR utuh, rsp tepat, preemption di tengah syscall"
+grep -q "sys_calls = 143" "$NORM" || fail "jumlah syscall tidak tepat (hilang/duplikat)"
+ok "syscall: SYSCALL/IRETQ, frame 176 B (5 nilai), 12 GPR utuh, rsp tepat berulang, regresi jendela return"
 
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
@@ -811,14 +817,12 @@ grep -q "ipc_stress_ok = 0" "$CNORM" || fail "tcal: demo stress IPC berjalan tan
 grep -q "lc_skipped = 1" "$CNORM" || fail "tcal: demo lifecycle tidak ditandai dilewati"
 grep -q "lc_ok = 0" "$CNORM" || fail "tcal: demo lifecycle berjalan tanpa IF=1"
 grep -q "sys_skipped = 1" "$CNORM" || fail "tcal: demo syscall tidak ditandai dilewati"
-grep -q "sys_calls_if0 = 9" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
+grep -q "sys_calls_if0 = 74" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
+grep -q "sys_calls_if1 = 0" "$CNORM" || fail "tcal: ada syscall dengan IF=1 tanpa timer"
 grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
 grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
-grep -q "sys_ok = 1" "$CNORM" || fail "tcal: syscall bootstrap gagal"
-grep -q "sys_skipped = 1" "$CNORM" || fail "tcal: demo syscall tidak ditandai dilewati"
-grep -q "sys_calls_if0 = 9" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
-grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
-grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
+grep -q "sys_ret_window_ticks = 0" "$CNORM" || fail "tcal: interrupt masuk tanpa timer"
+grep -q "sys_rsp_repeat_bad = 0" "$CNORM" || fail "tcal: rsp drift pada return berulang"
 grep -q "sys_ok = 1" "$CNORM" || fail "tcal: syscall bootstrap gagal"
 grep -q "pf_skipped = 1" "$CNORM" || fail "tcal: demo preemption tidak ditandai dilewati"
 grep -q "pf_ok = 0" "$CNORM" || fail "tcal: demo preemption berjalan tanpa timer"
@@ -827,6 +831,25 @@ grep -q "task_queued = 0" "$CNORM" || fail "tcal: ada task READY yang tak terjad
 grep -q "timer_pic_masked = 1" "$CNORM" || fail "tcal: PIC tidak dimask"
 grep -q '^BOOTOK$' "$CNORM" || fail "tcal: BOOTOK tidak muncul"
 ok "tcal: timer mati, IF=0, PIC dimask, kernel tetap BOOTOK"
+
+# ---------------------------------------------------------------- #
+# N8.3.2.1: kontrol negatif regresi balapan RAX. Slot hasil dirusak
+# sebelum pop, sehingga kernel tetap BOOTOK tetapi demo syscall harus
+# melaporkan kegagalan. Membuktikan assertion benar-benar bergigi.
+step "syscall: kontrol negatif hasil rusak (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SYSCALL_RET_RAX" bash "$ROOT/build.sh" \
+    > "$CI/build-scrax.log" 2>&1 \
+    || { tail -20 "$CI/build-scrax.log"; fail "build sc-rax gagal"; }
+SXLOG="$CI/serial-scrax.log"
+SXNORM="$CI/serial-scrax.norm"
+boot "$SXLOG"
+sxrc=$?
+sed 's/\r$//' "$SXLOG" > "$SXNORM"
+[ "$sxrc" -eq 33 ] || fail "sc-rax: exit $sxrc, bukan 33 (kernel harus tetap boot)"
+grep -q '^BOOTOK$' "$SXNORM" || fail "sc-rax: BOOTOK tidak muncul"
+grep -q "sys_ret_window_ok = 0" "$SXNORM" || fail "sc-rax: regresi jendela return tidak mendeteksi hasil rusak"
+grep -q "sys_ok = 0" "$SXNORM" || fail "sc-rax: demo syscall tetap melaporkan sukses"
+ok "sc-rax: hasil rusak terdeteksi (sys_ret_window_ok=0), kernel tetap BOOTOK"
 
 # ---------------------------------------------------------------- #
 step "exception setelah IF=1 (timer berjalan)"

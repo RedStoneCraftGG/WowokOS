@@ -191,7 +191,7 @@ static void env_reset(void)
 
 static void test_frame_layout(void)
 {
-    CHECK_EQ(sizeof(wos_syscall_frame_t), 160);
+    CHECK_EQ(sizeof(wos_syscall_frame_t), 176);
     CHECK_EQ(offsetof(wos_syscall_frame_t, r15), 0);
     CHECK_EQ(offsetof(wos_syscall_frame_t, r14), 8);
     CHECK_EQ(offsetof(wos_syscall_frame_t, r13), 16);
@@ -212,13 +212,33 @@ static void test_frame_layout(void)
     CHECK_EQ(offsetof(wos_syscall_frame_t, rip), 136);
     CHECK_EQ(offsetof(wos_syscall_frame_t, cs), 144);
     CHECK_EQ(offsetof(wos_syscall_frame_t, rflags), 152);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, rsp), 160);
+    CHECK_EQ(offsetof(wos_syscall_frame_t, ss), 168);
 
-    /* Prefiks harus identik dengan frame exception, tetapi ukuran berbeda. */
+    /*
+     * N8.3.2.1: frame syscall kini 176 byte dan tata letaknya identik dengan
+     * frame exception/IRQ (IRETQ long mode memulihkan lima nilai). Setiap
+     * offset dibandingkan, bukan hanya prefiks, supaya pergeseran salah satu
+     * tipe tidak pernah lolos.
+     */
     CHECK_EQ(sizeof(wos_regs_t), 176);
+    CHECK_EQ(sizeof(wos_regs_t), sizeof(wos_syscall_frame_t));
+    CHECK_EQ(offsetof(wos_regs_t, r15), offsetof(wos_syscall_frame_t, r15));
+    CHECK_EQ(offsetof(wos_regs_t, r12), offsetof(wos_syscall_frame_t, r12));
     CHECK_EQ(offsetof(wos_regs_t, rax), offsetof(wos_syscall_frame_t, rax));
+    CHECK_EQ(offsetof(wos_regs_t, vector), offsetof(wos_syscall_frame_t, vector));
+    CHECK_EQ(offsetof(wos_regs_t, error), offsetof(wos_syscall_frame_t, error));
+    CHECK_EQ(offsetof(wos_regs_t, rip), offsetof(wos_syscall_frame_t, rip));
+    CHECK_EQ(offsetof(wos_regs_t, cs), offsetof(wos_syscall_frame_t, cs));
     CHECK_EQ(offsetof(wos_regs_t, rflags), offsetof(wos_syscall_frame_t, rflags));
+    CHECK_EQ(offsetof(wos_regs_t, rsp), offsetof(wos_syscall_frame_t, rsp));
+    CHECK_EQ(offsetof(wos_regs_t, ss), offsetof(wos_syscall_frame_t, ss));
     CHECK_EQ(offsetof(wos_regs_t, rsp), 160);
     CHECK_EQ(offsetof(wos_regs_t, ss), 168);
+    /* Slot IRET: rip/cs/rflags/rsp/ss harus berurutan tanpa celah. */
+    CHECK_EQ(offsetof(wos_syscall_frame_t, ss) -
+                 offsetof(wos_syscall_frame_t, rip),
+             4 * 8);
 }
 
 /* ------------------------- test dispatch ------------------------- */
@@ -314,11 +334,13 @@ static void test_frame_write_through(void)
     syscall_dispatch(&f);
 
     CHECK_EQ((int64_t)f.rax, 0);
-    /* Hanya rax yang boleh berubah: r15..rbx (14 field) dan vector..rflags
-     * (5 field) harus identik. */
+    /* Hanya rax yang boleh berubah: r15..rbx (14 field) dan vector..ss
+     * (6 field, termasuk slot rsp/ss yang dikonsumsi IRETQ) harus identik. */
     CHECK_EQ(memcmp(&before.r15, &f.r15, 8 * 14), 0);
-    CHECK_EQ(memcmp(&before.vector, &f.vector, 8 * 5), 0);
+    CHECK_EQ(memcmp(&before.vector, &f.vector, 8 * 6), 0);
     CHECK_EQ(f.rflags, before.rflags);
+    CHECK_EQ(f.rsp, before.rsp);
+    CHECK_EQ(f.ss, before.ss);
 }
 
 static void test_guard_words(void)

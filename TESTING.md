@@ -2809,21 +2809,22 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_syscall.exe` | **104** |
+| `test_syscall.exe` | **118** |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **27 suite / 11079 assertion, 0 gagal** |
+| **Total** | **27 suite / 11093 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
 | Area | Bukti host |
 |---|---|
-| Layout frame 160 B + seluruh offset | `sizeof`/`offsetof` runtime, 21 assertion |
-| Prefiks bersama dengan `wos_regs_t` (176 B) | `offsetof` silang, termasuk `rsp=160`/`ss=168` |
+| Layout frame 176 B + seluruh offset | `sizeof`/`offsetof` runtime, 30 assertion |
+| Slot IRET rip/cs/rflags/rsp/ss berurutan | selisih `ss-rip == 4*8` |
+| Kesamaan penuh dengan `wos_regs_t` (176 B) | 11 offset + ukuran dibandingkan |
 | SYS_NOP / GET_TASK_ID / GET_TICKS / YIELD | dispatch langsung, termasuk bootstrap vs task |
 | Nomor 4, 32, 9999 | `-ENOSYS` dan hitungan `enosys` |
 | Konteks ISR | `-EBUSY` + `from_isr` |
-| Frame write-through | hanya `rax` berubah (r15..rbx dan vector..rflags dibandingkan) |
-| Guard word setelah frame | dua word di luar 160 B tidak tersentuh |
+| Frame write-through | hanya `rax` berubah (r15..rbx dan vector..ss dibandingkan) |
+| Guard word setelah frame | dua word di luar 176 B tidak tersentuh |
 | Counter seimbang / interleaving | `calls`, `in_dispatch`, `max=2` |
 | Overflow vs underflow | terpisah: `overflow=1` tidak menaikkan `underflow` |
 | IF=1 dan IF=0 | `calls_if1`, `calls_if0`, `if_mismatch=0`, IF dipertahankan |
@@ -2831,45 +2832,53 @@ hardware fisik, VMware, atau SMP.
 | NXE dipertahankan | EFER awal 0 maupun NXE=1 |
 | Rollback | STAR/FMASK/SCE gagal → `enabled=0`, SCE tidak tertinggal |
 
-Host **tidak** membuktikan instruksi SYSCALL, IRETQ/popfq, sanitasi RFLAGS
-oleh stub, atau preservasi register oleh assembly. Itu hanya dibuktikan di
-QEMU melalui `syscall_probe_preserved()` dan demo.
+Host **tidak** membuktikan instruksi SYSCALL, IRETQ, sanitasi RFLAGS oleh
+stub, preservasi register oleh assembly, atau perilaku lima-nilai IRETQ. Itu
+hanya dibuktikan di QEMU melalui probe assembly dan demo.
 
 ### Bukti QEMU + OVMF
 
 | Skenario | Hasil |
 |---|---|
 | Boot normal | exit 33, `BOOTOK` 1×, `sys_ok=1` |
-| Jumlah panggilan | `sys_calls=77` (9 bootstrap + 35 task A + 33 task B) |
-| IF split | `sys_calls_if1=76`, `sys_calls_if0=1` |
+| Jumlah panggilan | `sys_calls=143` (10 demo+probe + 64 repeat + 1 jendela + 35 A + 33 B) |
+| IF split | `sys_calls_if1=142`, `sys_calls_if0=1` |
 | Preservasi 12 GPR | `sys_regs_ok=1`, `sys_regs_changed=0` |
-| Restorasi rsp | `sys_rsp_ok=1` |
-| Guard 160 byte | `sys_guard_ok=1` |
+| Restorasi rsp sekali | `sys_rsp_ok=1` |
+| Restorasi rsp berulang | `sys_rsp_repeat_bad=0` (64 return, interrupt aktif) |
+| Guard di atas frame | `sys_guard_ok=1` (nilai di `frame+176` utuh setelah pop) |
+| Isi slot IRET | `sys_frame_ss=16`, `sys_frame_rsp_delta=176` |
+| Balapan RAX | `sys_ret_window_ok=1`, `sys_ret_window_ticks=3` |
 | Preemption di tengah syscall | `sys_in_dispatch_max=2`, `sys_in_dispatch=0` |
 | Counter | `sys_overflow=0`, `sys_underflow=0`, `sys_if_mismatch=0`, `sys_from_isr=0` |
 | ENOSYS | `sys_enosys=1`, `sys_enosys_ok=1` |
 | Yield | `sys_yield_ret=0` (task), `sys_boot_yield_busy=1` |
-| TCAL (IF=0, tanpa timer) | exit 33, `sys_skipped=1`, `sys_calls=9`, `sys_calls_if0=9`, `sys_if0_ok=1`, `sys_if_mismatch=0`, `sys_ok=1` |
-| Invarian lama | `pf_ok=1`, `task_invariants=0`, `task_switch_violations=0` |
-| CI penuh | **91 ok, exit 0, 25m36s** |
+| TCAL (IF=0, tanpa timer) | exit 33, `sys_calls=74`, `sys_calls_if0=74`, `sys_calls_if1=0`, `sys_if0_ok=1`, `sys_if_mismatch=0`, `sys_ret_window_ticks=0`, `sys_ok=1` |
+| Invarian lama | `pf_ok=1`, `pf_order_a=5888`, `pf_order_b=4609`, `task_invariants=0`, `task_switch_violations=0` |
 
 ### Kontrol negatif
 
 | Mutasi | Bukti yang diharapkan |
 |---|---|
-| Dispatcher menulis melewati 160 B | guard word berubah (host) / `sys_guard_ok=0` (QEMU) |
+| `-DWOS_FAULT_SYSCALL_RET_RAX` (slot hasil dirusak) | kernel tetap `BOOTOK`, `sys_nop_ret=0xffffffffdeadbeef`, `sys_ret_window_ok=0`, `sys_ok=0` |
+| Dispatcher menulis melewati frame | guard word berubah (host) / `sys_guard_ok=0` (QEMU) |
 | Stub tidak memulihkan satu GPR | `sys_regs_changed` bitmask ≠ 0, `sys_regs_ok=0` |
-| Stub tidak memulihkan rsp | `sys_rsp_ok=0` |
+| Slot rsp salah | `sys_rsp_ok=0` / `sys_guard_ok=0` / `sys_rsp_repeat_bad>0` |
 | Counter tanpa critical section | test interleaving kehilangan satu increment |
 
-### Deviasi IRETQ
+### Koreksi audit N8.3.2.1
 
-`IRETQ` setelah `SYSCALL` gagal (`#GP`) di QEMU 11.1.0 pada `-cpu` default
-maupun `-cpu max`, sementara IRETQ yang sama dari context C, `LRETQ`, dan
-`popfq` + `jmp` berhasil. Frame diverifikasi benar tepat sebelum iretq dan
-error code mengikuti selector CS, sehingga kegagalan ada di jalur IRET
-lingkungan emulasi. Return memakai `popfq` + `jmp`; kontrak register dan
-RFLAGS tetap sama. Rincian di README bagian N8.3.2.
+Audit N8.3.2 menyatakan bahwa IRETQ pada CPL yang sama di long mode hanya
+memulihkan RIP/CS/RFLAGS, bahwa frame 160 byte cukup, dan bahwa "IRETQ dari
+context C biasa berhasil". Ketiganya **salah** dan sudah dikoreksi:
+
+- IRETQ long mode memulihkan lima nilai (RIP, CS, RFLAGS, RSP, SS); frame
+  160 byte membuat dua nilai terakhir diambil dari stack pemanggil.
+- Return `popfq` + `jmp` memiliki balapan RAX yang nyata (bukan teoretis):
+  `rsp = F+136` saat membaca `F+112`, sehingga frame IRQ di `F-24..F+136`
+  menimpa slot hasil. Perbaikannya adalah IRETQ, yang menghapus jendela itu.
+- Return sekarang memakai IRETQ dengan frame 176 byte; tidak ada lagi deviasi
+  dari kontrak arsitektural.
 
 ### Lingkungan
 

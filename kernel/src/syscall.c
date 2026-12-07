@@ -101,6 +101,14 @@ volatile uint32_t syscall_demo_delay_ticks;
 /* Diisi syscall_probe_preserved() (assembly) untuk uji restorasi rsp. */
 volatile uint64_t syscall_probe_rsp_before;
 volatile uint64_t syscall_probe_rsp_after;
+
+/* Regresi N8.3.2.1: interrupt paksa di jendela return (lihat stub). */
+volatile uint32_t syscall_test_ret_spin;
+
+/* Probe sekali pakai isi slot rsp/ss frame. */
+volatile uint32_t syscall_test_frame_probe;
+volatile uint64_t syscall_frame_probe_ss;
+volatile uint64_t syscall_frame_probe_rsp_delta;
 #endif
 
 /* --- akuntansi --- */
@@ -225,6 +233,14 @@ void syscall_dispatch(wos_syscall_frame_t *f)
         uint64_t until = SYS_TICKS() + syscall_demo_delay_ticks;
         while ((int64_t)(SYS_TICKS() - until) < 0)
             __asm__ volatile("pause");
+    }
+
+    /* Probe sekali pakai (N8.3.2.1): buktikan slot rsp/ss frame berisi nilai
+     * yang dikonsumsi IRETQ. Hanya baca; tidak mengubah frame. */
+    if (syscall_test_frame_probe != 0) {
+        syscall_test_frame_probe = 0;
+        syscall_frame_probe_ss = f->ss;
+        syscall_frame_probe_rsp_delta = f->rsp - (uint64_t)(uintptr_t)f;
     }
 #endif
 

@@ -1,52 +1,53 @@
 /*
- * WowokOS Next - entry/exit system call (N8.3.2)
+ * WowokOS Next - entry/exit system call (N8.3.2, return diperbaiki N8.3.2.1)
  *
  *   Entry  : SYSCALL (LSTAR). CS/SS dimuat dari STAR, CPL tetap 0.
- *   Return : popfq + jmp (lihat catatan IRETQ di bawah).
+ *   Return : IRETQ dengan frame lima nilai long mode.
  *
  * Instruksi SYSCALL tidak mendorong apa pun dan tidak berpindah stack.
- * Stub ini membangun frame 160 byte di stack pemanggil dengan layout yang
- * sama dengan wos_syscall_frame_t (lihat include/wos/syscall.h):
+ * Stub ini membangun frame 176 byte di stack pemanggil dengan layout yang
+ * sama persis dengan wos_syscall_frame_t (include/wos/syscall.h):
  *
  *      F+  0  r15      F+ 40  r10      F+ 80  rsi      F+120  vector
  *      F+  8  r14      F+ 48  r9       F+ 88  rdx      F+128  error
  *      F+ 16  r13      F+ 56  r8       F+ 96  rcx      F+136  rip
  *      F+ 24  r12      F+ 64  rbp      F+104  rbx      F+144  cs
  *      F+ 32  r11      F+ 72  rdi      F+112  rax      F+152  rflags
+ *      F+160  rsp      F+168  ss
  *
- * Alur (kontrak N8.3.1.1):
- *   1. dorong 20 qword -> F
- *   2. rbp = F (callee-saved, selamat melewati panggilan C dan switch)
- *   3. sanitasi slot rflags (mask 0x67500, paksa bit 1)
- *   4. sti HANYA bila IF pemanggil = 1 (tidak pernah `sti` buta)
- *   5. cld, align rsp ke 16, rdi = F, call syscall_dispatch
- *   6. rsp = rbp, cli, pop 15 GPR, buang vector/error
- *   7. pulihkan RFLAGS dengan popfq, rsp = F+160, jmp ke rip
+ * Alur (kontrak N8.3.1.1 + koreksi N8.3.2.1):
+ *   1. dorong 22 qword -> F (5 nilai IRET + vector/error + 15 GPR)
+ *   2. isi slot rsp dengan R = F+176 (RSP pemanggil), ss = 0x10
+ *   3. rbp = F (callee-saved, selamat melewati panggilan C dan switch)
+ *   4. sanitasi slot rflags (mask 0x67500, paksa bit 1)
+ *   5. sti HANYA bila IF pemanggil = 1 (tidak pernah `sti` buta)
+ *   6. cld, align rsp ke 16, rdi = F, call syscall_dispatch
+ *   7. rsp = rbp, cli, pop 15 GPR, buang vector/error
+ *   8. IRETQ: memulihkan RIP, CS, RFLAGS, RSP, SS sekaligus (atomik)
  *
- * Stack: 160 byte frame + <=15 byte padding alignment + frame C dispatcher.
+ * Stack: 176 byte frame + <=15 byte padding alignment + frame C dispatcher.
  * Padding berada DI BAWAH F sehingga frame tidak pernah tertimpa.
  *
  * ---------------------------------------------------------------------
- * CATATAN IRETQ (N8.3.2, deviasi terdokumentasi)
+ * KENAPA IRETQ DAN KENAPA FRAME 176 BYTE (N8.3.2.1)
  *
- * Kontrak awal menetapkan IRETQ. Di lingkungan uji (QEMU 11.1.0, TCG,
- * -cpu default maupun -cpu max) IRETQ SETELAH instruksi SYSCALL selalu
- * memicu #GP, sedangkan:
- *   - IRETQ yang sama (frame dan nilai identik) dari context C biasa
- *     berhasil;
- *   - LRETQ ke CS=0x08 setelah SYSCALL berhasil;
- *   - popfq + jmp setelah SYSCALL berhasil.
- * Frame diverifikasi benar tepat sebelum iretq (rip=0x80002bd0, cs=0x08,
- * rflags=0x46, rsp=F+136), dan error code mengikuti selector CS
- * (CS=0x10 -> #GP(0x10)), sehingga kegagalan berada di jalur IRET
- * lingkungan emulasi, bukan di frame atau di GDT.
+ * IRETQ di long mode memulihkan LIMA nilai: RIP, CS, RFLAGS, RSP, dan SS.
+ * Ini perilaku arsitektural, bukan kekhususan emulator. Konsekuensinya:
+ *   - frame 160 byte TIDAK cukup; IRETQ akan membaca nilai keempat dan
+ *     kelima dari stack milik pemanggil dan meninggalkan RSP yang salah;
+ *   - slot rsp HARUS berisi RSP pemanggil (F+176) dan slot ss HARUS berisi
+ *     selector data kernel yang valid (0x10).
  *
- * Karena kernel ini ring 0 tanpa perpindahan privilege, popfq + jmp
- * setara secara arsitektural: RFLAGS dipulihkan, RIP dituju, CS tidak
- * perlu dimuat ulang, dan rsp kembali ke nilai pemanggil. Kontrak
- * register tetap identik (rax hasil, rcx/r11 diubah arsitektur, GPR lain
- * utuh, rsp utuh). IRETQ tetap menjadi target arsitektural dan wajib
- * diuji ulang saat lingkungan emulasi diperbaiki.
+ * Return sebelumnya memakai `popfq` + `jmp`. Urutannya memulihkan IF lebih
+ * dulu, lalu membaca hasil syscall dari F+112 dengan rsp = F+136. Setiap
+ * interrupt di jendela itu membangun frame IRQ di F-24..F+136 sehingga
+ * menimpa F+112: rax berisi RIP frame IRQ, bukan hasil syscall. IRETQ
+ * menghapus jendela itu sepenuhnya - tidak ada lagi pembacaan stack setelah
+ * IF dapat menyala, dan pemulihan RFLAGS+RIP+RSP terjadi dalam satu
+ * instruksi.
+ *
+ * Interrupt tetap tidak boleh masuk di antara pop GPR dan iretq, karena rsp
+ * berada di tengah frame; karena itu `cli` dipertahankan sampai iretq.
  * ---------------------------------------------------------------------
  */
     .text
@@ -55,11 +56,15 @@
     .globl syscall_entry
     .type syscall_entry, @function
 syscall_entry:
-    /* rcx = return rip, r11 = rflags pemanggil, rax = nomor syscall */
+    /* rcx = return rip, r11 = rflags pemanggil, rax = nomor syscall,
+     * rsp = R (RSP pemanggil). Lima push pertama adalah nilai yang
+     * dikonsumsi IRETQ, dalam urutan pop: rip, cs, rflags, rsp, ss. */
+    pushq $0x10                 /* F+168 ss    (selector data kernel) */
+    pushq $0                    /* F+160 rsp   (diisi R setelah frame jadi) */
     pushq %r11                  /* F+152 rflags */
-    pushq $0x08                 /* F+144 cs     */
-    pushq %rcx                  /* F+136 rip    */
-    pushq $0                    /* F+128 error  */
+    pushq $0x08                 /* F+144 cs    */
+    pushq %rcx                  /* F+136 rip   */
+    pushq $0                    /* F+128 error */
     pushq $0x80                 /* F+120 vector (sentinel, di luar 0x30..0x7F) */
     pushq %rax                  /* F+112 */
     pushq %rbx                  /* F+104 */
@@ -79,6 +84,10 @@ syscall_entry:
 
     movq %rsp, %rbp             /* frame base disimpan di callee-saved */
 
+    /* Slot rsp = RSP pemanggil = F + 176. rax sudah tersimpan di F+112. */
+    leaq 176(%rsp), %rax
+    movq %rax, 160(%rsp)
+
     /* Sanitasi RFLAGS keluar: bersihkan TF|DF|IOPL|NT|VM|AC, paksa bit 1.
      * IF tidak termasuk mask sehingga IF pemanggil tetap terbaca di bawah. */
     movq 152(%rsp), %rax
@@ -96,6 +105,37 @@ syscall_entry:
     movq %rbp, %rdi             /* argumen: frame asli */
     call syscall_dispatch
     movq %rbp, %rsp             /* kembali tepat ke F */
+
+#ifdef WOS_FAULT_SYSCALL_RET_RAX
+    /* Kontrol negatif: rusak slot hasil sebelum pop. Dipakai CI untuk
+     * membuktikan sys_ret_window_ok / sys_nop_ret benar-benar mendeteksi
+     * hasil yang salah, bukan selalu 1. Tidak pernah aktif di produksi. */
+    movq $-0x21524111, 112(%rsp)   /* 0xffffffffdeadbeef */
+#endif
+
+    /*
+     * Regresi balapan RAX (N8.3.2.1). Jendela return lama: IF menyala lalu
+     * hasil dibaca dari F+112 dengan rsp = F+136, sehingga frame IRQ di
+     * F-24..F+136 menimpa F+112. Di sini rsp = F sehingga frame IRQ dibangun
+     * di bawah F dan tidak pernah menyentuh frame syscall; putaran ini
+     * memaksa interrupt nyata masuk tepat di jendela tersebut.
+     * Jalur produksi: syscall_test_ret_spin == 0 -> satu cmpl.
+     */
+    cmpl $0, syscall_test_ret_spin(%rip)
+    je .Lsc_no_spin
+    movq timer_tick_count(%rip), %rax
+    addq syscall_test_ret_spin(%rip), %rax
+    incq %rax                   /* target = tick sekarang + N + 1 */
+    movl $0x4000000, %edx       /* batas aman: tidak pernah menggantung */
+.Lsc_spin:
+    pause
+    cmpq %rax, timer_tick_count(%rip)
+    jae .Lsc_spin_done
+    subl $1, %edx
+    jne .Lsc_spin
+.Lsc_spin_done:
+    movl $0, syscall_test_ret_spin(%rip)
+.Lsc_no_spin:
 
     cli                         /* tidak ada interrupt saat memulihkan */
     popq %r15
@@ -115,15 +155,9 @@ syscall_entry:
     popq %rax
     addq $16, %rsp              /* vector + error; rsp = F+136 */
 
-    /* rsp = F+136: [rsp]=rip, [rsp+8]=cs, [rsp+16]=rflags.
-     * r11 dipakai sebagai target; nilainya arsitektural diubah SYSCALL. */
-    movq 0(%rsp), %r11
-    movq 16(%rsp), %rax
-    pushq %rax
-    popfq                       /* IF kembali sesuai pemanggil */
-    movq -24(%rsp), %rax        /* hasil syscall (F+112) */
-    leaq 24(%rsp), %rsp         /* rsp = F+160 = nilai pemanggil */
-    jmp *%r11
+    /* IRETQ memulihkan rip, cs, rflags, rsp, ss dari F+136..F+168 dan
+     * mengembalikan rsp tepat ke F+176 = nilai pemanggil. */
+    iretq
     .size syscall_entry, .-syscall_entry
 
 /*
@@ -234,5 +268,41 @@ syscall_probe_preserved:
     popq %rbx
     ret
     .size syscall_probe_preserved, .-syscall_probe_preserved
+
+/*
+ * uint64_t syscall_probe_rsp_repeat(uint64_t n);
+ *
+ * Menjalankan n SYS_NOP berurutan dan menghitung berapa kali RSP setelah
+ * return tidak sama dengan RSP sebelum syscall. Interrupt timer bebas masuk
+ * di antara iterasi (IF tidak pernah dimatikan), sehingga ini sekaligus
+ * menguji return berulang di bawah interrupt. Hasil 0 = tidak ada drift.
+ */
+    .globl syscall_probe_rsp_repeat
+    .type syscall_probe_rsp_repeat, @function
+syscall_probe_rsp_repeat:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12             /* sisa iterasi */
+    xorl %r13d, %r13d           /* jumlah mismatch */
+.Lrp_loop:
+    testq %r12, %r12
+    jz .Lrp_done
+    movq %rsp, %rbx             /* RSP sebelum syscall */
+    xorl %eax, %eax             /* SYS_NOP */
+    syscall
+    cmpq %rbx, %rsp             /* IRETQ harus memulihkan RSP tepat */
+    je .Lrp_ok
+    incq %r13
+.Lrp_ok:
+    decq %r12
+    jmp .Lrp_loop
+.Lrp_done:
+    movq %r13, %rax
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+    .size syscall_probe_rsp_repeat, .-syscall_probe_rsp_repeat
 
     .section .note.GNU-stack,"",@progbits

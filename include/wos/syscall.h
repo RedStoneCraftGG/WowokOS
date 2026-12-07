@@ -38,15 +38,28 @@
 #define WOS_SYS_EFAULT 3 /* dicadangkan; belum ada syscall pointer */
 #define WOS_SYS_EBUSY 4
 
-/* Ukuran frame syscall: 15 GPR + vector + error + rip/cs/rflags. */
-#define WOS_SYSCALL_FRAME_BYTES 160u
+/*
+ * Ukuran frame syscall: 15 GPR + vector + error + rip/cs/rflags/rsp/ss.
+ *
+ * N8.3.2.1: frame diperluas dari 160 ke 176 byte. IRETQ di long mode
+ * memulihkan lima nilai (RIP, CS, RFLAGS, RSP, SS), sehingga frame 160 byte
+ * tidak cukup: nilai keempat dan kelima akan diambil dari stack milik
+ * pemanggil dan rsp akan rusak. Frame 176 byte menampung kelimanya tanpa
+ * pernah menulis di atas F+176.
+ */
+#define WOS_SYSCALL_FRAME_BYTES 176u
 
 /*
  * Frame syscall. Offset adalah kontrak dengan kernel/src/syscall_entry.S.
  *
- * Berbeda dari wos_regs_t: TIDAK ada field rsp/ss, karena frame ring 0 tidak
- * pernah menyertakannya (tidak ada perpindahan privilege). Nilai rcx dan r11
- * adalah nilai yang ditulis instruksi SYSCALL, bukan GPR yang diinterupsi.
+ * Tata letak identik dengan wos_regs_t (lihat _Static_assert di bawah), tetapi
+ * tipenya sengaja terpisah agar pointer tidak pernah dipertukarkan dan agar
+ * semantik field yang berbeda tetap eksplisit:
+ *   - vector = 0x80 (sentinel, bukan vektor IDT yang nyata);
+ *   - rcx/r11 = nilai yang ditulis instruksi SYSCALL (return RIP / RFLAGS
+ *     pemanggil), bukan GPR yang diinterupsi;
+ *   - rsp = RSP pemanggil (F+176), ss = 0x10; keduanya diisi stub dan
+ *     dikonsumsi IRETQ, bukan hasil perpindahan privilege.
  */
 typedef struct {
     uint64_t r15;    /*   0 */
@@ -69,10 +82,12 @@ typedef struct {
     uint64_t rip;    /* 136 */
     uint64_t cs;     /* 144 */
     uint64_t rflags; /* 152 */
+    uint64_t rsp;    /* 160 */
+    uint64_t ss;     /* 168 */
 } wos_syscall_frame_t;
 
 _Static_assert(sizeof(wos_syscall_frame_t) == WOS_SYSCALL_FRAME_BYTES,
-               "frame syscall harus 160 byte");
+               "frame syscall harus 176 byte");
 _Static_assert(offsetof(wos_syscall_frame_t, r15) == 0, "offset r15");
 _Static_assert(offsetof(wos_syscall_frame_t, r14) == 8, "offset r14");
 _Static_assert(offsetof(wos_syscall_frame_t, r13) == 16, "offset r13");
@@ -93,11 +108,13 @@ _Static_assert(offsetof(wos_syscall_frame_t, error) == 128, "offset error");
 _Static_assert(offsetof(wos_syscall_frame_t, rip) == 136, "offset rip");
 _Static_assert(offsetof(wos_syscall_frame_t, cs) == 144, "offset cs");
 _Static_assert(offsetof(wos_syscall_frame_t, rflags) == 152, "offset rflags");
+_Static_assert(offsetof(wos_syscall_frame_t, rsp) == 160, "offset rsp");
+_Static_assert(offsetof(wos_syscall_frame_t, ss) == 168, "offset ss");
 
 /*
- * Frame exception/IRQ tetap 176 byte (menyertakan rsp/ss). Prefiks 160 byte
- * pertama WAJIB identik agar kedua tipe dapat didokumentasikan berdampingan,
- * tetapi pointer TIDAK boleh dipertukarkan: rsp/ss tidak ada di frame syscall.
+ * Frame exception/IRQ juga 176 byte. Kedua tipe sekarang memiliki tata letak
+ * yang sama persis; seluruh offset di bawah dijaga agar pergeseran salah satu
+ * tipe tidak pernah lolos tanpa error kompilasi.
  */
 _Static_assert(sizeof(wos_regs_t) == 176u, "frame exception harus 176 byte");
 _Static_assert(offsetof(wos_regs_t, r15) == 0, "regs r15");
@@ -139,6 +156,12 @@ _Static_assert(offsetof(wos_regs_t, cs) == offsetof(wos_syscall_frame_t, cs),
                "prefiks cs harus sama");
 _Static_assert(offsetof(wos_regs_t, rflags) == offsetof(wos_syscall_frame_t, rflags),
                "prefiks rflags harus sama");
+_Static_assert(offsetof(wos_regs_t, rsp) == offsetof(wos_syscall_frame_t, rsp),
+               "offset rsp kedua tipe harus sama");
+_Static_assert(offsetof(wos_regs_t, ss) == offsetof(wos_syscall_frame_t, ss),
+               "offset ss kedua tipe harus sama");
+_Static_assert(sizeof(wos_regs_t) == sizeof(wos_syscall_frame_t),
+               "ukuran kedua frame harus sama");
 
 /* Handler: nilai balik ditulis dispatcher ke frame->rax. */
 typedef int64_t (*wos_syscall_fn_t)(wos_syscall_frame_t *f);
@@ -195,6 +218,10 @@ static inline int64_t wos_syscall0(uint64_t nr)
  */
 uint64_t syscall_probe_preserved(void);
 
+/* n SYS_NOP berurutan; mengembalikan jumlah iterasi yang RSP-nya tidak
+ * kembali tepat (0 = tidak ada drift). Interrupt tetap aktif. */
+uint64_t syscall_probe_rsp_repeat(uint64_t n);
+
 /* rsp tepat sebelum/sesudah instruksi syscall di probe (uji restorasi). */
 extern volatile uint64_t syscall_probe_rsp_before;
 extern volatile uint64_t syscall_probe_rsp_after;
@@ -202,6 +229,21 @@ extern volatile uint64_t syscall_probe_rsp_after;
 /* Instrumentasi demo: bila != 0, SYS_NOP berputar selama N tick sehingga
  * preemption timer masuk di tengah syscall. Nol pada jalur produksi. */
 extern volatile uint32_t syscall_demo_delay_ticks;
+
+/*
+ * Regresi N8.3.2.1 (balapan RAX). Bila != 0, stub memutar di jendela return
+ * (rsp = F, IF = 1, frame masih utuh) sampai timer bergerak sebanyak nilai
+ * tersebut, lalu melanjutkan `cli` + pop + iretq. Ini memaksa interrupt nyata
+ * masuk tepat di jendela yang dulu membuat rax berisi RIP frame IRQ.
+ * Stub mengosongkannya kembali ke 0. Nol pada jalur produksi.
+ */
+extern volatile uint32_t syscall_test_ret_spin;
+
+/* Probe sekali pakai: bila != 0, dispatcher merekam ss dan rsp-delta frame
+ * lalu mengosongkan flag. Dipakai demo untuk membuktikan isi slot rsp/ss. */
+extern volatile uint32_t syscall_test_frame_probe;
+extern volatile uint64_t syscall_frame_probe_ss;
+extern volatile uint64_t syscall_frame_probe_rsp_delta;
 #endif
 
 #ifdef WOS_HOST_TEST

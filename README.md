@@ -2691,7 +2691,7 @@ Plan, eksekusi, dan simulasi host tidak dicampur: `preemptions` dan
   perpindahan privilege, tidak ada perpindahan stack.
 - Entry: instruksi **SYSCALL**; `STAR[47:32] = 0x08` sehingga CS=0x08 dan
   SS=0x10 dimuat ulang dari GDT, CPL tetap 0.
-- Return: **`popfq` + `jmp`** — lihat deviasi IRETQ di bawah.
+- Return: **IRETQ dengan frame lima nilai long mode** (N8.3.2.1).
 - `SYSRET` tidak dipakai (butuh deskriptor user; akan `#GP`).
 - Tidak ada `SWAPGS`, tidak ada GS base, tidak ada TSS.RSP0 per task.
 - Tidak ada syscall pointer dan tidak ada syscall blocking.
@@ -2711,25 +2711,48 @@ belum siap. Kegagalan pada tahap mana pun membatalkan seluruh fasilitas
 (`syscall_rollback()` membersihkan SCE) dan `syscall_init()` mengembalikan 0.
 CPU tanpa `CPUID.80000001h:EDX[11]` ditolak sebelum MSR apa pun disentuh.
 
-### Frame syscall (160 byte)
+### Frame syscall (176 byte)
 
 | Offset | Field | Offset | Field |
 |---:|---|---:|---|
-| 0 | r15 | 80 | rsi |
-| 8 | r14 | 88 | rdx |
-| 16 | r13 | 96 | rcx (= return RIP) |
-| 24 | r12 | 104 | rbx |
-| 32 | r11 (= RFLAGS masuk) | 112 | rax (nomor → hasil) |
-| 40 | r10 | 120 | vector (sentinel 0x80) |
-| 48 | r9 | 128 | error (0) |
-| 56 | r8 | 136 | rip |
-| 64 | rbp | 144 | cs (0x08) |
-| 72 | rdi | 152 | rflags (disanitasi) |
+| 0 | r15 | 96 | rcx (= return RIP) |
+| 8 | r14 | 104 | rbx |
+| 16 | r13 | 112 | rax (nomor → hasil) |
+| 24 | r12 | 120 | vector (sentinel 0x80) |
+| 32 | r11 (= RFLAGS masuk) | 128 | error (0) |
+| 40 | r10 | 136 | rip |
+| 48 | r9 | 144 | cs (0x08) |
+| 56 | r8 | 152 | rflags (disanitasi) |
+| 64 | rbp | 160 | rsp (= RSP pemanggil, F+176) |
+| 72 | rdi | 168 | ss (0x10) |
+| 80 | rsi | | |
+| 88 | rdx | | |
 
-`wos_syscall_frame_t` adalah tipe tersendiri; **tidak pernah** dipakai sebagai
-`wos_regs_t *`. `rsp`/`ss` tidak ada karena frame ring 0 tidak menyertakannya.
-Seluruh offset dan prefiks bersama dengan `wos_regs_t` (176 byte) dijaga
-`_Static_assert`, termasuk `offsetof(wos_regs_t, rsp) == 160`.
+Frame 160 byte **tidak cukup**: IRETQ di long mode memulihkan lima nilai
+(RIP, CS, RFLAGS, RSP, SS). Dengan frame 160 byte, nilai keempat dan kelima
+diambil dari stack milik pemanggil dan RSP berakhir salah. Frame 176 byte
+menampung kelimanya dan tidak pernah menulis di atas `F+176`.
+
+`wos_syscall_frame_t` tetap tipe tersendiri (semantik `vector`, `rcx`, `r11`
+berbeda), tetapi tata letaknya kini identik dengan `wos_regs_t`; seluruh
+offset dan ukuran kedua tipe dijaga `_Static_assert`, termasuk
+`offsetof(..., rsp) == 160` dan `offsetof(..., ss) == 168`.
+
+### Return: urutan tepat
+
+```asm
+    movq %rbp, %rsp      /* rsp = F; frame utuh DI ATAS rsp */
+    ...                  /* (regresi opsional, lihat N8.3.2.1) */
+    cli                  /* tidak ada interrupt saat pop */
+    popq %r15 ... %rax   /* 15 GPR, termasuk hasil di rax */
+    addq $16, %rsp       /* vector + error; rsp = F+136 */
+    iretq                /* rip, cs, rflags, rsp, ss sekaligus */
+```
+
+Selama jalur return `rsp <= F`, sehingga frame IRQ apa pun dibangun **di bawah**
+F dan tidak pernah menyentuh frame syscall. Setelah pop, RFLAGS+RIP+RSP
+dipulihkan dalam satu instruksi, jadi tidak ada jendela dengan IF menyala
+sementara masih ada data frame yang harus dibaca.
 
 ### Preservasi register
 
@@ -2739,11 +2762,13 @@ Seluruh offset dan prefiks bersama dengan `wos_regs_t` (176 byte) dijaga
 | rbx, rbp, rdi, rsi, rdx, r8, r9, r10, r12–r15 | **utuh** (dipulihkan dari frame) |
 | rcx | return RIP (diubah instruksi SYSCALL; nilai asli hilang) |
 | r11 | RFLAGS masuk (diubah instruksi SYSCALL) |
-| rsp | **tepat** nilai pemanggil |
+| rsp | **tepat** nilai pemanggil (dipulihkan IRETQ dari slot F+160) |
+| rflags | versi tersanitasi (IF mengikuti pemanggil) |
 
 Karena stub memulihkan seluruh 15 GPR, kontrak ini lebih kuat daripada
 System V: hanya `rax`, `rcx`, `r11`, dan `rflags` yang berbeda dari nilai
-masuk. Dispatcher dan handler hanya boleh menulis `frame->rax`.
+masuk. Dispatcher dan handler hanya boleh menulis `frame->rax`; `frame->rsp`
+dan `frame->ss` adalah data yang dikonsumsi IRETQ dan tidak boleh disentuh.
 
 ### IF dan RFLAGS
 
@@ -2751,6 +2776,7 @@ masuk. Dispatcher dan handler hanya boleh menulis `frame->rax`.
   `sti` **hanya** bila IF pemanggil = 1. Tidak pernah `sti` buta.
 - Sanitasi keluar: `rflags & ~0x67500 | 0x2` — TF, DF, IOPL, NT, VM, AC
   dibersihkan; IF, flag aritmetika, RF, dan ID mengikuti nilai pemanggil.
+  Nilai inilah yang dimuat IRETQ, sehingga build IF=0 tetap IF=0.
 - `sys_if_mismatch` membandingkan IF live saat masuk dengan IF di frame;
   harus 0 pada setiap panggilan, termasuk bootstrap dan build TCAL.
 
@@ -2774,9 +2800,10 @@ dihitung di `sys_from_isr`.
 Syscall berjalan di context task normal (`irq_in_interrupt_context() == 0`),
 bukan di context dispatch IRQ. Setelah stub memulihkan IF, timer dapat
 mempreempt di tengah syscall: frame tetap di stack task, `ctx_kind` menjadi
-`WOS_CTX_IRQ`, dan resume mengembalikan eksekusi ke titik di dalam dispatcher.
-`SYS_YIELD` dari task memakai jalur `task_yield()` yang sudah ada; dari
-bootstrap mengembalikan `-EBUSY`. Bootstrap tetap tidak dapat di-preempt.
+`WOS_CTX_IRQ`, dan resume mengembalikan eksekusi ke titik di dalam dispatcher
+atau di jalur return. `SYS_YIELD` dari task memakai jalur `task_yield()` yang
+sudah ada; dari bootstrap mengembalikan `-EBUSY`. Bootstrap tetap tidak dapat
+di-preempt.
 
 ### Diagnostik
 
@@ -2798,39 +2825,77 @@ untuk keputusan scheduler.
 
 ### Bukti runtime
 
-- Boot normal: `sys_ok=1`, `sys_calls=77`, `sys_calls_if1=76`,
+- Boot normal: `sys_ok=1`, `sys_calls=143`, `sys_calls_if1=142`,
   `sys_calls_if0=1`, `sys_in_dispatch=0`, `sys_in_dispatch_max=2`,
   `sys_overflow=0`, `sys_underflow=0`, `sys_if_mismatch=0`, `sys_from_isr=0`,
-  `sys_enosys=1`, `sys_guard_ok=1`, `sys_regs_ok=1`, `sys_regs_changed=0`,
-  `sys_rsp_ok=1`, `sys_if0_ok=1`, `pf_ok=1`, `task_invariants=0`.
+  `sys_enosys=1`, `sys_guard_ok=1`, `sys_frame_ok=1`, `sys_frame_ss=16`,
+  `sys_frame_rsp_delta=176`, `sys_regs_ok=1`, `sys_regs_changed=0`,
+  `sys_rsp_ok=1`, `sys_rsp_repeat_ok=1`, `sys_rsp_repeat_bad=0`,
+  `sys_ret_window_ok=1`, `sys_ret_window_ticks=3`, `sys_if0_ok=1`,
+  `pf_ok=1`, `task_invariants=0`.
 - `sys_regs_changed=0` berasal dari `syscall_probe_preserved()` yang
   menyetel sentinel di 12 GPR lalu menjalankan `SYS_NOP` dari assembly.
-- `sys_guard_ok=1` menempatkan nilai penjaga tepat di `frame+160` (offset
-  field `rsp` pada `wos_regs_t`), membuktikan dispatcher tidak menulis
-  melewati 160 byte.
+- `sys_guard_ok=1` menempatkan nilai penjaga tepat di `frame+176` (slot
+  pertama di atas frame), membuktikan stub tidak menulis melewati frame dan
+  IRETQ mengembalikan RSP tepat (kalau tidak, `popq` membaca alamat lain).
+- `sys_frame_ss=16` dan `sys_frame_rsp_delta=176` direkam dari dalam
+  dispatcher: slot yang dikonsumsi IRETQ memang berisi `0x10` dan RSP
+  pemanggil.
+- `sys_rsp_repeat_bad=0` berasal dari 64 return berurutan dengan interrupt
+  aktif: tidak ada drift RSP kumulatif.
 - `sys_in_dispatch_max=2` membuktikan dua syscall benar-benar tumpang tindih
   saat timer mempreempt task A di tengah `SYS_NOP`.
-- Build TCAL (IF=0, tanpa timer): `sys_skipped=1`, `sys_calls=9`,
-  `sys_calls_if0=9`, `sys_if0_ok=1`, `sys_if_mismatch=0`, `sys_ok=1` —
-  membuktikan syscall tidak menyalakan interrupt.
+- Build TCAL (IF=0, tanpa timer): `sys_skipped=1`, `sys_calls=74`,
+  `sys_calls_if0=74`, `sys_calls_if1=0`, `sys_if0_ok=1`,
+  `sys_if_mismatch=0`, `sys_ret_window_ticks=0`, `sys_ok=1` — membuktikan
+  IRETQ tidak menyalakan interrupt ketika frame meminta IF=0.
 
-### Deviasi: IRETQ tidak dipakai
+## N8.3.2.1 — Koreksi jalur return syscall
 
-Kontrak awal menetapkan `IRETQ`. Di lingkungan uji (QEMU 11.1.0, TCG,
-`-cpu` default maupun `-cpu max`) **IRETQ setelah SYSCALL selalu `#GP`**,
-sementara:
+### Dua kesalahan yang diperbaiki
 
-- IRETQ dengan frame dan nilai identik dari context C biasa **berhasil**;
-- `LRETQ` ke CS=0x08 setelah SYSCALL **berhasil**;
-- `popfq` + `jmp` setelah SYSCALL **berhasil**.
+1. **Frame 160 byte tidak sah untuk IRETQ.** Audit N8.3.2 menyimpulkan bahwa
+   IRETQ pada CPL yang sama di long mode hanya memulihkan RIP/CS/RFLAGS.
+   Kesimpulan itu salah. IRETQ long mode memulihkan **lima** nilai termasuk
+   RSP dan SS; frame 160 byte membuat IRETQ mengambil dua nilai terakhir dari
+   stack pemanggil dan meninggalkan RSP yang salah.
+2. **Balapan RAX pada `popfq` + `jmp`.** Urutan lama memulihkan IF lebih dulu
+   lalu membaca hasil dari `F+112` dengan `rsp = F+136`. Interrupt di jendela
+   itu membangun frame IRQ di `F-24..F+136` sehingga menimpa `F+112`; `rax`
+   berisi RIP frame IRQ, bukan hasil syscall. Perhitungannya eksak, bukan
+   probabilistik: `G+136 == F+112` karena `G = rsp-160 = F-24`.
 
-Frame diverifikasi benar tepat sebelum `iretq` (rip, cs=0x08, rflags, rsp),
-dan error code mengikuti selector CS (`CS=0x10` → `#GP(0x10)`), sehingga
-kegagalan berada di jalur IRET lingkungan emulasi, bukan di frame, GDT, atau
-dispatcher. Karena kernel ini ring 0 tanpa perpindahan privilege, `popfq` +
-`jmp` setara secara arsitektural dan mempertahankan kontrak register yang
-sama. **IRETQ tetap menjadi target arsitektural** dan wajib diuji ulang saat
-lingkungan emulasi diperbaiki; ini deviasi yang perlu persetujuan owner.
+### Perbaikan
+
+- Frame diperluas ke **176 byte** dengan slot `rsp` (F+160) dan `ss` (F+168);
+  `rsp` diisi `F+176` (RSP pemanggil), `ss` diisi `0x10`.
+- Return memakai **IRETQ** dengan frame lima nilai tersebut. Tidak ada lagi
+  pembacaan stack setelah IF dapat menyala, dan pemulihan RFLAGS/RIP/RSP
+  terjadi dalam satu instruksi.
+- `cli` tetap dipertahankan dari pop pertama sampai `iretq`, karena di tengah
+  pop `rsp` berada di dalam frame.
+- ABI register tidak berubah: `rax` hasil, `rcx`/`r11` diubah arsitektur,
+  12 GPR lain utuh, `rsp` tepat.
+
+### Regresi balapan RAX
+
+Stub memeriksa `syscall_test_ret_spin`; bila != 0 ia memutar di jendela return
+(`rsp = F`, IF = 1, frame utuh) sampai `timer_tick_count` bergerak sebanyak
+nilai tersebut, lalu melanjutkan `cli` + pop + `iretq`. Demo menyetelnya ke 2
+dan memeriksa bahwa hasil `SYS_GET_TICKS` tetap berada di antara tick sebelum
+dan sesudah panggilan. Bukti: `sys_ret_window_ticks=3` (tiga interrupt nyata
+masuk di jendela itu) dengan `sys_ret_window_ok=1`.
+
+Kontrol negatif `-DWOS_FAULT_SYSCALL_RET_RAX` merusak slot hasil sebelum pop.
+Build itu tetap `BOOTOK` tetapi melaporkan `sys_ret_window_ok=0` dan
+`sys_nop_ret=0xffffffffdeadbeef`, membuktikan assertion benar-benar bergigi.
+
+### Catatan lingkungan
+
+Bukti runtime berasal dari **QEMU + OVMF**. Perilaku lima-nilai IRETQ
+diverifikasi di lingkungan ini melalui `sys_frame_rsp_delta=176`,
+`sys_rsp_repeat_bad=0`, dan `sys_guard_ok=1` (yang gagal bila RSP tidak
+dipulihkan tepat). Tidak ada klaim validasi hardware fisik.
 
 ### Batas milestone dan prasyarat N8.4
 

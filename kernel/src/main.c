@@ -2382,6 +2382,7 @@ static void task_demo_preempt(void)
 /* --- N8.3.2: bukti runtime system call --------------------------------- */
 
 #define SC_TASK_CALLS 32u
+#define SC_RSP_REPEAT 64u
 
 static volatile uint32_t g_sc_done_a;
 static volatile uint32_t g_sc_done_b;
@@ -2456,9 +2457,10 @@ static void syscall_demo(void)
     ok = ok && nop_ok && id_ok && ticks_ok && boot_yield_busy && enosys_ok;
 
     /*
-     * Guard: push nilai, syscall, pop. Nilai berada tepat di frame+160 —
-     * offset field rsp pada wos_regs_t — sehingga membuktikan dispatcher
-     * tidak pernah menulis melewati 160 byte.
+     * Guard: push nilai, syscall, pop. Nilai berada tepat di frame+176 —
+     * slot pertama di atas frame 176 byte — sehingga membuktikan dua hal:
+     * stub tidak menulis melewati frame, dan IRETQ memulihkan rsp tepat ke
+     * nilai pemanggil (kalau tidak, popq membaca alamat lain).
      */
     uint64_t guard = 0xA5A5A5A5A5A5A5A5ull;
     uint64_t guard_out;
@@ -2471,6 +2473,50 @@ static void syscall_demo(void)
                      : "rcx", "r11", "memory");
     int guard_ok = (guard_out == guard) ? 1 : 0;
     ok = ok && guard_ok;
+
+    /*
+     * N8.3.2.1: isi slot rsp/ss frame harus (F+176, 0x10). Probe merekam
+     * sekali dari dalam dispatcher; hanya membaca, tidak menulis frame.
+     */
+    syscall_test_frame_probe = 1;
+    (void)wos_syscall0(WOS_SYS_NOP);
+    uint64_t probe_ss = syscall_frame_probe_ss;
+    uint64_t probe_delta = syscall_frame_probe_rsp_delta;
+    int frame_ok = (probe_ss == 0x10 &&
+                    probe_delta == (uint64_t)WOS_SYSCALL_FRAME_BYTES) ? 1 : 0;
+    ok = ok && frame_ok;
+
+    /*
+     * N8.3.2.1: regresi balapan RAX. Stub memutar di jendela return dengan
+     * rsp = F dan IF = 1 sampai timer bergerak 2 tick, sehingga interrupt
+     * nyata masuk tepat di jendela yang dulu membuat rax berisi RIP frame
+     * IRQ. Hasil harus tetap nilai tick yang sah (bukan alamat kode).
+     */
+    uint64_t ret_t0 = timer_tick_count;
+    int64_t ret_spin = -1;
+    int ret_armed = 0;
+    if (timer_running() && irq_interrupts_enabled() && !irq_in_interrupt_context()) {
+        syscall_test_ret_spin = 2;
+        ret_armed = 1;
+        ret_spin = wos_syscall0(WOS_SYS_GET_TICKS);
+    }
+    uint64_t ret_t1 = timer_tick_count;
+    uint64_t ret_ticks = ret_t1 - ret_t0;
+    int ret_window_ok =
+        (!ret_armed || (ret_spin >= 0 && (uint64_t)ret_spin >= ret_t0 &&
+                        (uint64_t)ret_spin <= ret_t1 && ret_ticks >= 2))
+            ? 1
+            : 0;
+    ok = ok && ret_window_ok;
+
+    /*
+     * N8.3.2.1: return berulang di bawah interrupt. Setiap iterasi
+     * membandingkan RSP sebelum/sesudah syscall; drift satu byte pun
+     * terhitung. Interrupt timer tetap aktif.
+     */
+    uint64_t rsp_bad = syscall_probe_rsp_repeat(SC_RSP_REPEAT);
+    int rsp_repeat_ok = (rsp_bad == 0) ? 1 : 0;
+    ok = ok && rsp_repeat_ok;
 
     /* Sentinel seluruh GPR yang wajib dipertahankan + restorasi rsp. */
     uint64_t regs_changed = syscall_probe_preserved();
@@ -2526,9 +2572,13 @@ static void syscall_demo(void)
                           ? 1
                           : 0;
 
-    /* Jumlah pasti: 9 panggilan bootstrap; task A = NOP + YIELD + ticks awal
-     * + SC_TASK_CALLS; task B = ticks awal + SC_TASK_CALLS. */
-    uint64_t expected = 9u;
+    /* Jumlah pasti: 8 panggilan demo bootstrap + probe_preserved + probe
+     * frame + regresi jendela return (bila timer aktif) + SC_RSP_REPEAT;
+     * task A = NOP + YIELD + ticks awal + SC_TASK_CALLS;
+     * task B = ticks awal + SC_TASK_CALLS. */
+    uint64_t expected = 10u + (uint64_t)SC_RSP_REPEAT;
+    if (ret_armed)
+        expected += 1u;
     if (tasks_ran)
         expected += 3u + (uint64_t)SC_TASK_CALLS + 1u + (uint64_t)SC_TASK_CALLS;
     int calls_ok = (st.calls == expected) ? 1 : 0;
@@ -2542,6 +2592,14 @@ static void syscall_demo(void)
     kprintf_kv("sys_boot_yield_busy", (uint64_t)boot_yield_busy);
     kprintf_kv("sys_enosys_ok", (uint64_t)enosys_ok);
     kprintf_kv("sys_guard_ok", (uint64_t)guard_ok);
+    kprintf_kv("sys_frame_ok", (uint64_t)frame_ok);
+    kprintf_kv("sys_frame_ss", probe_ss);
+    kprintf_kv("sys_frame_rsp_delta", probe_delta);
+    kprintf_kv("sys_ret_window_ok", (uint64_t)ret_window_ok);
+    kprintf_kv("sys_ret_window_ticks", ret_ticks);
+    kprintf_kv("sys_ret_window_ret", (uint64_t)ret_spin);
+    kprintf_kv("sys_rsp_repeat_ok", (uint64_t)rsp_repeat_ok);
+    kprintf_kv("sys_rsp_repeat_bad", rsp_bad);
     kprintf_kv("sys_regs_ok", (uint64_t)regs_ok);
     kprintf_kv("sys_regs_changed", regs_changed);
     kprintf_kv("sys_rsp_ok", (uint64_t)rsp_ok);
