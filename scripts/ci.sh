@@ -631,6 +631,9 @@ grep -q "sys_overflow = 0" "$NORM" || fail "counter syscall overflow"
 grep -q "sys_underflow = 0" "$NORM" || fail "counter syscall underflow"
 grep -q "sys_if_mismatch = 0" "$NORM" || fail "IF pemanggil tidak dicerminkan stub"
 grep -q "sys_from_isr = 0" "$NORM" || fail "ada syscall dari konteks ISR"
+grep -q "sys_bad_frame = 0" "$NORM" || fail "ada frame syscall yang gagal validasi"
+grep -q "sys_bad_frame_ok = 1" "$NORM" || fail "gerbang integritas frame tidak menolak frame rusak"
+grep -q "sys_bad_frame_after_ok = 1" "$NORM" || fail "dispatch tidak pulih setelah frame ditolak"
 grep -q "sys_calls = 143" "$NORM" || fail "jumlah syscall tidak tepat (hilang/duplikat)"
 ok "syscall: SYSCALL/IRETQ, frame 176 B (5 nilai), 12 GPR utuh, rsp tepat berulang, regresi jendela return"
 
@@ -821,6 +824,7 @@ grep -q "sys_calls_if0 = 74" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan
 grep -q "sys_calls_if1 = 0" "$CNORM" || fail "tcal: ada syscall dengan IF=1 tanpa timer"
 grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
 grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
+grep -q "sys_bad_frame = 0" "$CNORM" || fail "tcal: ada frame syscall yang gagal validasi"
 grep -q "sys_ret_window_ticks = 0" "$CNORM" || fail "tcal: interrupt masuk tanpa timer"
 grep -q "sys_rsp_repeat_bad = 0" "$CNORM" || fail "tcal: rsp drift pada return berulang"
 grep -q "sys_ok = 1" "$CNORM" || fail "tcal: syscall bootstrap gagal"
@@ -850,6 +854,47 @@ grep -q '^BOOTOK$' "$SXNORM" || fail "sc-rax: BOOTOK tidak muncul"
 grep -q "sys_ret_window_ok = 0" "$SXNORM" || fail "sc-rax: regresi jendela return tidak mendeteksi hasil rusak"
 grep -q "sys_ok = 0" "$SXNORM" || fail "sc-rax: demo syscall tetap melaporkan sukses"
 ok "sc-rax: hasil rusak terdeteksi (sys_ret_window_ok=0), kernel tetap BOOTOK"
+
+# ---------------------------------------------------------------- #
+# N8.3.3.2: gerbang integritas frame. Frame dirusak (rsp+ss = 0) sebelum
+# validasi; dispatcher harus menolak, memulihkan, dan kernel tetap hidup.
+step "syscall: frame rusak ditolak dan dipulihkan (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SYSCALL_BAD_FRAME" bash "$ROOT/build.sh" \
+    > "$CI/build-scbf.log" 2>&1 \
+    || { tail -20 "$CI/build-scbf.log"; fail "build sc-badframe gagal"; }
+BFLOG="$CI/serial-scbf.log"
+BFNORM="$CI/serial-scbf.norm"
+boot "$BFLOG"
+bfrc=$?
+sed 's/\r$//' "$BFLOG" > "$BFNORM"
+[ "$bfrc" -eq 33 ] || fail "sc-badframe: exit $bfrc, bukan 33 (IRETQ memakai frame rusak?)"
+grep -q '^BOOTOK$' "$BFNORM" || fail "sc-badframe: BOOTOK tidak muncul"
+grep -q "sys_bad_frame_ok = 1" "$BFNORM" || fail "sc-badframe: frame rusak tidak ditolak dengan -EINVAL"
+grep -q "sys_bad_frame_after_ok = 1" "$BFNORM" || fail "sc-badframe: dispatch tidak pulih setelah penolakan"
+grep -q "sys_bad_frame = 1" "$BFNORM" || fail "sc-badframe: hitungan bad_frame tidak tepat satu"
+grep -q "sys_rsp_repeat_bad = 0" "$BFNORM" || fail "sc-badframe: rsp drift setelah frame dipulihkan"
+grep -q "sys_ok = 1" "$BFNORM" || fail "sc-badframe: demo syscall gagal"
+ok "sc-badframe: frame rusak ditolak -EINVAL, field dipulihkan, kernel tetap BOOTOK"
+
+# ---------------------------------------------------------------- #
+# N8.3.3.2: kelas yang tidak dapat dipulihkan (rip non-kanonik) harus
+# fail closed: #GP saat IRETQ -> exception_dispatch -> panic.
+step "syscall: rip non-kanonik fail closed (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SYSCALL_BAD_RIP" bash "$ROOT/build.sh" \
+    > "$CI/build-scbr.log" 2>&1 \
+    || { tail -20 "$CI/build-scbr.log"; fail "build sc-badrip gagal"; }
+BRLOG="$CI/serial-scbr.log"
+BRNORM="$CI/serial-scbr.norm"
+boot "$BRLOG"
+brrc=$?
+sed 's/\r$//' "$BRLOG" > "$BRNORM"
+[ "$brrc" -eq 65 ] || fail "sc-badrip: exit $brrc, bukan 65 (harus panic, bukan melanjutkan)"
+if grep -q '^BOOTOK$' "$BRNORM"; then
+    fail "sc-badrip: BOOTOK muncul, kernel tidak fail closed"
+fi
+grep -q "sys_bad_rip_armed = 1" "$BRNORM" || fail "sc-badrip: injeksi tidak berjalan"
+grep -q "#GP" "$BRNORM" || fail "sc-badrip: bukan #GP yang terjadi"
+ok "sc-badrip: rip non-kanonik berakhir #GP -> panic (fail closed)"
 
 # ---------------------------------------------------------------- #
 step "exception setelah IF=1 (timer berjalan)"

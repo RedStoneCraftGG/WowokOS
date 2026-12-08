@@ -109,6 +109,9 @@ volatile uint32_t syscall_test_ret_spin;
 volatile uint32_t syscall_test_frame_probe;
 volatile uint64_t syscall_frame_probe_ss;
 volatile uint64_t syscall_frame_probe_rsp_delta;
+
+/* Fault injection N8.3.3.2: rusak frame sekali sebelum validasi. */
+volatile uint32_t syscall_test_corrupt_frame;
 #endif
 
 /* --- akuntansi --- */
@@ -156,6 +159,59 @@ static void sys_stat_enosys(void)
     SYS_RESTORE(flags);
 }
 
+/*
+ * Konvensi counter diagnostik: event counter (enosys, from_isr, if_mismatch,
+ * bad_frame) adalah uint64_t biasa tanpa saturasi, sama seperti enosys.
+ * Hanya in_dispatch (level counter, uint32) yang saturasi. Wrap 2^64 tidak
+ * dapat dicapai, dan menambah cabang saturasi di sini akan membuat bad_frame
+ * tidak konsisten dengan counter event lain.
+ */
+static void sys_stat_bad_frame(void)
+{
+    uint64_t flags = SYS_SAVE();
+    g_st.bad_frame++;
+    SYS_RESTORE(flags);
+}
+
+/* --- validasi integritas frame (N8.3.3.2) --- */
+
+/*
+ * Lima field yang diperiksa seluruhnya dibangun stub sendiri, bukan state
+ * pemanggil. Karena itu nilainya deterministik dan dapat direkonstruksi.
+ */
+static int sys_frame_valid(const wos_syscall_frame_t *f)
+{
+    return f->vector == (uint64_t)WOS_SYSCALL_VECTOR &&
+           f->cs == (uint64_t)WOS_SYSCALL_CS &&
+           f->ss == (uint64_t)WOS_SYSCALL_SS &&
+           f->rsp == (uint64_t)(uintptr_t)f + (uint64_t)WOS_SYSCALL_FRAME_BYTES &&
+           (f->rflags & (uint64_t)WOS_RFLAGS_BIT1) != 0;
+}
+
+/*
+ * Pulihkan field return-critical yang rusak ke nilai tepercaya.
+ *
+ * Yang dipulihkan dan alasannya:
+ *   - rsp : RSP pemanggil SELALU F+176 karena frame dibangun tepat di bawah
+ *           RSP pemanggil; nilainya diturunkan dari alamat frame, bukan dari
+ *           isi frame, sehingga tidak dapat dipalsukan.
+ *   - ss  : selector data kernel 0x10 (GDT slot 2), konstanta.
+ *   - cs  : selector kode kernel 0x08 (GDT slot 1), konstanta.
+ *   - rflags bit 1 : bit arsitektural wajib; `or` bersifat idempoten untuk
+ *           frame yang sah sehingga tidak mengubah perilaku normal.
+ *
+ * Yang TIDAK dipulihkan: rip (state pemanggil yang sah). rip non-kanonik
+ * akan #GP saat IRETQ -> exception_dispatch() -> kpanic: fail closed, bukan
+ * normalisasi diam-diam.
+ */
+static void sys_frame_repair(wos_syscall_frame_t *f)
+{
+    f->cs = (uint64_t)WOS_SYSCALL_CS;
+    f->ss = (uint64_t)WOS_SYSCALL_SS;
+    f->rsp = (uint64_t)(uintptr_t)f + (uint64_t)WOS_SYSCALL_FRAME_BYTES;
+    f->rflags |= (uint64_t)WOS_RFLAGS_BIT1;
+}
+
 /* --- handler (hanya membaca frame; nilai balik ditulis dispatcher) --- */
 
 static int64_t sys_nop(wos_syscall_frame_t *f)
@@ -197,10 +253,44 @@ static const wos_syscall_fn_t g_table[WOS_SYS_COUNT] = {
 
 /* --- dispatcher --- */
 
+/*
+ * Urutan dispatcher (N8.3.3.2) - urutan ini adalah kontrak dan diuji:
+ *
+ *   1. f == 0                     -> kembali tanpa akuntansi apa pun
+ *   2. baca if_entry / if_now / in_isr
+ *   3. sys_stat_enter()           -> akuntansi masuk
+ *   4. validasi integritas frame  -> gagal: bad_frame++, repair, -EINVAL, keluar
+ *   5. penolakan konteks ISR      -> -EBUSY
+ *   6. batas nomor + entri tabel  -> -ENOSYS
+ *   7. panggil handler
+ *   8. sys_stat_leave()           -> akuntansi keluar
+ *
+ * Validasi ditempatkan SESUDAH akuntansi masuk agar sys_in_dispatch tetap
+ * berpasangan pada setiap jalur keluar (termasuk jalur tolak), dan agar
+ * sys_calls tetap berarti "jumlah entri dispatcher" seperti sebelumnya.
+ * Konsekuensi yang didokumentasikan: sys_calls_if1/if0 mengklasifikasikan
+ * frame yang ditolak memakai bit IF dari frame yang tidak tepercaya; pada
+ * produksi sys_bad_frame selalu 0 sehingga klasifikasi itu tetap sahih.
+ */
 void syscall_dispatch(wos_syscall_frame_t *f)
 {
     if (f == 0)
         return;
+
+#ifndef WOS_HOST_TEST
+    /* Fault injection N8.3.3.2 (sekali pakai, lihat header). Merusak frame
+     * sebelum validasi sehingga jalur tolak benar-benar dieksekusi. */
+    if (syscall_test_corrupt_frame != 0) {
+        uint32_t mode = syscall_test_corrupt_frame;
+        syscall_test_corrupt_frame = 0;
+        if (mode == 1) {
+            f->rsp = 0;
+            f->ss = 0;
+        } else if (mode == 2) {
+            f->rip = 0x0000800000000000ull; /* non-kanonik: bit47=1, 63:48=0 */
+        }
+    }
+#endif
 
     /* IF live harus dibaca SEBELUM critical section: irq_save() akan
      * mematikannya dan membuat perbandingan selalu gagal untuk IF=1. */
@@ -210,7 +300,17 @@ void syscall_dispatch(wos_syscall_frame_t *f)
 
     sys_stat_enter(if_entry, if_now, in_isr);
 
-    /* Syscall dari ISR berjalan di stack handler yang diinterupsi dan tidak
+    /* 4. Integritas frame: handler tidak boleh melihat frame yang rusak, dan
+     * IRETQ tidak boleh memakai rsp/ss yang tidak tepercaya. */
+    if (!sys_frame_valid(f)) {
+        sys_stat_bad_frame();
+        sys_frame_repair(f);
+        f->rax = (uint64_t)(int64_t)(-(int64_t)WOS_SYS_EINVAL);
+        sys_stat_leave();
+        return;
+    }
+
+    /* 5. Syscall dari ISR berjalan di stack handler yang diinterupsi dan tidak
      * boleh memblokir atau berpindah context: tolak, jangan panic. */
     if (in_isr) {
         f->rax = (uint64_t)(int64_t)(-(int64_t)WOS_SYS_EBUSY);
@@ -218,6 +318,7 @@ void syscall_dispatch(wos_syscall_frame_t *f)
         return;
     }
 
+    /* 6. Batas nomor dan entri tabel. */
     uint64_t nr = f->rax;
     if (nr >= (uint64_t)WOS_SYS_COUNT || g_table[nr] == 0) {
         sys_stat_enosys();
@@ -244,8 +345,10 @@ void syscall_dispatch(wos_syscall_frame_t *f)
     }
 #endif
 
+    /* 7. Handler. */
     int64_t result = g_table[nr](f);
     f->rax = (uint64_t)result;
+    /* 8. Akuntansi keluar. */
     sys_stat_leave();
 }
 
@@ -349,6 +452,7 @@ void syscall_dump(void)
     kprintf_kv("sys_if_mismatch", st.if_mismatch);
     kprintf_kv("sys_from_isr", st.from_isr);
     kprintf_kv("sys_enosys", st.enosys);
+    kprintf_kv("sys_bad_frame", st.bad_frame);
     kprintf_kv("sys_table_entries", (uint64_t)WOS_SYS_COUNT);
 }
 #endif

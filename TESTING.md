@@ -2809,9 +2809,9 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_syscall.exe` | **118** |
+| `test_syscall.exe` | **212** |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **27 suite / 11093 assertion, 0 gagal** |
+| **Total** | **27 suite / 11187 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -2884,6 +2884,51 @@ context C biasa berhasil". Ketiganya **salah** dan sudah dikoreksi:
 
 Seluruh bukti runtime berasal dari **QEMU + OVMF**. Tidak ada klaim validasi
 hardware fisik, VMware, ring 3, atau SMP.
+
+## N8.3.3.2 — Gerbang integritas frame (CLOSED)
+
+### Cakupan host tambahan (`test_syscall.c`, 118 -> 212 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Frame standar sah | `make_frame()` mengisi vector 0x80, cs 0x08, ss 0x10, rsp = &frame+176, rflags bit 1 |
+| Vector salah | `-EINVAL`, `bad_frame=1`, handler tidak dipanggil |
+| CS salah (0x10) | `-EINVAL`, `bad_frame=1`, cs dipulihkan |
+| SS salah (0x08) | `-EINVAL`, `bad_frame=1`, ss dipulihkan |
+| RSP salah (−8, +8, 0) | `-EINVAL` tiga kali, `bad_frame=3`, rsp dipulihkan |
+| RFLAGS bit 1 hilang | `-EINVAL`, `bad_frame=1`, bit 1 dipulihkan |
+| Saldo akuntansi | setiap tolak: `calls+1`, `in_dispatch=0`, `underflow=0`, `overflow=0` |
+| Frame yang diperbaiki | panggilan berikutnya lolos validasi (kelas cs/ss/rsp/rflags) |
+| Vector tidak dipulihkan | frame tetap ditolak setelah repair (perilaku yang diharapkan) |
+| Semua nomor 0–3 dengan frame sah | hasil benar, `bad_frame=0` |
+| Write-through | pada frame sah hanya `rax` berubah (rsp/ss/vector/error utuh) |
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `BOOTOK`, `sys_bad_frame=0`, `sys_calls=143`, `sys_ok=1` |
+| TCAL | exit 33, `sys_bad_frame=0`, `sys_calls=74`, `sys_ok=1` |
+| `WOS_FAULT_SYSCALL_BAD_FRAME` | exit 33, `BOOTOK`, `sys_bad_frame=1`, `sys_bad_frame_ok=1`, `sys_bad_frame_after_ok=1`, `sys_rsp_repeat_bad=0` |
+| `WOS_FAULT_SYSCALL_BAD_RIP` | exit 65, `#GP` `rip=0x0000800000000000`, tanpa `BOOTOK` |
+
+### Kontrol negatif
+
+| Mutasi | Bukti yang diharapkan |
+|---|---|
+| rsp+ss dirusak sebelum validasi | ditolak `-EINVAL`, `bad_frame+1`, kernel tetap `BOOTOK` (return aman) |
+| rip non-kanonik | `#GP` saat IRETQ -> panic (exit 65), bukan normalisasi diam-diam |
+| rsp/ss tidak dipulihkan (hipotetis) | tidak diuji runtime: backstop stub menutupinya; lihat batas bukti |
+
+### Batas bukti
+
+Host test tidak mengeksekusi assembly, sehingga tidak membuktikan bahwa
+`IRETQ` memakai nilai hasil repair. Itu dibuktikan di QEMU oleh build
+`WOS_FAULT_SYSCALL_BAD_FRAME` yang kembali normal meski frame masuk rusak.
+Kelas `rip` dibuktikan fail closed lewat panic terkontrol. Korupsi yang
+disuntikkan **setelah** dispatcher kembali (antara `ret` dan `IRETQ`) tidak
+diuji runtime; backstop stub diverifikasi lewat inspeksi dan oleh
+`sys_rsp_ok` / `sys_guard_ok` / `sys_rsp_repeat_bad` yang tetap bersih.
 
 ## Temuan yang ditunda (status N7.7.6)
 

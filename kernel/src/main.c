@@ -2518,6 +2518,32 @@ static void syscall_demo(void)
     int rsp_repeat_ok = (rsp_bad == 0) ? 1 : 0;
     ok = ok && rsp_repeat_ok;
 
+    /*
+     * N8.3.3.2: fault injection frame rusak (hanya build WOS_FAULT_*).
+     * Merusak rsp+ss sebelum validasi: dispatcher harus menolak dengan
+     * -EINVAL, menaikkan bad_frame tepat satu, memulihkan field
+     * return-critical, dan panggilan berikutnya harus normal lagi.
+     */
+    uint64_t extra_calls = 0;
+    int bad_frame_ok = 1;
+    int bad_frame_after_ok = 1;
+#ifdef WOS_FAULT_SYSCALL_BAD_FRAME
+    {
+        wos_syscall_stats_t b0, b1;
+        syscall_get_stats(&b0);
+        syscall_test_corrupt_frame = 1; /* rsp dan ss menjadi 0 */
+        int64_t cr = wos_syscall0(WOS_SYS_NOP);
+        syscall_get_stats(&b1);
+        bad_frame_ok = (cr == -(int64_t)WOS_SYS_EINVAL &&
+                        b1.bad_frame == b0.bad_frame + 1)
+                           ? 1
+                           : 0;
+        bad_frame_after_ok = (wos_syscall0(WOS_SYS_NOP) == 0) ? 1 : 0;
+        extra_calls = 2;
+    }
+#endif
+    ok = ok && bad_frame_ok && bad_frame_after_ok;
+
     /* Sentinel seluruh GPR yang wajib dipertahankan + restorasi rsp. */
     uint64_t regs_changed = syscall_probe_preserved();
     int regs_ok = (regs_changed == 0) ? 1 : 0;
@@ -2576,7 +2602,7 @@ static void syscall_demo(void)
      * frame + regresi jendela return (bila timer aktif) + SC_RSP_REPEAT;
      * task A = NOP + YIELD + ticks awal + SC_TASK_CALLS;
      * task B = ticks awal + SC_TASK_CALLS. */
-    uint64_t expected = 10u + (uint64_t)SC_RSP_REPEAT;
+    uint64_t expected = 10u + (uint64_t)SC_RSP_REPEAT + extra_calls;
     if (ret_armed)
         expected += 1u;
     if (tasks_ran)
@@ -2600,6 +2626,8 @@ static void syscall_demo(void)
     kprintf_kv("sys_ret_window_ret", (uint64_t)ret_spin);
     kprintf_kv("sys_rsp_repeat_ok", (uint64_t)rsp_repeat_ok);
     kprintf_kv("sys_rsp_repeat_bad", rsp_bad);
+    kprintf_kv("sys_bad_frame_ok", (uint64_t)bad_frame_ok);
+    kprintf_kv("sys_bad_frame_after_ok", (uint64_t)bad_frame_after_ok);
     kprintf_kv("sys_regs_ok", (uint64_t)regs_ok);
     kprintf_kv("sys_regs_changed", regs_changed);
     kprintf_kv("sys_rsp_ok", (uint64_t)rsp_ok);
@@ -2609,6 +2637,20 @@ static void syscall_demo(void)
     kprintf_kv("sys_calls_ok", (uint64_t)calls_ok);
     kprintf_kv("sys_skipped", tasks_ran ? 0 : 1);
     kprintf_kv("sys_ok", (uint64_t)ok);
+
+#ifdef WOS_FAULT_SYSCALL_BAD_RIP
+    /*
+     * N8.3.3.2, kelas yang TIDAK dapat dipulihkan: rip adalah state pemanggil
+     * yang sah dan tidak boleh dinormalkan. rip non-kanonik harus berakhir
+     * #GP saat IRETQ -> exception_dispatch() -> kpanic (fail closed), bukan
+     * diam-diam diperbaiki. Dijalankan paling akhir agar seluruh diagnostik
+     * di atas sudah tercetak.
+     */
+    kprintf_kv("sys_bad_rip_armed", 1);
+    syscall_test_corrupt_frame = 2;
+    (void)wos_syscall0(WOS_SYS_NOP);
+    kprintf_kv("sys_bad_rip_survived", 1); /* tidak boleh tercapai */
+#endif
 }
 
 static void dump_task(void)

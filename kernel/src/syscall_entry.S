@@ -49,7 +49,14 @@
  * Interrupt tetap tidak boleh masuk di antara pop GPR dan iretq, karena rsp
  * berada di tengah frame; karena itu `cli` dipertahankan sampai iretq.
  * ---------------------------------------------------------------------
+ *
+ * Sejak N8.3.3.2 stub memakai konstanta bersama dari wos/syscall_frame.h
+ * sehingga nilai yang divalidasi dispatcher dan nilai yang ditulis stub
+ * tidak dapat menyimpang.
+ * ---------------------------------------------------------------------
  */
+#include "wos/syscall_frame.h"
+
     .text
     .code64
 
@@ -59,13 +66,13 @@ syscall_entry:
     /* rcx = return rip, r11 = rflags pemanggil, rax = nomor syscall,
      * rsp = R (RSP pemanggil). Lima push pertama adalah nilai yang
      * dikonsumsi IRETQ, dalam urutan pop: rip, cs, rflags, rsp, ss. */
-    pushq $0x10                 /* F+168 ss    (selector data kernel) */
+    pushq $WOS_SYSCALL_SS       /* F+168 ss    (selector data kernel) */
     pushq $0                    /* F+160 rsp   (diisi R setelah frame jadi) */
     pushq %r11                  /* F+152 rflags */
-    pushq $0x08                 /* F+144 cs    */
+    pushq $WOS_SYSCALL_CS       /* F+144 cs    */
     pushq %rcx                  /* F+136 rip   */
     pushq $0                    /* F+128 error */
-    pushq $0x80                 /* F+120 vector (sentinel, di luar 0x30..0x7F) */
+    pushq $WOS_SYSCALL_VECTOR   /* F+120 vector (sentinel, di luar 0x30..0x7F) */
     pushq %rax                  /* F+112 */
     pushq %rbx                  /* F+104 */
     pushq %rcx                  /* F+ 96 (nilai = return rip; rcx asli sudah hilang) */
@@ -85,15 +92,15 @@ syscall_entry:
     movq %rsp, %rbp             /* frame base disimpan di callee-saved */
 
     /* Slot rsp = RSP pemanggil = F + 176. rax sudah tersimpan di F+112. */
-    leaq 176(%rsp), %rax
-    movq %rax, 160(%rsp)
+    leaq WOS_SYSCALL_FRAME_BYTES(%rsp), %rax
+    movq %rax, WOS_SC_OFF_RSP(%rsp)
 
     /* Sanitasi RFLAGS keluar: bersihkan TF|DF|IOPL|NT|VM|AC, paksa bit 1.
      * IF tidak termasuk mask sehingga IF pemanggil tetap terbaca di bawah. */
-    movq 152(%rsp), %rax
+    movq WOS_SC_OFF_RFLAGS(%rsp), %rax
     andq $-0x67501, %rax
-    orq $0x2, %rax
-    movq %rax, 152(%rsp)
+    orq $WOS_RFLAGS_BIT1, %rax
+    movq %rax, WOS_SC_OFF_RFLAGS(%rsp)
 
     testq $0x200, %rax          /* IF pemanggil */
     jz .Lsc_if_off
@@ -105,6 +112,27 @@ syscall_entry:
     movq %rbp, %rdi             /* argumen: frame asli */
     call syscall_dispatch
     movq %rbp, %rsp             /* kembali tepat ke F */
+
+    /*
+     * Backstop struktural N8.3.3.2: tiga field return-critical dibangun
+     * ulang tanpa syarat dari alamat frame, sehingga IRETQ TIDAK PERNAH
+     * mengonsumsi nilai yang rusak - bahkan bila dispatcher dilewati,
+     * di-regresi, atau handler menulis frame setelah gerbang validasi.
+     *
+     *   rsp : F+176, diturunkan dari %rbp (bukan dibaca dari frame)
+     *   ss  : selector data kernel 0x10
+     *   rflags bit 1 : bit arsitektural wajib
+     *
+     * Untuk frame yang sah ketiga nilai ini identik dengan yang sudah ada,
+     * jadi jalur valid tidak berubah semantik (dibuktikan oleh sys_rsp_ok,
+     * sys_guard_ok, sys_rsp_repeat_bad, sys_frame_ok yang tetap sama).
+     * cs dan rip sengaja TIDAK ditulis ulang: cs divalidasi dispatcher dan
+     * rip adalah state pemanggil (non-kanonik -> #GP -> kpanic, fail closed).
+     */
+    leaq WOS_SYSCALL_FRAME_BYTES(%rbp), %rax
+    movq %rax, WOS_SC_OFF_RSP(%rsp)
+    movq $WOS_SYSCALL_SS, WOS_SC_OFF_SS(%rsp)
+    orq $WOS_RFLAGS_BIT1, WOS_SC_OFF_RFLAGS(%rsp)
 
 #ifdef WOS_FAULT_SYSCALL_RET_RAX
     /* Kontrol negatif: rusak slot hasil sebelum pop. Dipakai CI untuk

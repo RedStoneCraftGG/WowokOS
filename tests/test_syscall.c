@@ -166,14 +166,20 @@ static wos_cpu_t cpu_without_syscall(void)
 
 /* ------------------------- helper frame ------------------------- */
 
-static wos_syscall_frame_t make_frame(uint64_t nr)
+/*
+ * N8.3.3.2: frame standar adalah frame IRETQ 176 byte yang SAH. rsp harus
+ * menunjuk alamat objek pemanggil, jadi frame diisi lewat pointer, bukan
+ * dikembalikan by value (alamat salinan berbeda dari alamat pemanggil).
+ */
+static void make_frame(wos_syscall_frame_t *f, uint64_t nr)
 {
-    wos_syscall_frame_t f;
-    memset(&f, 0, sizeof(f));
-    f.rax = nr;
-    f.rflags = 0x202; /* IF=1 */
-    f.cs = 0x08;
-    return f;
+    memset(f, 0, sizeof(*f));
+    f->rax = nr;
+    f->rflags = 0x202; /* IF=1, bit 1 wajib */
+    f->cs = (uint64_t)WOS_SYSCALL_CS;
+    f->vector = (uint64_t)WOS_SYSCALL_VECTOR;
+    f->ss = (uint64_t)WOS_SYSCALL_SS;
+    f->rsp = (uint64_t)(uintptr_t)f + (uint64_t)WOS_SYSCALL_FRAME_BYTES;
 }
 
 static void env_reset(void)
@@ -246,51 +252,52 @@ static void test_frame_layout(void)
 static void test_basic_calls(void)
 {
     env_reset();
-    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, 0);
 
     env_reset();
-    f = make_frame(WOS_SYS_GET_TASK_ID);
+    make_frame(&f, WOS_SYS_GET_TASK_ID);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, 0); /* bootstrap */
 
     g_task_id = 0x1234;
-    f = make_frame(WOS_SYS_GET_TASK_ID);
+    make_frame(&f, WOS_SYS_GET_TASK_ID);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, 0x1234);
 
     g_ticks = 424242;
-    f = make_frame(WOS_SYS_GET_TICKS);
+    make_frame(&f, WOS_SYS_GET_TICKS);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, 424242);
 
     env_reset();
-    f = make_frame(WOS_SYS_YIELD);
+    make_frame(&f, WOS_SYS_YIELD);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY); /* bootstrap */
 
     g_task_id = 7;
     g_yield_result = 1;
-    f = make_frame(WOS_SYS_YIELD);
+    make_frame(&f, WOS_SYS_YIELD);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, 0);
 
     g_yield_result = 0;
-    f = make_frame(WOS_SYS_YIELD);
+    make_frame(&f, WOS_SYS_YIELD);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY);
 
     env_reset();
-    f = make_frame(4); /* reserved, NULL */
+    make_frame(&f, 4); /* reserved, NULL */
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
 
-    f = make_frame(WOS_SYS_COUNT);
+    make_frame(&f, WOS_SYS_COUNT);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
 
-    f = make_frame(9999);
+    make_frame(&f, 9999);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
 
@@ -303,7 +310,8 @@ static void test_isr_rejected(void)
 {
     env_reset();
     g_in_isr = 1;
-    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY);
 
@@ -314,7 +322,7 @@ static void test_isr_rejected(void)
 
     /* Kembali normal: tidak ada sisa status ISR. */
     g_in_isr = 0;
-    f = make_frame(WOS_SYS_NOP);
+    make_frame(&f, WOS_SYS_NOP);
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, 0);
     syscall_get_stats(&st);
@@ -325,17 +333,19 @@ static void test_frame_write_through(void)
 {
     env_reset();
     wos_syscall_frame_t f;
-    memset(&f, 0xCC, sizeof(f));
-    f.rax = WOS_SYS_NOP;
-    f.rflags = 0x202;
-    f.cs = 0x08;
+    make_frame(&f, WOS_SYS_NOP);
+    /* Isi field non-return dengan pola agar perubahan apa pun terlihat. */
+    f.r15 = 0xCCCCCCCCCCCCCCCCull;
+    f.rbx = 0xCCCCCCCCCCCCCCCCull;
+    f.error = 0xCCCCCCCCCCCCCCCCull;
 
     wos_syscall_frame_t before = f;
     syscall_dispatch(&f);
 
     CHECK_EQ((int64_t)f.rax, 0);
-    /* Hanya rax yang boleh berubah: r15..rbx (14 field) dan vector..ss
-     * (6 field, termasuk slot rsp/ss yang dikonsumsi IRETQ) harus identik. */
+    /* Hanya rax yang boleh berubah pada frame SAH: r15..rbx (14 field) dan
+     * vector..ss (6 field, termasuk slot rsp/ss yang dikonsumsi IRETQ)
+     * harus identik. */
     CHECK_EQ(memcmp(&before.r15, &f.r15, 8 * 14), 0);
     CHECK_EQ(memcmp(&before.vector, &f.vector, 8 * 6), 0);
     CHECK_EQ(f.rflags, before.rflags);
@@ -351,8 +361,8 @@ static void test_guard_words(void)
         uint64_t guard[2];
     } g;
     memset(&g, 0, sizeof(g));
-    g.f.rax = WOS_SYS_NOP;
-    g.f.rflags = 0x202;
+    /* rsp yang sah menunjuk tepat ke &g.guard[0] (= &g.f + 176). */
+    make_frame(&g.f, WOS_SYS_NOP);
     g.guard[0] = 0xA5A5A5A5A5A5A5A5ull;
     g.guard[1] = 0x5A5A5A5A5A5A5A5Aull;
 
@@ -369,13 +379,167 @@ static void test_null_frame(void)
     CHECK(1);
 }
 
+/* --------------------- N8.3.3.2: integritas frame --------------------- */
+
+/*
+ * Setiap frame rusak harus: handler TIDAK dipanggil (-EINVAL, bukan hasil
+ * handler), bad_frame bertambah tepat satu, akuntansi kembali seimbang, dan
+ * keempat field return-critical dipulihkan ke nilai tepercaya.
+ *
+ * repairable = 1 hanya untuk kelas yang seluruh field rusaknya ikut
+ * dipulihkan (cs, ss, rsp, rflags bit 1). vector/error sengaja TIDAK
+ * dipulihkan karena tidak dikonsumsi IRETQ, jadi frame dengan vector rusak
+ * tetap ditolak setelah repair - itu perilaku yang diharapkan.
+ */
+static void expect_bad_frame(wos_syscall_frame_t *f, int repairable)
+{
+    uint64_t exp_rsp = (uint64_t)(uintptr_t)f + (uint64_t)WOS_SYSCALL_FRAME_BYTES;
+    wos_syscall_stats_t st0, st1;
+    syscall_get_stats(&st0);
+    syscall_dispatch(f);
+    syscall_get_stats(&st1);
+
+    /* Handler tidak dipanggil: hasilnya -EINVAL, bukan nilai handler. */
+    CHECK_EQ((int64_t)f->rax, -(int64_t)WOS_SYS_EINVAL);
+    CHECK_EQ(st1.bad_frame, st0.bad_frame + 1);
+    CHECK_EQ(st1.calls, st0.calls + 1); /* entri tetap dihitung */
+    CHECK_EQ(st1.in_dispatch, 0);
+    CHECK_EQ(st1.underflow, 0);
+    CHECK_EQ(st1.overflow, 0);
+
+    /* Field return-critical dipulihkan ke nilai tepercaya. */
+    CHECK_EQ(f->cs, (uint64_t)WOS_SYSCALL_CS);
+    CHECK_EQ(f->ss, (uint64_t)WOS_SYSCALL_SS);
+    CHECK_EQ(f->rsp, exp_rsp);
+    CHECK((f->rflags & (uint64_t)WOS_RFLAGS_BIT1) != 0);
+
+    if (repairable) {
+        /* Frame yang sudah diperbaiki lolos validasi pada panggilan berikut. */
+        f->rax = WOS_SYS_NOP;
+        syscall_dispatch(f);
+        CHECK_EQ((int64_t)f->rax, 0);
+        syscall_get_stats(&st1);
+        CHECK_EQ(st1.bad_frame, st0.bad_frame + 1); /* tidak bertambah lagi */
+    }
+}
+
+static void test_frame_validation_vector(void)
+{
+    env_reset();
+    g_ticks = 424242; /* handler GET_TICKS akan mengembalikan ini */
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_GET_TICKS);
+    f.vector = (uint64_t)WOS_SYSCALL_VECTOR + 1;
+    expect_bad_frame(&f, 0); /* vector tidak dipulihkan */
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 1);
+}
+
+static void test_frame_validation_cs(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
+    f.cs = 0x10; /* selector data, bukan kode */
+    expect_bad_frame(&f, 1);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 1);
+}
+
+static void test_frame_validation_ss(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
+    f.ss = 0x08; /* selector kode, bukan data */
+    expect_bad_frame(&f, 1);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 1);
+}
+
+static void test_frame_validation_rsp(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+
+    /* Terlalu rendah, terlalu tinggi, dan nol. */
+    make_frame(&f, WOS_SYS_NOP);
+    f.rsp -= 8;
+    expect_bad_frame(&f, 1);
+
+    make_frame(&f, WOS_SYS_NOP);
+    f.rsp += 8;
+    expect_bad_frame(&f, 1);
+
+    make_frame(&f, WOS_SYS_NOP);
+    f.rsp = 0;
+    expect_bad_frame(&f, 1);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 3);
+}
+
+static void test_frame_validation_rflags_bit1(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
+    f.rflags = 0x200; /* IF=1 tetapi bit 1 hilang */
+    expect_bad_frame(&f, 1);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 1);
+}
+
+/* Kombinasi: frame sah untuk semua nomor yang ada, bad_frame tetap 0. */
+static void test_frame_valid_all_syscalls(void)
+{
+    env_reset();
+    g_task_id = 0x99;
+    g_ticks = 777;
+
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+
+    make_frame(&f, WOS_SYS_GET_TASK_ID);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0x99);
+
+    make_frame(&f, WOS_SYS_GET_TICKS);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 777);
+
+    g_task_id = 5;
+    g_yield_result = 1;
+    make_frame(&f, WOS_SYS_YIELD);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 0);
+    CHECK_EQ(st.in_dispatch, 0);
+    CHECK_EQ(st.underflow, 0);
+}
+
 /* ------------------------- test counter ------------------------- */
 
 static void test_counter_balance(void)
 {
     env_reset();
     for (int i = 0; i < 5; i++) {
-        wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+        wos_syscall_frame_t f;
+        make_frame(&f, WOS_SYS_NOP);
         syscall_dispatch(&f);
     }
     wos_syscall_stats_t st;
@@ -394,7 +558,8 @@ static void test_counter_interleave(void)
     /* Simulasikan task lain yang sedang berada di dalam syscall. */
     syscall_test_set_in_dispatch(1);
 
-    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
     syscall_dispatch(&f);
 
     wos_syscall_stats_t st;
@@ -414,7 +579,8 @@ static void test_counter_overflow(void)
     env_reset();
     syscall_test_set_in_dispatch(0xFFFFFFFFu);
 
-    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
     syscall_dispatch(&f);
 
     wos_syscall_stats_t st;
@@ -443,12 +609,13 @@ static void test_if_accounting(void)
 {
     env_reset();
     g_if = 1;
-    wos_syscall_frame_t f = make_frame(WOS_SYS_NOP);
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_NOP);
     syscall_dispatch(&f);
     CHECK_EQ(g_if, 1); /* IF pemanggil dipertahankan */
 
     g_if = 0;
-    f = make_frame(WOS_SYS_NOP);
+    make_frame(&f, WOS_SYS_NOP);
     f.rflags = 0x2; /* frame mencerminkan IF pemanggil = 0 */
     syscall_dispatch(&f);
     CHECK_EQ(g_if, 0);
@@ -548,6 +715,12 @@ int main(void)
     test_frame_write_through();
     test_guard_words();
     test_null_frame();
+    test_frame_validation_vector();
+    test_frame_validation_cs();
+    test_frame_validation_ss();
+    test_frame_validation_rsp();
+    test_frame_validation_rflags_bit1();
+    test_frame_valid_all_syscalls();
     test_counter_balance();
     test_counter_interleave();
     test_counter_overflow();

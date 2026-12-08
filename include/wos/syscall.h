@@ -6,13 +6,14 @@
 
 #include "wos/cpu.h"
 #include "wos/exception.h"
+#include "wos/syscall_frame.h"
 
 /*
- * WowokOS Next - fondasi system call (N8.3.2).
+ * WowokOS Next - fondasi system call (N8.3.2, gate integritas N8.3.3.2).
  *
  * Kontrak yang dibekukan (lihat README bagian N8.3):
  *   - Entry  : instruksi SYSCALL, CS/SS dari STAR (0x08/0x10), CPL tetap 0.
- *   - Return : IRETQ dari frame sintetis 160 byte. SYSRET tidak dipakai.
+ *   - Return : IRETQ dari frame sintetis 176 byte. SYSRET tidak dipakai.
  *   - Tidak ada perpindahan stack: frame dibangun di stack pemanggil.
  *   - Tidak ada SWAPGS / GS base. Tidak ada mode user.
  *
@@ -39,7 +40,8 @@
 #define WOS_SYS_EBUSY 4
 
 /*
- * Ukuran frame syscall: 15 GPR + vector + error + rip/cs/rflags/rsp/ss.
+ * Ukuran frame syscall dan seluruh konstanta frame ada di
+ * wos/syscall_frame.h karena stub assembly memakai nilai yang sama.
  *
  * N8.3.2.1: frame diperluas dari 160 ke 176 byte. IRETQ di long mode
  * memulihkan lima nilai (RIP, CS, RFLAGS, RSP, SS), sehingga frame 160 byte
@@ -47,7 +49,6 @@
  * pemanggil dan rsp akan rusak. Frame 176 byte menampung kelimanya tanpa
  * pernah menulis di atas F+176.
  */
-#define WOS_SYSCALL_FRAME_BYTES 176u
 
 /*
  * Frame syscall. Offset adalah kontrak dengan kernel/src/syscall_entry.S.
@@ -77,13 +78,13 @@ typedef struct {
     uint64_t rcx;    /*  96 */
     uint64_t rbx;    /* 104 */
     uint64_t rax;    /* 112 */
-    uint64_t vector; /* 120 */
-    uint64_t error;  /* 128 */
-    uint64_t rip;    /* 136 */
-    uint64_t cs;     /* 144 */
-    uint64_t rflags; /* 152 */
-    uint64_t rsp;    /* 160 */
-    uint64_t ss;     /* 168 */
+    uint64_t vector; /* WOS_SC_OFF_VECTOR */
+    uint64_t error;  /* WOS_SC_OFF_ERROR  */
+    uint64_t rip;    /* WOS_SC_OFF_RIP    */
+    uint64_t cs;     /* WOS_SC_OFF_CS     */
+    uint64_t rflags; /* WOS_SC_OFF_RFLAGS */
+    uint64_t rsp;    /* WOS_SC_OFF_RSP    */
+    uint64_t ss;     /* WOS_SC_OFF_SS     */
 } wos_syscall_frame_t;
 
 _Static_assert(sizeof(wos_syscall_frame_t) == WOS_SYSCALL_FRAME_BYTES,
@@ -103,13 +104,13 @@ _Static_assert(offsetof(wos_syscall_frame_t, rdx) == 88, "offset rdx");
 _Static_assert(offsetof(wos_syscall_frame_t, rcx) == 96, "offset rcx");
 _Static_assert(offsetof(wos_syscall_frame_t, rbx) == 104, "offset rbx");
 _Static_assert(offsetof(wos_syscall_frame_t, rax) == 112, "offset rax");
-_Static_assert(offsetof(wos_syscall_frame_t, vector) == 120, "offset vector");
-_Static_assert(offsetof(wos_syscall_frame_t, error) == 128, "offset error");
-_Static_assert(offsetof(wos_syscall_frame_t, rip) == 136, "offset rip");
-_Static_assert(offsetof(wos_syscall_frame_t, cs) == 144, "offset cs");
-_Static_assert(offsetof(wos_syscall_frame_t, rflags) == 152, "offset rflags");
-_Static_assert(offsetof(wos_syscall_frame_t, rsp) == 160, "offset rsp");
-_Static_assert(offsetof(wos_syscall_frame_t, ss) == 168, "offset ss");
+_Static_assert(offsetof(wos_syscall_frame_t, vector) == WOS_SC_OFF_VECTOR, "offset vector");
+_Static_assert(offsetof(wos_syscall_frame_t, error) == WOS_SC_OFF_ERROR, "offset error");
+_Static_assert(offsetof(wos_syscall_frame_t, rip) == WOS_SC_OFF_RIP, "offset rip");
+_Static_assert(offsetof(wos_syscall_frame_t, cs) == WOS_SC_OFF_CS, "offset cs");
+_Static_assert(offsetof(wos_syscall_frame_t, rflags) == WOS_SC_OFF_RFLAGS, "offset rflags");
+_Static_assert(offsetof(wos_syscall_frame_t, rsp) == WOS_SC_OFF_RSP, "offset rsp");
+_Static_assert(offsetof(wos_syscall_frame_t, ss) == WOS_SC_OFF_SS, "offset ss");
 
 /*
  * Frame exception/IRQ juga 176 byte. Kedua tipe sekarang memiliki tata letak
@@ -137,8 +138,8 @@ _Static_assert(offsetof(wos_regs_t, error) == 128, "regs error");
 _Static_assert(offsetof(wos_regs_t, rip) == 136, "regs rip");
 _Static_assert(offsetof(wos_regs_t, cs) == 144, "regs cs");
 _Static_assert(offsetof(wos_regs_t, rflags) == 152, "regs rflags");
-_Static_assert(offsetof(wos_regs_t, rsp) == 160, "regs rsp");
-_Static_assert(offsetof(wos_regs_t, ss) == 168, "regs ss");
+_Static_assert(offsetof(wos_regs_t, rsp) == WOS_SC_OFF_RSP, "regs rsp");
+_Static_assert(offsetof(wos_regs_t, ss) == WOS_SC_OFF_SS, "regs ss");
 
 _Static_assert(offsetof(wos_regs_t, rax) == offsetof(wos_syscall_frame_t, rax),
                "prefiks rax harus sama");
@@ -172,13 +173,42 @@ typedef struct {
     uint64_t calls_if0;
     uint64_t if_mismatch;
     uint64_t from_isr;
-    uint64_t overflow;  /* saturasi in_dispatch di UINT32_MAX */
-    uint64_t underflow; /* leave saat in_dispatch == 0 */
+    uint64_t overflow;   /* saturasi in_dispatch di UINT32_MAX */
+    uint64_t underflow;  /* leave saat in_dispatch == 0 */
     uint64_t enosys;
+    uint64_t bad_frame;  /* frame gagal validasi integritas (N8.3.3.2) */
     uint32_t in_dispatch;
     uint32_t in_dispatch_max;
     int enabled;
 } wos_syscall_stats_t;
+
+/*
+ * Kontrak validasi frame (N8.3.3.2).
+ *
+ * Sebelum handler mana pun dipanggil, dispatcher memeriksa lima field yang
+ * seluruhnya dibangun stub sendiri (bukan state pemanggil):
+ *
+ *   vector == WOS_SYSCALL_VECTOR      (0x80, sentinel)
+ *   cs     == WOS_SYSCALL_CS          (0x08, kode kernel)
+ *   ss     == WOS_SYSCALL_SS          (0x10, data kernel)
+ *   rsp    == (uintptr_t)frame + WOS_SYSCALL_FRAME_BYTES
+ *   (rflags & WOS_RFLAGS_BIT1) != 0
+ *
+ * Gagal -> handler TIDAK dipanggil, rax = -WOS_SYS_EINVAL, bad_frame++,
+ * dan keempat field return-critical (cs, ss, rsp, bit 1 rflags) dipulihkan
+ * ke nilai tepercaya sehingga IRETQ tidak pernah memakai nilai rusak.
+ *
+ * vector dan error DIVALIDASI tetapi TIDAK dipulihkan: keduanya hanya
+ * diagnostik dan tidak dikonsumsi IRETQ, jadi memperbaikinya berarti
+ * menormalkan kerusakan secara diam-diam tanpa manfaat keamanan. Frame
+ * dengan vector/error rusak tetap ditolak dan dihitung.
+ *
+ * Urutan lengkap ada di komentar syscall_dispatch() (kernel/src/syscall.c).
+ *
+ * rip TIDAK divalidasi: itu state pemanggil yang sah dan tidak dapat
+ * dipulihkan. rip non-kanonik akan memicu #GP saat IRETQ dan berakhir di
+ * exception_dispatch() -> kpanic (fail closed), bukan diam-diam dinormalkan.
+ */
 
 /*
  * Inisialisasi MSR. Mengembalikan 1 bila aktif, 0 bila CPU tidak mendukung
@@ -193,7 +223,9 @@ int syscall_enabled(void);
 void syscall_entry(void);
 #endif
 
-/* Dispatcher C. Hanya frame->rax yang boleh diubah. */
+/* Dispatcher C. Hanya frame->rax yang boleh diubah pada frame yang SAH;
+ * pada frame yang ditolak, cs/ss/rsp/rflags dipulihkan (lihat kontrak di
+ * atas). */
 void syscall_dispatch(wos_syscall_frame_t *f);
 
 /* Snapshot di bawah critical section (pola task_get_stats). */
@@ -244,6 +276,15 @@ extern volatile uint32_t syscall_test_ret_spin;
 extern volatile uint32_t syscall_test_frame_probe;
 extern volatile uint64_t syscall_frame_probe_ss;
 extern volatile uint64_t syscall_frame_probe_rsp_delta;
+
+/*
+ * Fault injection N8.3.3.2 (sekali pakai; nol pada jalur produksi).
+ * Nilai != 0 merusak frame sebelum validasi lalu mengosongkan flag:
+ *   1 = rsp dan ss menjadi 0 (kelas yang dapat dipulihkan)
+ *   2 = rip menjadi non-kanonik (kelas fail closed)
+ * Disetel hanya oleh demo pada build WOS_FAULT_SYSCALL_BAD_FRAME / _BAD_RIP.
+ */
+extern volatile uint32_t syscall_test_corrupt_frame;
 #endif
 
 #ifdef WOS_HOST_TEST

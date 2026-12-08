@@ -2818,6 +2818,7 @@ di-preempt.
 | `sys_if_mismatch` | IF live ≠ IF frame |
 | `sys_from_isr` | syscall ditolak karena konteks ISR |
 | `sys_enosys` | nomor tidak dikenal/dicadangkan |
+| `sys_bad_frame` | frame gagal validasi integritas (N8.3.3.2) |
 
 Seluruh mutasi counter berada di `irq_save()`/`irq_restore()`; snapshot juga
 di critical section (pola `task_get_stats`). Counter tidak pernah dipakai
@@ -2905,6 +2906,99 @@ address space/CR3, SMP, dan context FPU/SSE. N8.4 memerlukan setidaknya:
 deskriptor user di GDT, TSS.RSP0 per task (atau stack kernel per task),
 `SWAPGS`/GS base, validasi pointer, dan sanitasi RFLAGS yang sama sebelum
 `iretq` ke ring 3.
+
+## N8.3.3.2 — Gerbang integritas frame syscall
+
+### Kontrak validasi
+
+Sebelum handler mana pun dipanggil, `syscall_dispatch()` memeriksa lima field
+yang seluruhnya dibangun stub sendiri (bukan state pemanggil):
+
+| Field | Nilai wajib | Konstanta |
+|---|---|---|
+| `vector` | `0x80` | `WOS_SYSCALL_VECTOR` |
+| `cs` | `0x08` | `WOS_SYSCALL_CS` |
+| `ss` | `0x10` | `WOS_SYSCALL_SS` |
+| `rsp` | `(uintptr_t)frame + 176` | `WOS_SYSCALL_FRAME_BYTES` |
+| `rflags` bit 1 | 1 | `WOS_RFLAGS_BIT1` |
+
+Konstanta ini tinggal di `include/wos/syscall_frame.h` dan dipakai bersama
+oleh C dan stub assembly (`#include` di `syscall_entry.S`, dengan
+`-I include` pada kompilasi `.S`), sehingga nilai yang divalidasi dan nilai
+yang ditulis stub tidak dapat menyimpang tanpa terlihat.
+
+### Urutan dispatcher (kontrak, diuji)
+
+1. `f == 0` → kembali tanpa akuntansi.
+2. Baca `if_entry` / `if_now` / `in_isr`.
+3. `sys_stat_enter()` — akuntansi masuk.
+4. **Validasi integritas frame** — gagal: `bad_frame++`, repair, `-EINVAL`, keluar.
+5. Penolakan konteks ISR → `-EBUSY`.
+6. Batas nomor + entri tabel → `-ENOSYS`.
+7. Panggil handler.
+8. `sys_stat_leave()` — akuntansi keluar.
+
+Validasi sengaja **sesudah** akuntansi masuk agar `sys_in_dispatch` tetap
+berpasangan pada setiap jalur keluar (termasuk jalur tolak) dan agar
+`sys_calls` tetap berarti "jumlah entri dispatcher". Konsekuensi yang
+didokumentasikan: `sys_calls_if1/if0` mengklasifikasikan frame yang ditolak
+memakai bit IF dari frame yang tidak tepercaya; pada produksi
+`sys_bad_frame` selalu 0 sehingga klasifikasi itu tetap sahih.
+
+### Perilaku kegagalan
+
+`rax = -WOS_SYS_EINVAL`, handler tidak dipanggil, `sys_bad_frame` bertambah
+satu, `sys_in_dispatch` kembali seimbang, dan tidak ada akses tabel di luar
+batas (validasi mendahului pencarian tabel).
+
+### Return IRETQ yang aman
+
+Frame rusak tidak boleh mencapai `IRETQ`. Dua lapis:
+
+1. **Dispatcher** memulihkan empat field return-critical ke nilai tepercaya:
+   `cs = 0x08`, `ss = 0x10`, `rsp = (uintptr_t)frame + 176`,
+   `rflags |= bit 1`. Semuanya konstanta yang diturunkan dari alamat frame,
+   bukan dari isi frame.
+2. **Stub** menulis ulang `rsp`, `ss`, dan bit 1 `rflags` **tanpa syarat**
+   tepat sebelum pop, memakai `%rbp` (= F) sebagai sumber. Karena nilainya
+   identik untuk frame sah, jalur valid tidak berubah semantik; karena tidak
+   bergantung pada dispatcher, `IRETQ` tidak pernah mengonsumsi slot rusak
+   bahkan bila dispatcher dilewati atau di-regresi.
+
+Yang **tidak** dipulihkan dan alasannya:
+
+| Field | Perlakuan | Alasan |
+|---|---|---|
+| `rip` | tidak divalidasi, tidak dipulihkan | state pemanggil yang sah; rip non-kanonik → `#GP` saat IRETQ → `exception_dispatch` → `kpanic` (fail closed) |
+| `vector`, `error` | divalidasi, tidak dipulihkan | hanya diagnostik, tidak dikonsumsi IRETQ; menormalkannya berarti menyembunyikan kerusakan |
+
+### Diagnostik `sys_bad_frame`
+
+Counter `uint64_t` tanpa saturasi, konsisten dengan event counter lain
+(`enosys`, `from_isr`, `if_mismatch`); hanya `in_dispatch` (level counter)
+yang saturasi. Setiap mutasi berada di `irq_save()`/`irq_restore()` sehingga
+tidak ada lost update di bawah preemption. Dilaporkan oleh `syscall_dump()`
+dan oleh demo (`sys_bad_frame_ok`, `sys_bad_frame_after_ok`).
+
+### Bukti
+
+- Boot normal: `sys_bad_frame=0`, `sys_calls=143` (tidak berubah),
+  `sys_bad_frame_ok=1`, `sys_bad_frame_after_ok=1`, `sys_ok=1`.
+- TCAL: `sys_bad_frame=0`, `sys_calls=74`, `sys_ok=1`.
+- `-DWOS_FAULT_SYSCALL_BAD_FRAME` (rsp+ss dirusak sebelum validasi): exit 33,
+  `BOOTOK`, `sys_bad_frame=1`, `sys_bad_frame_ok=1`,
+  `sys_bad_frame_after_ok=1`, `sys_rsp_repeat_bad=0` — frame ditolak,
+  dipulihkan, dan kernel kembali normal.
+- `-DWOS_FAULT_SYSCALL_BAD_RIP` (rip non-kanonik): exit 65, `#GP` dengan
+  `rip = 0x0000800000000000`, tanpa `BOOTOK` — fail closed, bukan normalisasi.
+
+### Batas bukti
+
+Host test membuktikan kebijakan dispatcher (tolak, hitung, repair, saldo
+akuntansi) dan **tidak** membuktikan assembly. Bukti bahwa `IRETQ` benar-benar
+memakai nilai hasil repair berasal dari QEMU: build `WOS_FAULT_SYSCALL_BAD_FRAME`
+kembali normal (exit 33) padahal frame yang masuk ke `IRETQ` semula rusak.
+Kelas `rip` dibuktikan fail closed lewat panic yang terkontrol.
 
 ## Temuan yang ditunda (status N7.7.6)
 
