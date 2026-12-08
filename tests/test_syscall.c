@@ -14,6 +14,7 @@
 
 #include "wos/cpu.h"
 #include "wos/syscall.h"
+#include "wos/task.h"
 
 static int g_pass;
 static int g_fail;
@@ -48,6 +49,67 @@ static int g_in_isr;
 static uint64_t g_ticks = 1000;
 static uint64_t g_task_id;
 static int g_yield_result = 1;
+
+/*
+ * Tabel task palsu untuk SYS_TASK_QUERY (N8.3.3.3). Meniru kontrak
+ * slot_by_id(): ID 0 tidak valid, slot di luar WOS_TASK_MAX tidak valid,
+ * slot yang tidak ada (UNUSED/retired) tidak valid, dan ID harus cocok
+ * persis sehingga generation lama tidak dapat mengueri task baru.
+ */
+#define FAKE_TASK_MAX 6
+typedef struct {
+    wos_task_id_t id;
+    wos_task_state_t state;
+    uint32_t stack_size;
+} fake_task_t;
+
+static fake_task_t g_fake[FAKE_TASK_MAX];
+static int g_fake_n;
+
+static void fake_reset(void)
+{
+    g_fake_n = 0;
+}
+
+static void fake_add(wos_task_id_t id, wos_task_state_t state, uint32_t stack_size)
+{
+    if (g_fake_n >= FAKE_TASK_MAX)
+        return;
+    g_fake[g_fake_n].id = id;
+    g_fake[g_fake_n].state = state;
+    g_fake[g_fake_n].stack_size = stack_size;
+    g_fake_n++;
+}
+
+static int fake_remove(wos_task_id_t id)
+{
+    for (int i = 0; i < g_fake_n; i++) {
+        if (g_fake[i].id == id) {
+            g_fake[i] = g_fake[g_fake_n - 1];
+            g_fake_n--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int sys_test_task_info(wos_task_id_t id, wos_task_info_t *out)
+{
+    if (out == 0 || id == 0)
+        return 0;
+    if ((uint32_t)(id & 0xFFu) >= (uint32_t)WOS_TASK_MAX)
+        return 0;
+    for (int i = 0; i < g_fake_n; i++) {
+        if (g_fake[i].id == id) {
+            memset(out, 0, sizeof(*out));
+            out->id = id;
+            out->state = g_fake[i].state;
+            out->stack_size = g_fake[i].stack_size;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 uint64_t sys_test_irq_save(void)
 {
@@ -189,6 +251,7 @@ static void env_reset(void)
     g_task_id = 0;
     g_yield_result = 1;
     g_ticks = 1000;
+    fake_reset();
     msr_reset();
     syscall_test_reset();
 }
@@ -289,7 +352,7 @@ static void test_basic_calls(void)
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY);
 
     env_reset();
-    make_frame(&f, 4); /* reserved, NULL */
+    make_frame(&f, 5); /* reserved, NULL (4 = SYS_TASK_QUERY) */
     syscall_dispatch(&f);
     CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
 
@@ -532,6 +595,184 @@ static void test_frame_valid_all_syscalls(void)
     CHECK_EQ(st.underflow, 0);
 }
 
+/* ------------------- N8.3.3.3: SYS_TASK_QUERY ------------------- */
+
+/*
+ * Catatan pemisahan bukti:
+ *   - Test di sini menetapkan f.rdi / f.rsi secara langsung, jadi yang
+ *     dibuktikan adalah "dispatcher + handler membaca slot yang benar".
+ *   - Bahwa nilai register nyata TIBA di slot itu dibuktikan terpisah oleh
+ *     syscall_probe_abi6() di QEMU (jalur assembly).
+ */
+
+static void test_task_query_registration(void)
+{
+    CHECK_EQ((int64_t)WOS_SYS_TASK_QUERY, 4);
+    CHECK_EQ((int64_t)WOS_TASKQ_FIELDS, 3);
+}
+
+static void test_task_query_fields(void)
+{
+    env_reset();
+    wos_task_id_t run_id = ((uint64_t)0x1234 << 8) | 3u;
+    wos_task_id_t ready_id = ((uint64_t)0x20 << 8) | 7u;
+    fake_add(run_id, WOS_TASK_RUNNING, 16384);
+    fake_add(ready_id, WOS_TASK_READY, 4096);
+
+    wos_syscall_frame_t f;
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = run_id;
+    f.rsi = WOS_TASKQ_STATE;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, (int64_t)WOS_TASK_RUNNING);
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = run_id;
+    f.rsi = WOS_TASKQ_STACK_BYTES;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 16384);
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = run_id;
+    f.rsi = WOS_TASKQ_GENERATION;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0x1234);
+
+    /* Task READY juga dapat dikueri (state bukan RUNNING). */
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = ready_id;
+    f.rsi = WOS_TASKQ_STATE;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, (int64_t)WOS_TASK_READY);
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = ready_id;
+    f.rsi = WOS_TASKQ_STACK_BYTES;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 4096);
+
+    /* Query tidak boleh mengganggu akuntansi frame maupun ENOSYS. */
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 0);
+    CHECK_EQ(st.in_dispatch, 0);
+    CHECK_EQ(st.enosys, 0);
+    CHECK_EQ(st.underflow, 0);
+}
+
+static void test_task_query_invalid(void)
+{
+    env_reset();
+    wos_task_id_t id = ((uint64_t)0x55 << 8) | 2u;
+    fake_add(id, WOS_TASK_RUNNING, 8192);
+
+    wos_syscall_frame_t f;
+
+    /* Pemilih di luar jangkauan. */
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = id;
+    f.rsi = WOS_TASKQ_FIELDS;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = id;
+    f.rsi = 9999;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    /* ID 0 tidak pernah valid. */
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = 0;
+    f.rsi = WOS_TASKQ_STATE;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    /* Slot kosong. */
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = ((uint64_t)0x55 << 8) | 4u;
+    f.rsi = WOS_TASKQ_STATE;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    /* Slot di luar WOS_TASK_MAX. */
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = ((uint64_t)1 << 8) | 200u;
+    f.rsi = WOS_TASKQ_STATE;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    /* ID retired: task sudah dilepas. */
+    CHECK_EQ(fake_remove(id), 1);
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = id;
+    f.rsi = WOS_TASKQ_STATE;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    /* Frame tetap sah: penolakan ini bukan pelanggaran integritas. */
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.bad_frame, 0);
+    CHECK_EQ(st.in_dispatch, 0);
+}
+
+static void test_task_query_generation_reuse(void)
+{
+    env_reset();
+    const uint64_t slot = 6u;
+    wos_task_id_t old_id = ((uint64_t)0x10 << 8) | slot;
+    wos_task_id_t new_id = ((uint64_t)0x11 << 8) | slot;
+
+    fake_add(old_id, WOS_TASK_RUNNING, 4096);
+
+    wos_syscall_frame_t f;
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = old_id;
+    f.rsi = WOS_TASKQ_GENERATION;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0x10);
+
+    /* Slot dipakai ulang dengan generation lebih baru. */
+    CHECK_EQ(fake_remove(old_id), 1);
+    fake_add(new_id, WOS_TASK_READY, 8192);
+
+    /* ID lama TIDAK boleh mengueri task baru. */
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = old_id;
+    f.rsi = WOS_TASKQ_GENERATION;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = new_id;
+    f.rsi = WOS_TASKQ_GENERATION;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0x11);
+
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = new_id;
+    f.rsi = WOS_TASKQ_STACK_BYTES;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 8192);
+}
+
+static void test_syscall5_reserved(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+    make_frame(&f, 5);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_ENOSYS);
+
+    wos_syscall_stats_t st;
+    syscall_get_stats(&st);
+    CHECK_EQ(st.enosys, 1);
+    CHECK_EQ(st.in_dispatch, 0);
+    CHECK_EQ(st.bad_frame, 0);
+}
+
 /* ------------------------- test counter ------------------------- */
 
 static void test_counter_balance(void)
@@ -721,6 +962,11 @@ int main(void)
     test_frame_validation_rsp();
     test_frame_validation_rflags_bit1();
     test_frame_valid_all_syscalls();
+    test_task_query_registration();
+    test_task_query_fields();
+    test_task_query_invalid();
+    test_task_query_generation_reuse();
+    test_syscall5_reserved();
     test_counter_balance();
     test_counter_interleave();
     test_counter_overflow();

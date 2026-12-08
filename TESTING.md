@@ -2809,9 +2809,9 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_syscall.exe` | **212** |
+| `test_syscall.exe` | **241** |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **27 suite / 11187 assertion, 0 gagal** |
+| **Total** | **27 suite / 11216 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -2929,6 +2929,66 @@ Kelas `rip` dibuktikan fail closed lewat panic terkontrol. Korupsi yang
 disuntikkan **setelah** dispatcher kembali (antara `ret` dan `IRETQ`) tidak
 diuji runtime; backstop stub diverifikasi lewat inspeksi dan oleh
 `sys_rsp_ok` / `sys_guard_ok` / `sys_rsp_repeat_bad` yang tetap bersih.
+
+## N8.3.3.3 — SYS_TASK_QUERY & ABI argumen (CLOSED)
+
+### Cakupan host tambahan (`test_syscall.c`, 212 -> 241 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Registrasi nomor 4 | `WOS_SYS_TASK_QUERY == 4`, `WOS_TASKQ_FIELDS == 3` |
+| Field state | RUNNING dan READY mengembalikan nilai enum yang benar |
+| Field stack bytes | 16384 dan 4096 sesuai task |
+| Field generation | `id >> 8` untuk generation 0x1234 |
+| Pemilih tidak dikenal | `WOS_TASKQ_FIELDS` dan 9999 -> `-EINVAL` |
+| ID 0 | `-EINVAL` |
+| Slot kosong / di luar batas | `-EINVAL` |
+| ID retired | `-EINVAL` setelah task dihapus |
+| Slot dipakai ulang | ID generation lama `-EINVAL`, ID baru berhasil |
+| Saldo akuntansi | `bad_frame=0`, `in_dispatch=0`, `underflow=0`, `enosys=0` |
+| Nomor 5 | `-ENOSYS`, `enosys=1` |
+| Nomor 0–3 | tidak berubah |
+
+Tabel task palsu (`sys_test_task_info`) meniru `slot_by_id()`: menolak ID 0,
+slot ≥ `WOS_TASK_MAX`, slot yang tidak ada, dan ID yang tidak cocok persis.
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `BOOTOK`, `sys_ok=1`, `sys_calls=151` |
+| ABI enam register | `sys_abi6_ok=1`, `sys_abi6_bad=0` |
+| Query lewat jalur assembly | `sys_task_query_ok=1`, `sys_task_query_state=2` (RUNNING) |
+| Integritas frame | `sys_bad_frame=0` |
+| Preservasi register | `sys_regs_changed=0`, `sys_guard_ok=1` |
+| rsp | `sys_rsp_repeat_bad=0`, `sys_in_dispatch=0` |
+| TCAL | exit 33, `sys_calls=75`, `sys_calls_if0=75`, `sys_abi6_ok=1`, `sys_task_query_ok=1`, `sys_ok=1` |
+| Invarian N8.2 | `pf_ok=1`, `task_invariants=0`, `task_switch_violations=0` |
+
+### Kontrol negatif
+
+| Mutasi | Bukti yang diharapkan |
+|---|---|
+| `-DWOS_FAULT_SYSCALL_ABI_SWAP` (stub mendorong `%r8` ke slot `r10`) | `sys_abi6_ok=0`, `sys_abi6_bad=8` (bit 3) |
+| rsp+ss dirusak (N8.3.3.2) | `sys_bad_frame=1`, kernel tetap `BOOTOK` |
+| rip non-kanonik (N8.3.3.2) | `#GP` -> panic, exit 65 |
+
+Kontrol negatif ini menyentuh **assembly**, bukan struct C, sehingga
+membuktikan uji ABI benar-benar sensitif terhadap jalur entry.
+
+### Pemisahan bukti
+
+| Klaim | Sumber bukti |
+|---|---|
+| Register bertahan melewati entry assembly | QEMU (`syscall_probe_abi6`) |
+| Dispatcher menerima nilai yang diharapkan | QEMU (rekaman di dalam dispatcher) |
+| Handler menafsirkan RDI/RSI | host (struct) + QEMU (query nyata) |
+
+### Batas bukti
+
+Query task READY, ID retired, dan slot dipakai ulang hanya dibuktikan di
+host: demo tidak dapat menjamin kondisi scheduler tersebut pada saat
+tertentu. Tidak ada klaim snapshot atomik lintas-field atau lintas-panggilan.
 
 ## Temuan yang ditunda (status N7.7.6)
 

@@ -2788,7 +2788,8 @@ dan `frame->ss` adalah data yang dikonsumsi IRETQ dan tidak boleh disentuh.
 | 1 | `SYS_GET_TASK_ID` | ID task, 0 di bootstrap |
 | 2 | `SYS_GET_TICKS` | `timer_ticks()` |
 | 3 | `SYS_YIELD` | `task_yield()`, 0 atau `-EBUSY` |
-| 4–31 | dicadangkan | `-ENOSYS` (entri NULL) |
+| 4 | `SYS_TASK_QUERY` | lihat N8.3.3.3 (rdi = ID task, rsi = pemilih field) |
+| 5–31 | dicadangkan | `-ENOSYS` (entri NULL) |
 | ≥32 | tidak didukung | `-ENOSYS` (ditolak sebelum tabel diakses) |
 
 `ENOSYS=1`, `EINVAL=2`, `EFAULT=3` (dicadangkan), `EBUSY=4`; hasil negatif
@@ -2999,6 +3000,94 @@ akuntansi) dan **tidak** membuktikan assembly. Bukti bahwa `IRETQ` benar-benar
 memakai nilai hasil repair berasal dari QEMU: build `WOS_FAULT_SYSCALL_BAD_FRAME`
 kembali normal (exit 33) padahal frame yang masuk ke `IRETQ` semula rusak.
 Kelas `rip` dibuktikan fail closed lewat panic yang terkontrol.
+
+## N8.3.3.3 — SYS_TASK_QUERY dan validasi ABI argumen
+
+### Nomor 4: `SYS_TASK_QUERY`
+
+| Register | Isi |
+|---|---|
+| `rax` | 4 (nomor syscall) |
+| `rdi` | ID task (`(generation << 8) \| slot`) |
+| `rsi` | pemilih field |
+| `rax` (keluar) | skalar non-negatif, atau `-EINVAL` |
+
+| `rsi` | Field | Jangkauan nilai |
+|---:|---|---|
+| 0 | `WOS_TASKQ_STATE` | `wos_task_state_t` 0..4 |
+| 1 | `WOS_TASKQ_STACK_BYTES` | ≤ `WOS_TASK_STACK_MAX` (32 KiB) |
+| 2 | `WOS_TASKQ_GENERATION` | 56 bit, maksimum 2⁵⁶−1 |
+
+Nomor 5 tetap dicadangkan dan mengembalikan `-ENOSYS`.
+
+### Validasi ID
+
+Tidak ada mekanisme validasi kedua: handler memanggil `task_get_info()` yang
+di dalamnya memakai `slot_by_id()`, sumber kebenaran yang sama dengan
+scheduler. Dengan begitu `-EINVAL` dikembalikan untuk:
+
+- ID 0 (tidak pernah valid),
+- slot ≥ `WOS_TASK_MAX`,
+- slot `WOS_TASK_UNUSED` (termasuk yang sudah di-reap),
+- ID yang generation-nya tidak cocok dengan slot (slot dipakai ulang).
+
+Pemilih field divalidasi lebih dulu (`rsi >= WOS_TASKQ_FIELDS` → `-EINVAL`)
+sehingga tabel task tidak disentuh untuk nomor field yang tidak dikenal.
+Handler tidak menerima pointer, tidak memblokir, tidak mengubah state task.
+
+### Keselamatan tipe dan jangkauan hasil
+
+Ketiga field dijamin jauh di bawah `INT64_MAX` (state ≤ 4, stack ≤ 32 KiB,
+generation < 2⁵⁶), sehingga tidak ada nilai sah yang dapat tertukar dengan
+`-errno`. Tidak ada pemotongan diam-diam. Kontrak jangkauan hasil secara
+umum tidak diubah di milestone ini; itu tetap untuk N8.3.3.4.
+
+### Kontrak enam register argumen
+
+Urutan beku: **RDI, RSI, RDX, R10, R8, R9**. `RCX` dan `R11` tidak pernah
+dipakai sebagai argumen karena `SYSCALL` menimpanya dengan return RIP dan
+RFLAGS pemanggil.
+
+Tiga klaim berbeda, dengan bukti berbeda:
+
+| Klaim | Bukti |
+|---|---|
+| Nilai register bertahan melewati jalur entry assembly | `syscall_probe_abi6()` di QEMU: `sys_abi6_ok=1`, `sys_abi6_bad=0` |
+| Dispatcher menerima nilai yang diharapkan | probe yang sama merekam `f->rdi/rsi/rdx/r10/r8/r9` di dalam dispatcher |
+| Handler menafsirkan RDI/RSI dengan benar | test host memasang `f.rdi`/`f.rsi`; ditambah query nyata di QEMU (`sys_task_query_ok=1`, `sys_task_query_state=2`) |
+
+`syscall_probe_abi6()` menyemai enam sentinel berbeda
+(`WOS_ABI6_SENTINEL_*`, didefinisikan di `include/wos/syscall_frame.h` dan
+dipakai bersama oleh stub dan test), menjalankan instruksi `SYSCALL`
+sungguhan (`SYS_NOP`), lalu membandingkan nilai yang tiba. Uji preservasi
+register yang sudah ada **tidak** dapat menggantikannya: swap pada push dan
+pop akan tetap lolos di sana, sedangkan probe ini menangkapnya.
+
+### Model konsistensi query task
+
+`task_get_info()` menyalin field di bawah `TASK_SAVE()` (IF=0) ke struct
+lokal, lalu mengembalikannya. Jadi **satu** query adalah snapshot konsisten
+dari satu slot pada satu waktu. Tidak ada jaminan apa pun antar-query:
+`state` dan `stack_size` yang dibaca pada dua panggilan berbeda dapat
+berbeda bila task berubah di antaranya (mis. READY → RUNNING). Tidak ada
+klaim atomisitas lintas-field maupun lintas-panggilan, dan handler tidak
+memegang critical section saat memanggil `task_get_info()`.
+
+### Kontrol negatif
+
+`-DWOS_FAULT_SYSCALL_ABI_SWAP` membuat stub mendorong `%r8` ke slot `r10`.
+Hasil: `sys_abi6_bad=8` (bit 3 = slot r10), `sys_abi6_ok=0`. Ini membuktikan
+probe sensitif terhadap jalur assembly, bukan hanya terhadap struct C.
+
+### Batas bukti
+
+- Query task **READY** dibuktikan di host (tabel task palsu), tidak di QEMU:
+  demo tidak dapat menjamin task lain sedang READY pada saat tertentu.
+- Query ID **retired** dan **slot dipakai ulang dengan generation baru**
+  dibuktikan di host; keduanya memerlukan kendali bootstrap atas reaping
+  yang tidak tersedia di dalam task.
+- Host tidak mengeksekusi assembly, sehingga tidak membuktikan pemetaan
+  register; itu hanya dibuktikan `syscall_probe_abi6()` di QEMU.
 
 ## Temuan yang ditunda (status N7.7.6)
 

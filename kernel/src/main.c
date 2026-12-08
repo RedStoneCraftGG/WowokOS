@@ -2383,11 +2383,44 @@ static void task_demo_preempt(void)
 
 #define SC_TASK_CALLS 32u
 #define SC_RSP_REPEAT 64u
+/* GET_TASK_ID + 6 query (state, stack, generation, field salah, id 0, id asing). */
+#define SC_QUERY_CALLS 7u
 
 static volatile uint32_t g_sc_done_a;
 static volatile uint32_t g_sc_done_b;
 static volatile int g_sc_ticks_ok;
 static volatile int32_t g_sc_yield_ret;
+static volatile int g_sc_query_ok;
+static volatile int32_t g_sc_query_state;
+
+/*
+ * N8.3.3.3: SYS_TASK_QUERY lewat jalur assembly dengan RDI/RSI nyata.
+ * Membuktikan handler menafsirkan argumen yang benar-benar tiba, bukan
+ * hanya nilai yang dipasang langsung di struct oleh test host.
+ */
+static int sc_task_query_self(void)
+{
+    int64_t id = wos_syscall0(WOS_SYS_GET_TASK_ID);
+    if (id <= 0)
+        return 0;
+
+    int64_t st = wos_syscall2(WOS_SYS_TASK_QUERY, (uint64_t)id, WOS_TASKQ_STATE);
+    int64_t sz = wos_syscall2(WOS_SYS_TASK_QUERY, (uint64_t)id, WOS_TASKQ_STACK_BYTES);
+    int64_t gen = wos_syscall2(WOS_SYS_TASK_QUERY, (uint64_t)id, WOS_TASKQ_GENERATION);
+    int64_t badf = wos_syscall2(WOS_SYS_TASK_QUERY, (uint64_t)id, 99u);
+    int64_t badid = wos_syscall2(WOS_SYS_TASK_QUERY, 0u, WOS_TASKQ_STATE);
+    int64_t unk = wos_syscall2(WOS_SYS_TASK_QUERY, 0xDEADBEEFull, WOS_TASKQ_STATE);
+
+    g_sc_query_state = (int32_t)st;
+    return (st == (int64_t)WOS_TASK_RUNNING &&
+            sz == (int64_t)WOS_TASK_STACK_DEFAULT &&
+            gen == (int64_t)((uint64_t)id >> 8) &&
+            badf == -(int64_t)WOS_SYS_EINVAL &&
+            badid == -(int64_t)WOS_SYS_EINVAL &&
+            unk == -(int64_t)WOS_SYS_EINVAL)
+               ? 1
+               : 0;
+}
 
 /*
  * Task A: satu SYS_NOP yang diperpanjang (memaksa timer masuk di tengah
@@ -2396,6 +2429,8 @@ static volatile int32_t g_sc_yield_ret;
 static void sc_task_a(void *ctx)
 {
     (void)ctx;
+    g_sc_query_ok = sc_task_query_self();
+
     (void)wos_syscall0(WOS_SYS_NOP);
     g_sc_yield_ret = (int32_t)wos_syscall0(WOS_SYS_YIELD);
 
@@ -2487,6 +2522,29 @@ static void syscall_demo(void)
     ok = ok && frame_ok;
 
     /*
+     * N8.3.3.3: ABI enam register argumen. Probe menyemai RDI/RSI/RDX/R10/R8/R9
+     * dengan sentinel berbeda lalu menjalankan SYSCALL sungguhan; dispatcher
+     * merekam keenam nilai yang TIBA di frame. Ini membuktikan pemetaan
+     * register -> slot frame di jalur entry, yang tidak dapat dibuktikan oleh
+     * uji preservasi (swap push/pop akan tetap lolos di sana).
+     * RCX/R11 tidak dipakai: keduanya ditimpa arsitektur oleh SYSCALL.
+     */
+    static const uint64_t abi6_exp[6] = {
+        (uint64_t)WOS_ABI6_SENTINEL_RDI, (uint64_t)WOS_ABI6_SENTINEL_RSI,
+        (uint64_t)WOS_ABI6_SENTINEL_RDX, (uint64_t)WOS_ABI6_SENTINEL_R10,
+        (uint64_t)WOS_ABI6_SENTINEL_R8,  (uint64_t)WOS_ABI6_SENTINEL_R9,
+    };
+    syscall_test_abi_capture = 1;
+    syscall_probe_abi6();
+    uint64_t abi6_bad = 0;
+    for (uint32_t i = 0; i < 6u; i++) {
+        if (syscall_abi_captured[i] != abi6_exp[i])
+            abi6_bad |= (1ull << i);
+    }
+    int abi6_ok = (abi6_bad == 0) ? 1 : 0;
+    ok = ok && abi6_ok;
+
+    /*
      * N8.3.2.1: regresi balapan RAX. Stub memutar di jendela return dengan
      * rsp = F dan IF = 1 sampai timer bergerak 2 tick, sehingga interrupt
      * nyata masuk tepat di jendela yang dulu membuat rax berisi RIP frame
@@ -2559,6 +2617,8 @@ static void syscall_demo(void)
         g_sc_done_b = 0;
         g_sc_ticks_ok = 1;
         g_sc_yield_ret = -1;
+        g_sc_query_ok = 0;
+        g_sc_query_state = -1;
         syscall_demo_delay_ticks = 2;
 
         wos_task_id_t a = task_create("sc-a", sc_task_a, 0, WOS_TASK_STACK_DEFAULT);
@@ -2592,6 +2652,7 @@ static void syscall_demo(void)
                                     : 0)
                              : 1;
     int preempt_ok = tasks_ran ? ((st.in_dispatch_max >= 2) ? 1 : 0) : 1;
+    int query_ok = tasks_ran ? (g_sc_query_ok ? 1 : 0) : 1;
     int balanced = (st.in_dispatch == 0) ? 1 : 0;
     int counters_ok = (st.overflow == 0 && st.underflow == 0 &&
                        st.if_mismatch == 0 && st.from_isr == 0)
@@ -2602,14 +2663,16 @@ static void syscall_demo(void)
      * frame + regresi jendela return (bila timer aktif) + SC_RSP_REPEAT;
      * task A = NOP + YIELD + ticks awal + SC_TASK_CALLS;
      * task B = ticks awal + SC_TASK_CALLS. */
-    uint64_t expected = 10u + (uint64_t)SC_RSP_REPEAT + extra_calls;
+    uint64_t expected = 10u + (uint64_t)SC_RSP_REPEAT + extra_calls + 1u;
     if (ret_armed)
         expected += 1u;
     if (tasks_ran)
-        expected += 3u + (uint64_t)SC_TASK_CALLS + 1u + (uint64_t)SC_TASK_CALLS;
+        expected += 3u + (uint64_t)SC_QUERY_CALLS + (uint64_t)SC_TASK_CALLS +
+                    1u + (uint64_t)SC_TASK_CALLS;
     int calls_ok = (st.calls == expected) ? 1 : 0;
 
-    ok = ok && tasks_ok && preempt_ok && balanced && counters_ok && calls_ok;
+    ok = ok && tasks_ok && preempt_ok && balanced && counters_ok && calls_ok &&
+         query_ok;
 
     kprintf_kv("sys_nop_ret", (uint64_t)nop);
     kprintf_kv("sys_id_match", (uint64_t)id_ok);
@@ -2628,6 +2691,10 @@ static void syscall_demo(void)
     kprintf_kv("sys_rsp_repeat_bad", rsp_bad);
     kprintf_kv("sys_bad_frame_ok", (uint64_t)bad_frame_ok);
     kprintf_kv("sys_bad_frame_after_ok", (uint64_t)bad_frame_after_ok);
+    kprintf_kv("sys_abi6_ok", (uint64_t)abi6_ok);
+    kprintf_kv("sys_abi6_bad", abi6_bad);
+    kprintf_kv("sys_task_query_ok", (uint64_t)query_ok);
+    kprintf_kv("sys_task_query_state", (uint64_t)g_sc_query_state);
     kprintf_kv("sys_regs_ok", (uint64_t)regs_ok);
     kprintf_kv("sys_regs_changed", regs_changed);
     kprintf_kv("sys_rsp_ok", (uint64_t)rsp_ok);

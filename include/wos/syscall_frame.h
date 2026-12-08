@@ -40,4 +40,18 @@
 #define WOS_SYSCALL_SS 0x10
 #define WOS_RFLAGS_BIT1 0x2
 
+/*
+ * Sentinel probe ABI enam register (N8.3.3.3). Dipakai bersama oleh stub
+ * (kernel/src/syscall_entry.S, syscall_probe_abi6) dan oleh test, sehingga
+ * nilai yang disemai dan nilai yang dibandingkan tidak dapat menyimpang.
+ * Ditulis tanpa sufiks agar dapat dipakai langsung oleh assembler.
+ * RCX dan R11 tidak dipakai: keduanya ditimpa arsitektur oleh SYSCALL.
+ */
+#define WOS_ABI6_SENTINEL_RDI 0x1111111100000001
+#define WOS_ABI6_SENTINEL_RSI 0x2222222200000002
+#define WOS_ABI6_SENTINEL_RDX 0x3333333300000003
+#define WOS_ABI6_SENTINEL_R10 0x4444444400000004
+#define WOS_ABI6_SENTINEL_R8 0x5555555500000005
+#define WOS_ABI6_SENTINEL_R9 0x6666666600000006
+
 #endif /* WOS_SYSCALL_FRAME_H */

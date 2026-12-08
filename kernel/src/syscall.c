@@ -16,6 +16,7 @@
  * di critical section irq_save()/irq_restore() yang mempertahankan IF.
  */
 #include "wos/syscall.h"
+#include "wos/task.h"
 
 #ifdef WOS_HOST_TEST
 /* Shim disediakan tests/test_syscall.c. */
@@ -29,6 +30,7 @@ extern int sys_test_yield(void);
 extern int sys_test_cpu_has(const wos_cpu_t *c, int feat);
 extern uint64_t sys_test_read_msr(uint32_t msr);
 extern void sys_test_write_msr(uint32_t msr, uint64_t value);
+extern int sys_test_task_info(wos_task_id_t id, wos_task_info_t *out);
 
 #define SYS_SAVE() sys_test_irq_save()
 #define SYS_RESTORE(f) sys_test_irq_restore(f)
@@ -40,6 +42,7 @@ extern void sys_test_write_msr(uint32_t msr, uint64_t value);
 #define SYS_CPU_HAS(c, f) sys_test_cpu_has((c), (f))
 #define SYS_RDMSR(m) sys_test_read_msr(m)
 #define SYS_WRMSR(m, v) sys_test_write_msr((m), (v))
+#define SYS_TASK_INFO(id, out) sys_test_task_info((id), (out))
 #define SYS_ENTRY_ADDR ((uint64_t)0x1000u)
 #else
 #include "wos/console.h"
@@ -56,6 +59,7 @@ extern void sys_test_write_msr(uint32_t msr, uint64_t value);
 #define SYS_TICKS() timer_ticks()
 #define SYS_TASK_ID() task_current_id()
 #define SYS_YIELD() task_yield()
+#define SYS_TASK_INFO(id, out) task_get_info((id), (out))
 #define SYS_CPU_HAS(c, f) cpu_has((c), (f))
 #define SYS_RDMSR(m) cpu_read_msr(m)
 #define SYS_WRMSR(m, v) cpu_write_msr((m), (v))
@@ -112,6 +116,10 @@ volatile uint64_t syscall_frame_probe_rsp_delta;
 
 /* Fault injection N8.3.3.2: rusak frame sekali sebelum validasi. */
 volatile uint32_t syscall_test_corrupt_frame;
+
+/* Probe ABI enam register (N8.3.3.3): rekam rdi/rsi/rdx/r10/r8/r9 frame. */
+volatile uint32_t syscall_test_abi_capture;
+volatile uint64_t syscall_abi_captured[6];
 #endif
 
 /* --- akuntansi --- */
@@ -243,12 +251,52 @@ static int64_t sys_yield(wos_syscall_frame_t *f)
     return SYS_YIELD() ? 0 : -(int64_t)WOS_SYS_EBUSY;
 }
 
-/* Entri 4..31 sengaja NULL: nomor dicadangkan, hasil -ENOSYS. */
+/*
+ * SYS_TASK_QUERY (nr 4): rdi = ID task, rsi = pemilih field.
+ *
+ * Validasi ID memakai task_get_info() -> slot_by_id(), yaitu sumber kebenaran
+ * yang sama dengan scheduler: menolak ID 0, slot di luar WOS_TASK_MAX, slot
+ * UNUSED (termasuk yang sudah di-reap), dan ID yang generation-nya tidak
+ * cocok dengan slot. Tidak ada akses TCB mentah dan tidak ada mekanisme
+ * validasi kedua.
+ *
+ * Tidak menerima pointer pemanggil, tidak memblokir, tidak mengubah state
+ * task. Nilai balik selalu skalar; lihat catatan jangkauan di bawah.
+ */
+static int64_t sys_task_query(wos_syscall_frame_t *f)
+{
+    /* Pemilih divalidasi lebih dulu: tidak perlu menyentuh tabel task untuk
+     * nomor field yang tidak dikenal. */
+    uint64_t field = f->rsi;
+    if (field >= (uint64_t)WOS_TASKQ_FIELDS)
+        return -(int64_t)WOS_SYS_EINVAL;
+
+    wos_task_info_t info;
+    if (!SYS_TASK_INFO((wos_task_id_t)f->rdi, &info))
+        return -(int64_t)WOS_SYS_EINVAL;
+
+    switch (field) {
+    case WOS_TASKQ_STATE:
+        /* wos_task_state_t: 0..4, jauh di bawah INT64_MAX. */
+        return (int64_t)info.state;
+    case WOS_TASKQ_STACK_BYTES:
+        /* uint32_t, maksimum WOS_TASK_STACK_MAX (32 KiB). */
+        return (int64_t)info.stack_size;
+    case WOS_TASKQ_GENERATION:
+        /* Generation 56 bit -> maksimum 2^56-1, selalu < INT64_MAX. */
+        return (int64_t)(info.id >> 8);
+    default:
+        return -(int64_t)WOS_SYS_EINVAL;
+    }
+}
+
+/* Entri 5..31 sengaja NULL: nomor dicadangkan, hasil -ENOSYS. */
 static const wos_syscall_fn_t g_table[WOS_SYS_COUNT] = {
     [WOS_SYS_NOP] = sys_nop,
     [WOS_SYS_GET_TASK_ID] = sys_get_task_id,
     [WOS_SYS_GET_TICKS] = sys_get_ticks,
     [WOS_SYS_YIELD] = sys_yield,
+    [WOS_SYS_TASK_QUERY] = sys_task_query,
 };
 
 /* --- dispatcher --- */
@@ -342,6 +390,22 @@ void syscall_dispatch(wos_syscall_frame_t *f)
         syscall_test_frame_probe = 0;
         syscall_frame_probe_ss = f->ss;
         syscall_frame_probe_rsp_delta = f->rsp - (uint64_t)(uintptr_t)f;
+    }
+
+    /*
+     * Probe ABI enam register (N8.3.3.3). Merekam nilai yang TIBA di
+     * dispatcher, bukan nilai yang dikembalikan stub: ini membuktikan
+     * pemetaan register->slot frame di jalur entry, yang tidak dapat
+     * dibuktikan oleh uji preservasi (swap push/pop akan tetap lolos).
+     */
+    if (syscall_test_abi_capture != 0) {
+        syscall_test_abi_capture = 0;
+        syscall_abi_captured[0] = f->rdi;
+        syscall_abi_captured[1] = f->rsi;
+        syscall_abi_captured[2] = f->rdx;
+        syscall_abi_captured[3] = f->r10;
+        syscall_abi_captured[4] = f->r8;
+        syscall_abi_captured[5] = f->r9;
     }
 #endif
 

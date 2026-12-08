@@ -605,7 +605,7 @@ grep -q "pf_yb_ok = 1" "$NORM" || fail "yield/block/wake di bawah preemption gag
 # N8.3.2: syscall (SYSCALL entry, frame 160 byte, dispatcher C).
 grep -q "sys_enabled = 1" "$NORM" || fail "fasilitas syscall tidak aktif"
 grep -q "sys_init_error = 0" "$NORM" || fail "inisialisasi MSR syscall gagal"
-grep -q "sys_ok = 1" "$NORM" || fail "demo syscall gagal"
+grep -q "^  sys_ok = 1$" "$NORM" || fail "demo syscall gagal"
 grep -q "sys_nop_ret = 0" "$NORM" || fail "SYS_NOP tidak mengembalikan 0"
 grep -q "sys_id_match = 1" "$NORM" || fail "SYS_GET_TASK_ID bootstrap bukan 0"
 grep -q "sys_ticks_monotonic = 1" "$NORM" || fail "SYS_GET_TICKS tidak monoton"
@@ -634,7 +634,11 @@ grep -q "sys_from_isr = 0" "$NORM" || fail "ada syscall dari konteks ISR"
 grep -q "sys_bad_frame = 0" "$NORM" || fail "ada frame syscall yang gagal validasi"
 grep -q "sys_bad_frame_ok = 1" "$NORM" || fail "gerbang integritas frame tidak menolak frame rusak"
 grep -q "sys_bad_frame_after_ok = 1" "$NORM" || fail "dispatch tidak pulih setelah frame ditolak"
-grep -q "sys_calls = 143" "$NORM" || fail "jumlah syscall tidak tepat (hilang/duplikat)"
+grep -q "sys_calls = 151" "$NORM" || fail "jumlah syscall tidak tepat (hilang/duplikat)"
+grep -q "sys_abi6_ok = 1" "$NORM" || fail "ABI enam register argumen tidak utuh di dispatcher"
+grep -q "sys_abi6_bad = 0" "$NORM" || fail "ada register argumen yang berubah (bitmask bukan 0)"
+grep -q "sys_task_query_ok = 1" "$NORM" || fail "SYS_TASK_QUERY gagal (state/stack/generation/EINVAL)"
+grep -q "sys_task_query_state = 2" "$NORM" || fail "SYS_TASK_QUERY state bukan RUNNING untuk task berjalan"
 ok "syscall: SYSCALL/IRETQ, frame 176 B (5 nilai), 12 GPR utuh, rsp tepat berulang, regresi jendela return"
 
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
@@ -820,14 +824,16 @@ grep -q "ipc_stress_ok = 0" "$CNORM" || fail "tcal: demo stress IPC berjalan tan
 grep -q "lc_skipped = 1" "$CNORM" || fail "tcal: demo lifecycle tidak ditandai dilewati"
 grep -q "lc_ok = 0" "$CNORM" || fail "tcal: demo lifecycle berjalan tanpa IF=1"
 grep -q "sys_skipped = 1" "$CNORM" || fail "tcal: demo syscall tidak ditandai dilewati"
-grep -q "sys_calls_if0 = 74" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
+grep -q "sys_calls_if0 = 75" "$CNORM" || fail "tcal: syscall IF=0 tidak berjalan"
+grep -q "sys_abi6_ok = 1" "$CNORM" || fail "tcal: ABI enam register argumen tidak utuh"
+grep -q "sys_task_query_ok = 1" "$CNORM" || fail "tcal: query task tidak dilaporkan"
 grep -q "sys_calls_if1 = 0" "$CNORM" || fail "tcal: ada syscall dengan IF=1 tanpa timer"
 grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
 grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
 grep -q "sys_bad_frame = 0" "$CNORM" || fail "tcal: ada frame syscall yang gagal validasi"
 grep -q "sys_ret_window_ticks = 0" "$CNORM" || fail "tcal: interrupt masuk tanpa timer"
 grep -q "sys_rsp_repeat_bad = 0" "$CNORM" || fail "tcal: rsp drift pada return berulang"
-grep -q "sys_ok = 1" "$CNORM" || fail "tcal: syscall bootstrap gagal"
+grep -q "^  sys_ok = 1$" "$CNORM" || fail "tcal: syscall bootstrap gagal"
 grep -q "pf_skipped = 1" "$CNORM" || fail "tcal: demo preemption tidak ditandai dilewati"
 grep -q "pf_ok = 0" "$CNORM" || fail "tcal: demo preemption berjalan tanpa timer"
 grep -q "def_ok = 0" "$CNORM" || fail "tcal: demo deferred melaporkan sukses tanpa IF=1"
@@ -895,6 +901,25 @@ fi
 grep -q "sys_bad_rip_armed = 1" "$BRNORM" || fail "sc-badrip: injeksi tidak berjalan"
 grep -q "#GP" "$BRNORM" || fail "sc-badrip: bukan #GP yang terjadi"
 ok "sc-badrip: rip non-kanonik berakhir #GP -> panic (fail closed)"
+
+# ---------------------------------------------------------------- #
+# N8.3.3.3: kontrol negatif ABI argumen. Stub mendorong %r8 ke slot r10,
+# sehingga satu dari enam register tidak lagi tiba di dispatcher. Probe
+# harus gagal; membuktikan uji ABI benar-benar sensitif terhadap jalur
+# assembly, bukan hanya terhadap struct C.
+step "syscall: ABI argumen salah dipetakan (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SYSCALL_ABI_SWAP" bash "$ROOT/build.sh" \
+    > "$CI/build-abiswap.log" 2>&1 \
+    || { tail -20 "$CI/build-abiswap.log"; fail "build abi-swap gagal"; }
+ASLOG="$CI/serial-abiswap.log"
+ASNORM="$CI/serial-abiswap.norm"
+boot "$ASLOG"
+asrc=$?
+sed 's/\r$//' "$ASLOG" > "$ASNORM"
+[ "$asrc" -eq 33 ] || fail "abi-swap: exit $asrc, bukan 33"
+grep -q "sys_abi6_ok = 0" "$ASNORM" || fail "abi-swap: probe ABI tidak mendeteksi register yang salah"
+grep -q "sys_abi6_bad = 8" "$ASNORM" || fail "abi-swap: bitmask tidak menunjuk slot r10"
+ok "abi-swap: register salah terdeteksi (sys_abi6_bad=8, sys_abi6_ok=0)"
 
 # ---------------------------------------------------------------- #
 step "exception setelah IF=1 (timer berjalan)"

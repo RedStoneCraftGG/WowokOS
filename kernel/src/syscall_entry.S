@@ -82,7 +82,11 @@ syscall_entry:
     pushq %rbp                  /* F+ 64 */
     pushq %r8                   /* F+ 56 */
     pushq %r9                   /* F+ 48 */
+#ifdef WOS_FAULT_SYSCALL_ABI_SWAP
+    pushq %r8                   /* KONTROL NEGATIF: slot r10 diisi r8 */
+#else
     pushq %r10                  /* F+ 40 */
+#endif
     pushq %r11                  /* F+ 32 */
     pushq %r12                  /* F+ 24 */
     pushq %r13                  /* F+ 16 */
@@ -332,5 +336,31 @@ syscall_probe_rsp_repeat:
     popq %rbx
     ret
     .size syscall_probe_rsp_repeat, .-syscall_probe_rsp_repeat
+
+/*
+ * void syscall_probe_abi6(void);
+ *
+ * Probe ABI argumen (N8.3.3.3). Menyemai enam sentinel berbeda di RDI, RSI,
+ * RDX, R10, R8, R9 lalu menjalankan instruksi SYSCALL yang sebenarnya
+ * (SYS_NOP). Dispatcher merekam keenam nilai dari frame ketika
+ * syscall_test_abi_capture di-arm, sehingga test membandingkan nilai yang
+ * TIBA di dispatcher - bukan nilai yang dikembalikan stub.
+ *
+ * RCX dan R11 sengaja tidak dipakai: SYSCALL menimpanya dengan return RIP
+ * dan RFLAGS pemanggil, jadi keduanya tidak dapat membawa sentinel.
+ */
+    .globl syscall_probe_abi6
+    .type syscall_probe_abi6, @function
+syscall_probe_abi6:
+    movabsq $WOS_ABI6_SENTINEL_RDI, %rdi
+    movabsq $WOS_ABI6_SENTINEL_RSI, %rsi
+    movabsq $WOS_ABI6_SENTINEL_RDX, %rdx
+    movabsq $WOS_ABI6_SENTINEL_R10, %r10
+    movabsq $WOS_ABI6_SENTINEL_R8, %r8
+    movabsq $WOS_ABI6_SENTINEL_R9, %r9
+    xorl %eax, %eax             /* SYS_NOP */
+    syscall
+    ret
+    .size syscall_probe_abi6, .-syscall_probe_abi6
 
     .section .note.GNU-stack,"",@progbits

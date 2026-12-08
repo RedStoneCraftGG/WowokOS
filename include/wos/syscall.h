@@ -21,14 +21,24 @@
  * rcx dan r11 ditimpa instruksi SYSCALL (rcx=return rip, r11=rflags).
  */
 
-/* --- nomor syscall (ABI beku N8.3.2) --- */
+/* --- nomor syscall (ABI beku N8.3.2; nomor 4 ditambah N8.3.3.3) --- */
 #define WOS_SYS_NOP 0
 #define WOS_SYS_GET_TASK_ID 1
 #define WOS_SYS_GET_TICKS 2
 #define WOS_SYS_YIELD 3
+#define WOS_SYS_TASK_QUERY 4
 
 /*
- * Nomor 4..31 dicadangkan: entri tabel NULL sehingga mengembalikan -ENOSYS.
+ * Pemilih field untuk SYS_TASK_QUERY (arg1 = RSI).
+ * Nilai balik adalah skalar non-negatif, atau -EINVAL.
+ */
+#define WOS_TASKQ_STATE 0        /* wos_task_state_t sebagai bilangan bulat */
+#define WOS_TASKQ_STACK_BYTES 1  /* ukuran stack efektif dalam byte */
+#define WOS_TASKQ_GENERATION 2   /* generation 56 bit dari ID task */
+#define WOS_TASKQ_FIELDS 3u      /* jumlah pemilih yang didukung */
+
+/*
+ * Nomor 5..31 dicadangkan: entri tabel NULL sehingga mengembalikan -ENOSYS.
  * Nomor >= WOS_SYS_COUNT ditolak sebelum tabel diakses.
  */
 #define WOS_SYS_COUNT 32u
@@ -243,6 +253,17 @@ static inline int64_t wos_syscall0(uint64_t nr)
     return ret;
 }
 
+/* Dua argumen: RDI = a0, RSI = a1 (urutan argumen beku). */
+static inline int64_t wos_syscall2(uint64_t nr, uint64_t a0, uint64_t a1)
+{
+    int64_t ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a0), "S"(a1)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
 /*
  * Uji asm: menyetel sentinel di seluruh GPR yang wajib dipertahankan,
  * menjalankan SYS_NOP, lalu mengembalikan bitmask register yang berubah
@@ -253,6 +274,23 @@ uint64_t syscall_probe_preserved(void);
 /* n SYS_NOP berurutan; mengembalikan jumlah iterasi yang RSP-nya tidak
  * kembali tepat (0 = tidak ada drift). Interrupt tetap aktif. */
 uint64_t syscall_probe_rsp_repeat(uint64_t n);
+
+/*
+ * Probe ABI enam register argumen (N8.3.3.3).
+ *
+ * Menyetel sentinel berbeda di RDI, RSI, RDX, R10, R8, R9 lalu menjalankan
+ * instruksi SYSCALL yang sebenarnya (SYS_NOP). Dispatcher, saat
+ * syscall_test_abi_capture di-arm, merekam keenam nilai dari frame ke
+ * syscall_abi_captured[0..5] dengan urutan rdi, rsi, rdx, r10, r8, r9.
+ *
+ * RCX dan R11 tidak dipakai sebagai sentinel: keduanya ditimpa arsitektur
+ * oleh SYSCALL. Sentinel ada di include/wos/syscall_frame.h
+ * (WOS_ABI6_SENTINEL_*) dan dipakai bersama oleh stub dan test.
+ */
+void syscall_probe_abi6(void);
+
+extern volatile uint32_t syscall_test_abi_capture;
+extern volatile uint64_t syscall_abi_captured[6];
 
 /* rsp tepat sebelum/sesudah instruksi syscall di probe (uji restorasi). */
 extern volatile uint64_t syscall_probe_rsp_before;
