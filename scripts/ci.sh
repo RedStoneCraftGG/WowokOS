@@ -631,6 +631,9 @@ grep -q "sys_overflow = 0" "$NORM" || fail "counter syscall overflow"
 grep -q "sys_underflow = 0" "$NORM" || fail "counter syscall underflow"
 grep -q "sys_if_mismatch = 0" "$NORM" || fail "IF pemanggil tidak dicerminkan stub"
 grep -q "sys_from_isr = 0" "$NORM" || fail "ada syscall dari konteks ISR"
+grep -q "sys_from_isr_delta = 0" "$NORM" || fail "jalur ISR tidak boleh aktif di build normal"
+grep -q "sys_from_isr_ok = 1" "$NORM" || fail "probe penolakan ISR tidak konsisten"
+grep -q "sys_isr_ret = 0" "$NORM" || fail "build normal tidak boleh menjalankan syscall dari ISR"
 grep -q "sys_bad_frame = 0" "$NORM" || fail "ada frame syscall yang gagal validasi"
 grep -q "sys_bad_frame_ok = 1" "$NORM" || fail "gerbang integritas frame tidak menolak frame rusak"
 grep -q "sys_bad_frame_after_ok = 1" "$NORM" || fail "dispatch tidak pulih setelah frame ditolak"
@@ -831,6 +834,7 @@ grep -q "sys_calls_if1 = 0" "$CNORM" || fail "tcal: ada syscall dengan IF=1 tanp
 grep -q "sys_if_mismatch = 0" "$CNORM" || fail "tcal: syscall mengubah IF"
 grep -q "sys_if0_ok = 1" "$CNORM" || fail "tcal: syscall menyalakan interrupt"
 grep -q "sys_bad_frame = 0" "$CNORM" || fail "tcal: ada frame syscall yang gagal validasi"
+grep -q "sys_from_isr_ok = 1" "$CNORM" || fail "tcal: probe penolakan ISR tidak konsisten"
 grep -q "sys_ret_window_ticks = 0" "$CNORM" || fail "tcal: interrupt masuk tanpa timer"
 grep -q "sys_rsp_repeat_bad = 0" "$CNORM" || fail "tcal: rsp drift pada return berulang"
 grep -q "^  sys_ok = 1$" "$CNORM" || fail "tcal: syscall bootstrap gagal"
@@ -920,6 +924,49 @@ sed 's/\r$//' "$ASLOG" > "$ASNORM"
 grep -q "sys_abi6_ok = 0" "$ASNORM" || fail "abi-swap: probe ABI tidak mendeteksi register yang salah"
 grep -q "sys_abi6_bad = 8" "$ASNORM" || fail "abi-swap: bitmask tidak menunjuk slot r10"
 ok "abi-swap: register salah terdeteksi (sys_abi6_bad=8, sys_abi6_ok=0)"
+
+# ---------------------------------------------------------------- #
+# N8.3.3.4: penolakan ISR harus terbukti di runtime, bukan hanya di host.
+# Handler timer menjalankan instruksi SYSCALL sungguhan dari konteks ISR.
+step "syscall: penolakan dari konteks ISR (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SYSCALL_FROM_ISR" bash "$ROOT/build.sh" \
+    > "$CI/build-scisr.log" 2>&1 \
+    || { tail -20 "$CI/build-scisr.log"; fail "build sc-isr gagal"; }
+ISRLOG="$CI/serial-scisr.log"
+ISRNORM="$CI/serial-scisr.norm"
+boot "$ISRLOG"
+isrrc=$?
+sed 's/\r$//' "$ISRLOG" > "$ISRNORM"
+[ "$isrrc" -eq 33 ] || fail "sc-isr: exit $isrrc, bukan 33 (ISR tidak kembali dengan aman)"
+grep -q '^BOOTOK$' "$ISRNORM" || fail "sc-isr: BOOTOK tidak muncul"
+grep -q "sys_from_isr = 1" "$ISRNORM" || fail "sc-isr: dispatcher tidak melihat konteks ISR"
+grep -q "sys_from_isr_delta = 1" "$ISRNORM" || fail "sc-isr: hitungan dari ISR bukan tepat satu"
+grep -q "sys_isr_ret = 18446744073709551612" "$ISRNORM" || fail "sc-isr: hasil bukan -EBUSY"
+grep -q "sys_from_isr_ok = 1" "$ISRNORM" || fail "sc-isr: probe penolakan ISR gagal"
+grep -q "sys_in_dispatch = 0" "$ISRNORM" || fail "sc-isr: akuntansi tidak seimbang setelah penolakan"
+grep -q "sys_calls = 152" "$ISRNORM" || fail "sc-isr: jumlah syscall tidak memasukkan panggilan dari ISR"
+grep -q "^  sys_ok = 1$" "$ISRNORM" || fail "sc-isr: demo syscall gagal"
+ok "sc-isr: SYSCALL dari ISR ditolak -EBUSY, sys_from_isr=1, ISR kembali aman"
+
+# ---------------------------------------------------------------- #
+# N8.3.3.4: sensitivitas kedua kontrol negatif. Build ini melewati
+# penolakan ISR DAN gerbang integritas frame; kedua assertion harus gagal,
+# membuktikan keduanya bergantung pada pemeriksaan yang dihapus.
+step "syscall: sensitivitas kontrol negatif (fault injection)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_SYSCALL_FROM_ISR -DWOS_FAULT_SYSCALL_ISR_BYPASS -DWOS_FAULT_SYSCALL_BAD_FRAME -DWOS_FAULT_SYSCALL_NO_FRAME_GATE" \
+    bash "$ROOT/build.sh" > "$CI/build-scbyp.log" 2>&1 \
+    || { tail -20 "$CI/build-scbyp.log"; fail "build sc-bypass gagal"; }
+BYPLOG="$CI/serial-scbyp.log"
+BYPNORM="$CI/serial-scbyp.norm"
+boot "$BYPLOG"
+byprc=$?
+sed 's/\r$//' "$BYPLOG" > "$BYPNORM"
+[ "$byprc" -eq 33 ] || fail "sc-bypass: exit $byprc, bukan 33"
+grep -q "sys_from_isr_ok = 0" "$BYPNORM" || fail "sc-bypass: bypass penolakan ISR tidak terdeteksi"
+grep -q "sys_isr_ret = 0" "$BYPNORM" || fail "sc-bypass: handler tetap berjalan padahal penolakan dilewati"
+grep -q "sys_bad_frame_ok = 0" "$BYPNORM" || fail "sc-bypass: bypass gerbang frame tidak terdeteksi"
+grep -q "sys_bad_frame = 0" "$BYPNORM" || fail "sc-bypass: frame rusak tidak lagi dihitung"
+ok "sc-bypass: tanpa penolakan ISR dan tanpa gerbang frame, kedua assertion gagal (sensitif)"
 
 # ---------------------------------------------------------------- #
 step "exception setelah IF=1 (timer berjalan)"

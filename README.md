@@ -3089,6 +3089,104 @@ probe sensitif terhadap jalur assembly, bukan hanya terhadap struct C.
 - Host tidak mengeksekusi assembly, sehingga tidak membuktikan pemetaan
   register; itu hanya dibuktikan `syscall_probe_abi6()` di QEMU.
 
+## N8.3.3.4 — Kontrak jangkauan hasil dan kontrol negatif
+
+### Kontrak hasil (BEKU)
+
+| Keadaan | Pola RAX |
+|---|---|
+| sukses | `0 <= hasil < 2^63` — bit 63 selalu 0 |
+| gagal | negatif, yaitu `-errno` |
+
+RAX ditafsirkan sebagai `int64_t`; satu-satunya pembeda sukses/gagal adalah
+tanda. Karena itu **tidak ada handler yang boleh mengembalikan nilai dengan
+bit 63 menyala** — nilai seperti itu akan terbaca sebagai error.
+
+Klasifikasi dan dekode errno memakai aritmetika tak bertanda, sehingga
+menegasi `INT64_MIN` (undefined behavior di C) tidak pernah terjadi:
+
+```c
+static inline int wos_syscall_is_ok(int64_t r) { return ((uint64_t)r >> 63) == 0; }
+static inline uint64_t wos_syscall_errno(int64_t r) { return (uint64_t)0 - (uint64_t)r; }
+```
+
+### Konversi di handler
+
+`sys_result_u64()` menolak eksplisit nilai yang bit 63-nya akan menyala
+(`-EINVAL`), alih-alih memotongnya menjadi negatif. Dipakai oleh
+`SYS_GET_TASK_ID`, `SYS_GET_TICKS`, dan ketiga field `SYS_TASK_QUERY`.
+
+| Handler | Sumber | Jangkauan nyata |
+|---|---|---|
+| `SYS_NOP` | konstanta | 0 |
+| `SYS_GET_TASK_ID` | `(generation<<8)\|slot` | < 2^64 secara teori; butuh 2^55 pembuatan untuk menyentuh bit 63 |
+| `SYS_GET_TICKS` | `uint64_t` tick 100 Hz | butuh ~2.9e9 tahun |
+| `SYS_YIELD` | 0 / `-EBUSY` | sudah dalam jangkauan |
+| `SYS_TASK_QUERY` | state ≤ 4, stack ≤ 32 KiB, generation < 2^56 | selalu < 2^63 |
+
+Cabang tolak `sys_result_u64()` **tidak dapat dicapai** dengan nilai nyata.
+Ia ada agar kontraknya eksplisit dan dapat diuji, bukan agar perilakunya
+berubah — tidak ada semantik syscall yang berubah.
+
+### Uji batas
+
+| Nilai | Klasifikasi | Catatan |
+|---|---|---|
+| `0` | sukses | hasil `SYS_NOP` dan tick 0 |
+| `INT64_MAX` | sukses | batas atas yang sah |
+| `INT64_MAX + 1` | **bukan** sukses | bit 63 menyala |
+| `-1` | gagal | errno 1 |
+| `INT64_MIN` | gagal | errno 2^63, dihitung tanpa negasi bertanda |
+
+Dua tingkat yang sengaja dipisahkan:
+
+- **Klasifikasi ABI** (`test_result_range_classification`): hanya menguji
+  helper terhadap pola bit. Ini **bukan** klaim bahwa handler produksi dapat
+  mengembalikan setiap nilai batas.
+- **Perilaku handler** (`test_result_range_handler_guard`): menyuntik nilai
+  sumber ber-bit-63 lewat shim host dan memastikan hasilnya `-EINVAL`, bukan
+  potongan negatif.
+
+### Kontrol negatif runtime: penolakan ISR
+
+`-DWOS_FAULT_SYSCALL_FROM_ISR` menambahkan, di `timer_irq_handler` setelah
+EOI, eksekusi **instruksi `SYSCALL` sungguhan** satu kali. Aman karena IF=0
+di dalam ISR (interrupt gate) sehingga stub tidak mengeksekusi `sti`; tidak
+ada nesting, context switch, atau alokasi, dan `IRETQ` mengembalikan RSP tepat.
+
+Hasil: `sys_from_isr=1`, `sys_from_isr_delta=1`,
+`sys_isr_ret = -EBUSY` (`18446744073709551612`), `sys_in_dispatch=0`,
+`sys_calls=152`, `sys_ok=1`, exit 33.
+
+`sys_from_isr` saja **tidak** dipakai sebagai bukti tunggal: counter itu juga
+naik bila penolakan dilewati, jadi hasil (`sys_isr_ret`) ikut diperiksa.
+
+### Sensitivitas kontrol negatif
+
+| Build | Perubahan | Hasil |
+|---|---|---|
+| `..._FROM_ISR` | injeksi aktif | `sys_from_isr_ok=1`, `sys_isr_ret=-EBUSY` |
+| `..._FROM_ISR + ..._ISR_BYPASS + ..._BAD_FRAME + ..._NO_FRAME_GATE` | penolakan ISR dan gerbang frame dilewati | `sys_from_isr_ok=0`, `sys_isr_ret=0`, `sys_bad_frame_ok=0`, `sys_bad_frame=0` |
+
+Kedua bypass menyentuh jalur C/assembly yang sebenarnya, bukan struct host.
+Build bypass tetap `BOOTOK` (backstop stub memulihkan rsp/ss), sehingga yang
+gagal adalah **assertion**, bukan kernel — persis yang diinginkan.
+
+### Kontrol negatif frame rusak (N8.3.3.2, dipertahankan)
+
+Tidak diduplikasi. `-DWOS_FAULT_SYSCALL_BAD_FRAME` merusak `rsp`+`ss` sebelum
+validasi: ditolak `-EINVAL`, `sys_bad_frame=1`, field dipulihkan, kernel
+kembali normal. `-DWOS_FAULT_SYSCALL_BAD_RIP` tetap fail closed (`#GP` →
+panic, exit 65). Sensitivitasnya dibuktikan oleh build `..._NO_FRAME_GATE`
+di atas.
+
+### Batas bukti
+
+Host membuktikan klasifikasi dan kebijakan konversi; **tidak** membuktikan
+assembly. Penolakan ISR dan perbaikan frame hanya dibuktikan di QEMU. Nilai
+batas `INT64_MAX` untuk tick/ID tidak dapat dihasilkan handler nyata; yang
+diuji adalah guard dan helper, bukan uptime 2.9e9 tahun.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

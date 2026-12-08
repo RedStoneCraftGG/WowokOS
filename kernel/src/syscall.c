@@ -120,6 +120,10 @@ volatile uint32_t syscall_test_corrupt_frame;
 /* Probe ABI enam register (N8.3.3.3): rekam rdi/rsi/rdx/r10/r8/r9 frame. */
 volatile uint32_t syscall_test_abi_capture;
 volatile uint64_t syscall_abi_captured[6];
+
+/* Kontrol negatif ISR (N8.3.3.4): diisi handler timer, dibaca demo. */
+volatile uint32_t syscall_test_isr_arm;
+volatile int64_t syscall_isr_ret;
 #endif
 
 /* --- akuntansi --- */
@@ -222,6 +226,24 @@ static void sys_frame_repair(wos_syscall_frame_t *f)
 
 /* --- handler (hanya membaca frame; nilai balik ditulis dispatcher) --- */
 
+/*
+ * Konversi hasil sukses uint64 -> int64 dengan penolakan eksplisit bila bit
+ * 63 akan menyala (N8.3.3.4). Memotong begitu saja akan menghasilkan nilai
+ * negatif yang terbaca sebagai -errno, jadi kontrak "sukses < 2^63" ditegakkan
+ * di sini, bukan diasumsikan.
+ *
+ * Cabang tolak ini tidak dapat dicapai dengan nilai nyata: tick 100 Hz butuh
+ * ~2.9e9 tahun untuk mencapai 2^63, dan ID task butuh 2^55 pembuatan
+ * (generation 56 bit, slot yang mencapai maksimum dipensiunkan permanen).
+ * Tetap dibuat eksplisit agar kontraknya tidak implisit, dan agar dapat diuji.
+ */
+static int64_t sys_result_u64(uint64_t v)
+{
+    if (v > (uint64_t)WOS_SYSCALL_RESULT_MAX)
+        return -(int64_t)WOS_SYS_EINVAL;
+    return (int64_t)v;
+}
+
 static int64_t sys_nop(wos_syscall_frame_t *f)
 {
     (void)f;
@@ -231,13 +253,13 @@ static int64_t sys_nop(wos_syscall_frame_t *f)
 static int64_t sys_get_task_id(wos_syscall_frame_t *f)
 {
     (void)f;
-    return (int64_t)SYS_TASK_ID();
+    return sys_result_u64((uint64_t)SYS_TASK_ID());
 }
 
 static int64_t sys_get_ticks(wos_syscall_frame_t *f)
 {
     (void)f;
-    return (int64_t)SYS_TICKS();
+    return sys_result_u64((uint64_t)SYS_TICKS());
 }
 
 static int64_t sys_yield(wos_syscall_frame_t *f)
@@ -278,13 +300,14 @@ static int64_t sys_task_query(wos_syscall_frame_t *f)
     switch (field) {
     case WOS_TASKQ_STATE:
         /* wos_task_state_t: 0..4, jauh di bawah INT64_MAX. */
-        return (int64_t)info.state;
+        return sys_result_u64((uint64_t)info.state);
     case WOS_TASKQ_STACK_BYTES:
         /* uint32_t, maksimum WOS_TASK_STACK_MAX (32 KiB). */
-        return (int64_t)info.stack_size;
+        return sys_result_u64((uint64_t)info.stack_size);
     case WOS_TASKQ_GENERATION:
-        /* Generation 56 bit -> maksimum 2^56-1, selalu < INT64_MAX. */
-        return (int64_t)(info.id >> 8);
+        /* Generation 56 bit -> maksimum 2^56-1, selalu < INT64_MAX; guard
+         * tetap dipakai agar kebijakan konversinya seragam. */
+        return sys_result_u64((uint64_t)(info.id >> 8));
     default:
         return -(int64_t)WOS_SYS_EINVAL;
     }
@@ -349,7 +372,11 @@ void syscall_dispatch(wos_syscall_frame_t *f)
     sys_stat_enter(if_entry, if_now, in_isr);
 
     /* 4. Integritas frame: handler tidak boleh melihat frame yang rusak, dan
-     * IRETQ tidak boleh memakai rsp/ss yang tidak tepercaya. */
+     * IRETQ tidak boleh memakai rsp/ss yang tidak tepercaya.
+     * WOS_FAULT_SYSCALL_NO_FRAME_GATE hanya untuk kontrol negatif CI: ia
+     * membuktikan assertion sys_bad_frame benar-benar bergantung pada
+     * gerbang ini, bukan pada kebetulan. */
+#ifndef WOS_FAULT_SYSCALL_NO_FRAME_GATE
     if (!sys_frame_valid(f)) {
         sys_stat_bad_frame();
         sys_frame_repair(f);
@@ -357,14 +384,18 @@ void syscall_dispatch(wos_syscall_frame_t *f)
         sys_stat_leave();
         return;
     }
+#endif
 
     /* 5. Syscall dari ISR berjalan di stack handler yang diinterupsi dan tidak
-     * boleh memblokir atau berpindah context: tolak, jangan panic. */
+     * boleh memblokir atau berpindah context: tolak, jangan panic.
+     * WOS_FAULT_SYSCALL_ISR_BYPASS hanya untuk kontrol negatif CI. */
+#ifndef WOS_FAULT_SYSCALL_ISR_BYPASS
     if (in_isr) {
         f->rax = (uint64_t)(int64_t)(-(int64_t)WOS_SYS_EBUSY);
         sys_stat_leave();
         return;
     }
+#endif
 
     /* 6. Batas nomor dan entri tabel. */
     uint64_t nr = f->rax;

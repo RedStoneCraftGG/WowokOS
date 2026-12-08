@@ -50,6 +50,34 @@
 #define WOS_SYS_EBUSY 4
 
 /*
+ * Kontrak jangkauan hasil (N8.3.3.4) — BEKU.
+ *
+ *   sukses : 0 <= hasil < 2^63   (bit 63 selalu 0)
+ *   gagal  : hasil < 0, yaitu -errno
+ *
+ * RAX ditafsirkan sebagai int64_t; satu-satunya pembeda sukses/gagal adalah
+ * tanda. Karena itu handler TIDAK BOLEH mengembalikan nilai yang bit 63-nya
+ * menyala: nilai seperti itu akan terbaca sebagai error.
+ *
+ * Klasifikasi dan dekode errno di bawah sengaja memakai aritmetika tak
+ * bertanda sehingga tidak pernah menegasi bilangan bertanda (menegasi
+ * INT64_MIN adalah undefined behavior di C).
+ */
+#define WOS_SYSCALL_RESULT_MAX ((int64_t)INT64_MAX)
+
+/* 1 bila pola RAX adalah hasil sukses yang sah. */
+static inline int wos_syscall_is_ok(int64_t result)
+{
+    return ((uint64_t)result >> 63) == 0;
+}
+
+/* errno dari hasil negatif. Aman untuk INT64_MIN: tidak ada negasi bertanda. */
+static inline uint64_t wos_syscall_errno(int64_t result)
+{
+    return (uint64_t)0 - (uint64_t)result;
+}
+
+/*
  * Ukuran frame syscall dan seluruh konstanta frame ada di
  * wos/syscall_frame.h karena stub assembly memakai nilai yang sama.
  *
@@ -323,6 +351,15 @@ extern volatile uint64_t syscall_frame_probe_rsp_delta;
  * Disetel hanya oleh demo pada build WOS_FAULT_SYSCALL_BAD_FRAME / _BAD_RIP.
  */
 extern volatile uint32_t syscall_test_corrupt_frame;
+
+/*
+ * Kontrol negatif ISR (N8.3.3.4), hanya build WOS_FAULT_SYSCALL_FROM_ISR.
+ * Handler timer mengosongkan arm lalu menjalankan instruksi SYSCALL
+ * sungguhan dari konteks ISR; hasilnya disimpan di syscall_isr_ret.
+ * Nol / tidak dipakai pada build produksi.
+ */
+extern volatile uint32_t syscall_test_isr_arm;
+extern volatile int64_t syscall_isr_ret;
 #endif
 
 #ifdef WOS_HOST_TEST

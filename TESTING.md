@@ -2809,9 +2809,9 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_syscall.exe` | **241** |
+| `test_syscall.exe` | **272** |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **27 suite / 11216 assertion, 0 gagal** |
+| **Total** | **27 suite / 11247 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -2989,6 +2989,57 @@ membuktikan uji ABI benar-benar sensitif terhadap jalur entry.
 Query task READY, ID retired, dan slot dipakai ulang hanya dibuktikan di
 host: demo tidak dapat menjamin kondisi scheduler tersebut pada saat
 tertentu. Tidak ada klaim snapshot atomik lintas-field atau lintas-panggilan.
+
+## N8.3.3.4 — Jangkauan hasil & kontrol negatif (CLOSED)
+
+### Cakupan host tambahan (`test_syscall.c`, 241 -> 272 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Klasifikasi 0 / 1 / INT64_MAX | `wos_syscall_is_ok` = 1 |
+| INT64_MAX + 1 | `wos_syscall_is_ok` = 0 (bit 63) |
+| -1, -EINVAL, -EBUSY, INT64_MIN | `wos_syscall_is_ok` = 0 |
+| Dekode errno | `wos_syscall_errno(-e) == e` untuk 1..4 |
+| INT64_MIN | errno = 2^63 tanpa negasi bertanda |
+| Guard tick ber-bit-63 | `SYS_GET_TICKS` -> `-EINVAL`, bukan potongan |
+| Guard ID ber-bit-63 | `SYS_GET_TASK_ID` -> `-EINVAL` |
+| Batas atas sah | tick `INT64_MAX` dikembalikan apa adanya |
+| Tick 0 | sukses, `is_ok` = 1 |
+| `SYS_YIELD` | hanya 0 atau `-EBUSY` |
+| Generation 56 bit maksimum | query tetap sukses (`< 2^63`) |
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `sys_ok=1`, `sys_calls=151`, `sys_from_isr=0`, `sys_from_isr_delta=0`, `sys_isr_ret=0`, `sys_bad_frame=0` |
+| TCAL | exit 33, `sys_ok=1`, `sys_from_isr_ok=1`, `sys_calls=75` |
+| `WOS_FAULT_SYSCALL_FROM_ISR` | exit 33, `BOOTOK`, `sys_from_isr=1`, `sys_from_isr_delta=1`, `sys_isr_ret=18446744073709551612` (-EBUSY), `sys_from_isr_ok=1`, `sys_in_dispatch=0`, `sys_calls=152`, `sys_ok=1` |
+| `..._FROM_ISR + ..._ISR_BYPASS + ..._BAD_FRAME + ..._NO_FRAME_GATE` | exit 33, `sys_from_isr_ok=0`, `sys_isr_ret=0`, `sys_bad_frame_ok=0`, `sys_bad_frame=0` |
+| `WOS_FAULT_SYSCALL_BAD_FRAME` (N8.3.3.2) | exit 33, `sys_bad_frame=1`, `sys_rsp_repeat_bad=0` |
+| `WOS_FAULT_SYSCALL_BAD_RIP` (N8.3.3.2) | exit 65, `#GP`, tanpa `BOOTOK` |
+
+### Kontrol negatif & sensitivitas
+
+| Kontrol | Bukti bahwa uji bergigi |
+|---|---|
+| Penolakan ISR | build `..._ISR_BYPASS` -> `sys_isr_ret=0`, `sys_from_isr_ok=0` |
+| Gerbang frame | build `..._NO_FRAME_GATE` -> `sys_bad_frame=0`, `sys_bad_frame_ok=0` |
+| ABI argumen (N8.3.3.3) | `..._ABI_SWAP` -> `sys_abi6_bad=8`, `sys_abi6_ok=0` |
+| Hasil rusak (N8.3.2.1) | `..._RET_RAX` -> `sys_ret_window_ok=0` |
+
+Build bypass tetap `BOOTOK`: yang gagal adalah assertion, bukan kernel. Untuk
+frame, hal itu terjadi karena backstop stub memulihkan rsp/ss — jadi
+sensitivitas gerbang dibuktikan lewat `sys_bad_frame`, bukan lewat crash.
+
+### Pemisahan bukti
+
+| Klaim | Sumber |
+|---|---|
+| Klasifikasi RAX & kebijakan konversi | host |
+| Penolakan ISR pada jalur assembly | QEMU (injeksi di handler timer) |
+| Perbaikan frame rusak sebelum IRETQ | QEMU (N8.3.3.2) |
+| Nilai batas `INT64_MAX` dari handler nyata | **tidak diklaim**; hanya guard + helper yang diuji |
 
 ## Temuan yang ditunda (status N7.7.6)
 

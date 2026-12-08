@@ -758,6 +758,113 @@ static void test_task_query_generation_reuse(void)
     CHECK_EQ((int64_t)f.rax, 8192);
 }
 
+/* ---------------- N8.3.3.4: jangkauan hasil ---------------- */
+
+/*
+ * Tingkat ABI: klasifikasi pola RAX dan dekode errno. Ini BUKAN klaim bahwa
+ * handler produksi dapat mengembalikan setiap nilai batas; hanya bahwa
+ * pembaca hasil mengklasifikasikannya dengan benar dan tanpa UB.
+ */
+static void test_result_range_classification(void)
+{
+    CHECK_EQ(wos_syscall_is_ok(0), 1);
+    CHECK_EQ(wos_syscall_is_ok(1), 1);
+    CHECK_EQ(wos_syscall_is_ok(WOS_SYSCALL_RESULT_MAX), 1); /* INT64_MAX */
+
+    /* INT64_MAX + 1: bit 63 menyala, jadi bukan hasil sukses yang sah. */
+    int64_t over = (int64_t)((uint64_t)WOS_SYSCALL_RESULT_MAX + 1u);
+    CHECK_EQ(wos_syscall_is_ok(over), 0);
+
+    CHECK_EQ(wos_syscall_is_ok(-1), 0);
+    CHECK_EQ(wos_syscall_is_ok(-(int64_t)WOS_SYS_EINVAL), 0);
+    CHECK_EQ(wos_syscall_is_ok(-(int64_t)WOS_SYS_EBUSY), 0);
+    CHECK_EQ(wos_syscall_is_ok(INT64_MIN), 0);
+
+    /* Dekode errno tidak pernah menegasi bilangan bertanda. */
+    CHECK_EQ(wos_syscall_errno(-1), 1);
+    CHECK_EQ(wos_syscall_errno(-(int64_t)WOS_SYS_ENOSYS), (int64_t)WOS_SYS_ENOSYS);
+    CHECK_EQ(wos_syscall_errno(-(int64_t)WOS_SYS_EINVAL), (int64_t)WOS_SYS_EINVAL);
+    CHECK_EQ(wos_syscall_errno(-(int64_t)WOS_SYS_EBUSY), (int64_t)WOS_SYS_EBUSY);
+    /* INT64_MIN representable; errno-nya 2^63 tanpa UB. */
+    CHECK_EQ(wos_syscall_errno(INT64_MIN), (int64_t)((uint64_t)1 << 63));
+
+    /* Round-trip -errno -> errno untuk seluruh errno yang ada. */
+    for (int64_t e = 1; e <= 4; e++)
+        CHECK_EQ(wos_syscall_errno(-e), e);
+}
+
+/*
+ * Tingkat handler: nilai sumber yang bit 63-nya menyala DITOLAK eksplisit
+ * dengan -EINVAL, bukan dipotong menjadi negatif (yang akan terbaca sebagai
+ * error yang berbeda). Batas atas yang sah tetap lolos apa adanya.
+ */
+static void test_result_range_handler_guard(void)
+{
+    env_reset();
+    wos_syscall_frame_t f;
+
+    g_ticks = (uint64_t)WOS_SYSCALL_RESULT_MAX + 1u;
+    make_frame(&f, WOS_SYS_GET_TICKS);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    g_ticks = (uint64_t)WOS_SYSCALL_RESULT_MAX;
+    make_frame(&f, WOS_SYS_GET_TICKS);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, WOS_SYSCALL_RESULT_MAX);
+    CHECK_EQ(wos_syscall_is_ok((int64_t)f.rax), 1);
+
+    /* 0 adalah hasil sukses yang sah. */
+    g_ticks = 0;
+    make_frame(&f, WOS_SYS_GET_TICKS);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+    CHECK_EQ(wos_syscall_is_ok((int64_t)f.rax), 1);
+
+    /* ID task dengan bit 63 juga ditolak eksplisit. */
+    g_task_id = (uint64_t)WOS_SYSCALL_RESULT_MAX + 1u;
+    make_frame(&f, WOS_SYS_GET_TASK_ID);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EINVAL);
+
+    g_task_id = 0x1234;
+    make_frame(&f, WOS_SYS_GET_TASK_ID);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0x1234);
+    CHECK_EQ(wos_syscall_is_ok((int64_t)f.rax), 1);
+
+    /* SYS_NOP selalu 0. */
+    make_frame(&f, WOS_SYS_NOP);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+
+    /* SYS_YIELD hanya 0 atau -EBUSY (tidak pernah nilai positif lain). */
+    g_task_id = 0;
+    make_frame(&f, WOS_SYS_YIELD);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, -(int64_t)WOS_SYS_EBUSY);
+    CHECK_EQ(wos_syscall_is_ok((int64_t)f.rax), 0);
+
+    g_task_id = 9;
+    g_yield_result = 1;
+    make_frame(&f, WOS_SYS_YIELD);
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, 0);
+
+    /*
+     * Generation 56 bit maksimum tetap < 2^63, jadi query terbesar yang
+     * mungkin masih merupakan hasil sukses yang sah.
+     */
+    wos_task_id_t big = ((uint64_t)0x00FFFFFFFFFFFFFFull << 8) | 3u;
+    fake_add(big, WOS_TASK_READY, 4096);
+    make_frame(&f, WOS_SYS_TASK_QUERY);
+    f.rdi = big;
+    f.rsi = WOS_TASKQ_GENERATION;
+    syscall_dispatch(&f);
+    CHECK_EQ((int64_t)f.rax, (int64_t)0x00FFFFFFFFFFFFFFull);
+    CHECK_EQ(wos_syscall_is_ok((int64_t)f.rax), 1);
+}
+
 static void test_syscall5_reserved(void)
 {
     env_reset();
@@ -966,6 +1073,8 @@ int main(void)
     test_task_query_fields();
     test_task_query_invalid();
     test_task_query_generation_reuse();
+    test_result_range_classification();
+    test_result_range_handler_guard();
     test_syscall5_reserved();
     test_counter_balance();
     test_counter_interleave();

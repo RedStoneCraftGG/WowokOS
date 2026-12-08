@@ -2576,13 +2576,45 @@ static void syscall_demo(void)
     int rsp_repeat_ok = (rsp_bad == 0) ? 1 : 0;
     ok = ok && rsp_repeat_ok;
 
+    uint64_t extra_calls = 0;
+
+    /*
+     * N8.3.3.4: kontrol negatif penolakan ISR (hanya build
+     * WOS_FAULT_SYSCALL_FROM_ISR). Handler timer menjalankan instruksi SYSCALL
+     * sungguhan dari konteks ISR; dispatcher harus menolak dengan -EBUSY
+     * SEBELUM handler apa pun, dan ISR harus kembali dengan aman.
+     * sys_from_isr saja tidak cukup sebagai bukti: counter itu juga naik bila
+     * penolakan dilewati, jadi hasilnya (sys_isr_ret) ikut diperiksa.
+     */
+    int from_isr_ok = 1;
+    uint64_t from_isr_delta = 0;
+#ifdef WOS_FAULT_SYSCALL_FROM_ISR
+    if (timer_running() && irq_interrupts_enabled() && !irq_in_interrupt_context()) {
+        wos_syscall_stats_t i0, i1;
+        syscall_get_stats(&i0);
+        syscall_isr_ret = 0x7FFFFFFF; /* sentinel: handler tidak boleh berjalan */
+        syscall_test_isr_arm = 1;
+        uint64_t until = timer_tick_count + 3u;
+        while (timer_tick_count < until)
+            __asm__ volatile("pause");
+        syscall_get_stats(&i1);
+        from_isr_delta = i1.from_isr - i0.from_isr;
+        from_isr_ok = (from_isr_delta >= 1 &&
+                       syscall_isr_ret == -(int64_t)WOS_SYS_EBUSY &&
+                       i1.in_dispatch == 0)
+                          ? 1
+                          : 0;
+        extra_calls += from_isr_delta;
+    }
+#endif
+    ok = ok && from_isr_ok;
+
     /*
      * N8.3.3.2: fault injection frame rusak (hanya build WOS_FAULT_*).
      * Merusak rsp+ss sebelum validasi: dispatcher harus menolak dengan
      * -EINVAL, menaikkan bad_frame tepat satu, memulihkan field
      * return-critical, dan panggilan berikutnya harus normal lagi.
      */
-    uint64_t extra_calls = 0;
     int bad_frame_ok = 1;
     int bad_frame_after_ok = 1;
 #ifdef WOS_FAULT_SYSCALL_BAD_FRAME
@@ -2655,9 +2687,14 @@ static void syscall_demo(void)
     int query_ok = tasks_ran ? (g_sc_query_ok ? 1 : 0) : 1;
     int balanced = (st.in_dispatch == 0) ? 1 : 0;
     int counters_ok = (st.overflow == 0 && st.underflow == 0 &&
-                       st.if_mismatch == 0 && st.from_isr == 0)
-                          ? 1
-                          : 0;
+                       st.if_mismatch == 0) ? 1 : 0;
+#ifndef WOS_FAULT_SYSCALL_FROM_ISR
+    /* Build produksi: tidak boleh ada syscall dari konteks ISR sama sekali.
+     * Build injeksi sengaja memicunya, dan justru memeriksa hasilnya lewat
+     * sys_from_isr_ok; kewajiban "from_isr == 0" tidak berlaku di sana. */
+    if (st.from_isr != 0)
+        counters_ok = 0;
+#endif
 
     /* Jumlah pasti: 8 panggilan demo bootstrap + probe_preserved + probe
      * frame + regresi jendela return (bila timer aktif) + SC_RSP_REPEAT;
@@ -2693,6 +2730,9 @@ static void syscall_demo(void)
     kprintf_kv("sys_bad_frame_after_ok", (uint64_t)bad_frame_after_ok);
     kprintf_kv("sys_abi6_ok", (uint64_t)abi6_ok);
     kprintf_kv("sys_abi6_bad", abi6_bad);
+    kprintf_kv("sys_from_isr_ok", (uint64_t)from_isr_ok);
+    kprintf_kv("sys_from_isr_delta", from_isr_delta);
+    kprintf_kv("sys_isr_ret", (uint64_t)syscall_isr_ret);
     kprintf_kv("sys_task_query_ok", (uint64_t)query_ok);
     kprintf_kv("sys_task_query_state", (uint64_t)g_sc_query_state);
     kprintf_kv("sys_regs_ok", (uint64_t)regs_ok);

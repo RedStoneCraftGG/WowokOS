@@ -23,6 +23,7 @@
 #include "wos/log.h"
 #include "wos/ipc.h"
 #include "wos/sync.h"
+#include "wos/syscall.h"
 #include "wos/task.h"
 #include "wos/string.h"
 #include "wos/timer.h"
@@ -247,6 +248,32 @@ static void timer_irq_handler(const wos_regs_t *r)
     apic_lapic_eoi(g_apic);
     g_eois++;
     irqres_count_eoi(g_res);
+
+#ifdef WOS_FAULT_SYSCALL_FROM_ISR
+    /*
+     * N8.3.3.4 kontrol negatif: jalankan instruksi SYSCALL sungguhan dari
+     * konteks ISR, sekali saja, setelah EOI.
+     *
+     * Aman karena: IF=0 di sini (interrupt gate), sehingga stub TIDAK
+     * mengeksekusi `sti` (ia memulihkan IF dari RFLAGS pemanggil, yaitu 0);
+     * tidak ada nesting, tidak ada context switch, tidak ada alokasi. Frame
+     * syscall dibangun di stack yang sedang dipakai dan IRETQ mengembalikan
+     * rsp tepat ke nilai semula. Dispatcher melihat
+     * irq_in_interrupt_context() == true (g_dispatch_depth sudah dinaikkan
+     * interrupt_dispatch) lalu menolak dengan -EBUSY sebelum handler apa pun.
+     *
+     * Hanya ada di build fault injection; build produksi tidak memuatnya.
+     */
+    if (syscall_test_isr_arm != 0) {
+        syscall_test_isr_arm = 0;
+        int64_t isr_ret;
+        __asm__ volatile("syscall"
+                         : "=a"(isr_ret)
+                         : "a"((uint64_t)WOS_SYS_NOP)
+                         : "rcx", "r11", "memory");
+        syscall_isr_ret = isr_ret;
+    }
+#endif
 
     /* N8.2.2: akuntansi quantum + deadline layanan bootstrap. Hanya counter
      * dan flag; tidak mengubah state task, ready queue, atau context switch. */
