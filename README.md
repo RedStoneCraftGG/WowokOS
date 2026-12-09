@@ -3379,7 +3379,7 @@ negatif `test_negative_slot_lookup_would_hit_new_owner` (host) dan oleh
 | N8.4.2.1 | audit (tanpa commit) | kontrak process/task 1:1 dan desain tabel |
 | N8.4.2.2 | `ce871b9` | tabel statis, create/query/exit, reklamasi snapshot |
 | N8.4.2.3 | `9901be1` | semantik exit status dan state machine |
-| N8.4.2.4 | commit penutup | diagnostics, snapshot dump, invarian 29–31, matriks kontrol negatif |
+| N8.4.2.4 | `cefa7fa` | diagnostics, snapshot dump, invarian 29–31, matriks kontrol negatif |
 
 **Final state:** 28 suite host / 11 936 assertion / 0 gagal; full CI 101+ ok,
 exit 0. Boot QEMU: `proc_ok=1`, `proc_created=47`, `proc_dead=47`,
