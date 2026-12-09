@@ -664,19 +664,33 @@ n_rq=$(sed -n 's/^  proc_rejected_query = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
 grep -q "proc_default_status = 0" "$NORM" || fail "task_exit() langsung tidak memakai status default 0"
 grep -q "proc_release_status = 0" "$NORM" || fail "pelepasan READY tidak memakai status 0"
 grep -q "proc_rejected_create = 0" "$NORM" || fail "process_create menolak slot yang seharusnya sah"
+grep -q "proc_rejected_transition = 0" "$NORM" || fail "ada transisi process yang tidak sah"
+grep -q "proc_active_now = 0" "$NORM" || fail "masih ada process ACTIVE setelah seluruh demo"
+grep -q "proc_exiting_now = 0" "$NORM" || fail "masih ada process EXITING setelah reap"
+n_dn=$(sed -n 's/^  proc_dead_now = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+[ -n "$n_dn" ] && [ "$n_dn" -ge 1 ] || fail "tidak ada record DEAD yang dipertahankan"
+n_rb=$(sed -n 's/^  proc_released_before_exit = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+[ -n "$n_rb" ] && [ "$n_rb" -ge 1 ] || fail "pelepasan tanpa exit tidak tercatat"
+grep -q "proc_rows = 4" "$NORM" || fail "dump process tidak mencetak baris detail"
+grep -q "proc_row_state = 3" "$NORM" || fail "baris dump bukan record DEAD"
 ok "process: $n_pc dibuat, $n_pd DEAD, $n_pt teardown, status 42, PID basi ditolak"
 
 # ---------------------------------------------------------------- #
 # N8.4.2.3: kontrol negatif host. Tiap varian menyuntik satu cacat dan
 # harus GAGAL pada assertion yang menjadi tanggung jawabnya.
 step "process: kontrol negatif status dan state (fault injection)"
-for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE; do
+for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE \
+          BAD_STATE DUP_PID BAD_FLAGS BAD_TEARDOWN; do
     case "$pf" in
         NO_EXIT_HOOK)     sig="task_check_invariants() == 0" ;;
         CLEAR_STATUS)     sig="pi.exit_status == vals[i]" ;;
         CORRUPT_STATUS)   sig="0x5a5a5a70" ;;
         STALE_PID)        sig="process_get_info(stale, &pi) == 0" ;;
         NO_RELEASE_STATE) sig="WOS_PROC_DEAD" ;;
+        BAD_STATE)        sig="0x1d != 0x0" ;;
+        DUP_PID)          sig="0x1e != 0x0" ;;
+        BAD_FLAGS)        sig="0x1c != 0x0" ;;
+        BAD_TEARDOWN)     sig="st.teardown_unsupported == 0" ;;
         *)                sig="" ;;
     esac
     PLOG="$CI/proc-fault-$pf.log"
@@ -686,7 +700,7 @@ for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE; d
     grep -q "FAIL" "$PLOG" || fail "process-fault $pf: tidak ada assertion yang gagal"
     grep -qF "$sig" "$PLOG" || fail "process-fault $pf: gagal karena alasan yang salah"
 done
-ok "process-fault: 5 varian gagal pada assertion yang tepat (sensitif)"
+ok "process-fault: 9 varian gagal pada assertion yang tepat (sensitif)"
 
 # ---------------------------------------------------------------- #
 # N8.4.2.3: hook exit atomik dilewati -> process tidak pernah EXITING.

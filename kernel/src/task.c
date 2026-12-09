@@ -869,6 +869,13 @@ int task_check_invariants(void)
         int task_used = (t->state != WOS_TASK_UNUSED);
         int id_match = (t->id == p->pid);
 
+        /* N8.4.2.4: nilai enum divalidasi lebih dulu - record dengan state
+         * rusak tidak boleh lolos ke pemeriksaan hubungan di bawahnya. */
+        if ((uint32_t)p->state > (uint32_t)WOS_PROC_DEAD) {
+            err = 29;
+            break;
+        }
+
         if (p->state != WOS_PROC_NONE && p->pid == 0) {
             err = 21; /* I1 */
             break;
@@ -905,6 +912,18 @@ int task_check_invariants(void)
         if (p->state == WOS_PROC_ACTIVE &&
             (p->aspace_pml4 != 0 || p->kstack_va != 0 || p->flags != 0)) {
             err = 28; /* I10: N8.4.2 belum mengalokasikan resource apa pun */
+            break;
+        }
+        if (p->state != WOS_PROC_NONE && (uint32_t)(p->pid & 0xFFu) != (uint32_t)i) {
+            /* PID wajib menempel pada slotnya sendiri. Ini sekaligus menutup
+             * kemungkinan dua record ACTIVE dengan PID yang sama: PID memuat
+             * indeks slot, jadi PID identik hanya mungkin pada slot identik. */
+            err = 30;
+            break;
+        }
+        if (((p->flags & WOS_PROC_FLAG_AS_OWNED) != 0) != (p->aspace_pml4 != 0) ||
+            ((p->flags & WOS_PROC_FLAG_KSTACK_OWNED) != 0) != (p->kstack_va != 0)) {
+            err = 31; /* flag kepemilikan tidak cocok dengan resource */
             break;
         }
     }

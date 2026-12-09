@@ -3314,6 +3314,88 @@ record `DEAD` dan **tidak** menyentuh TCB yang sudah `UNUSED`. Record hanya
 ditimpa ketika `task_create()` memilih slot itu dengan generation baru;
 setelah itu PID lama ditolak.
 
+## N8.4.2.4 — Diagnostics process
+
+### Counter
+
+| Counter | Keluarga | Arti |
+|---|---|---|
+| `proc_created` | lifetime | record yang pernah dibuat |
+| `proc_exiting` | lifetime | transisi `ACTIVE → EXITING` |
+| `proc_dead` | lifetime | transisi `→ DEAD` |
+| `proc_released_before_exit` | lifetime | `ACTIVE → DEAD` tanpa `task_exit` |
+| `proc_teardown` | lifetime | snapshot yang diproses |
+| `proc_rejected_query` | saturasi | query ditolak |
+| `proc_rejected_create` | saturasi | slot masih `ACTIVE`/`EXITING` |
+| `proc_rejected_transition` | saturasi | `DEAD → EXITING` atau `RUNNING → DEAD` |
+| `proc_teardown_unsupported` | saturasi | resource yang belum didukung teardown |
+
+Lifetime counter memakai `uint64_t` biasa (tidak mungkin wrap dalam satu
+boot); counter penolakan memakai pola saturasi `sat_inc()` yang sama dengan
+`task.c`. Semua mutasi berada di `irq_save()`/`irq_restore()`.
+
+`proc_created - proc_dead` **bukan** jumlah `ACTIVE`: record `DEAD`
+dipertahankan sampai slot dipakai ulang, dan pelepasan tanpa exit tidak
+melewati `EXITING`. Jumlah per-state dihitung dengan memindai tabel.
+
+### Snapshot dan dump
+
+`process_snapshot()` menyalin seluruh record non-`NONE` dalam **satu**
+critical section, sehingga dump tidak mencampur field dari transisi berbeda.
+Formatting dan output dilakukan setelah interrupt dipulihkan — tidak ada
+penulisan serial di bawah `IF=0`.
+
+`dump_process()` mencetak agregat, jumlah per-state (`proc_active_now`,
+`proc_exiting_now`, `proc_dead_now`), dan hingga 4 baris detail
+(`proc_row_slot/pid/state/status/flags`). `exit_status` pada baris `ACTIVE`
+selalu 0; hanya `EXITING`/`DEAD` yang menampilkan status final. Snapshot
+tidak memuat pointer TCB, alokasi stack, atau context.
+
+### Invarian tambahan
+
+| Kode | Arti |
+|---:|---|
+| 29 | nilai `state` di luar enum |
+| 30 | PID tidak menempel pada slotnya (sekaligus menutup PID ganda, karena PID memuat indeks slot) |
+| 31 | flag kepemilikan tidak cocok dengan field resource |
+
+Kode 29 divalidasi lebih dulu, sebelum pemeriksaan hubungan task/process,
+supaya record dengan state rusak tidak lolos ke pemeriksaan lain. Kode 31
+baru dapat tercapai setelah N8.4.3 mengalokasikan resource; pada N8.4.2
+pemeriksaan I9/I10 sudah menangkap ketidakcocokan itu lebih dulu.
+
+### Batas
+
+`I11` (teardown hanya memakai snapshot) tidak dapat diverifikasi runtime
+karena snapshot adalah variabel stack: tidak ada struktur yang dapat
+diperiksa setelah `process_teardown()` kembali. Ia dijaga oleh kontrol
+negatif `test_negative_slot_lookup_would_hit_new_owner` (host) dan oleh
+`WOS_FAULT_PROC_BAD_TEARDOWN`.
+
+## N8.4.2 — Process Model & Metadata (CLOSED)
+
+| Sub-milestone | Commit | Isi |
+|---|---|---|
+| N8.4.2.1 | audit (tanpa commit) | kontrak process/task 1:1 dan desain tabel |
+| N8.4.2.2 | `ce871b9` | tabel statis, create/query/exit, reklamasi snapshot |
+| N8.4.2.3 | `9901be1` | semantik exit status dan state machine |
+| N8.4.2.4 | commit penutup | diagnostics, snapshot dump, invarian 29–31, matriks kontrol negatif |
+
+**Final state:** 28 suite host / 11 936 assertion / 0 gagal; full CI 101+ ok,
+exit 0. Boot QEMU: `proc_ok=1`, `proc_created=47`, `proc_dead=47`,
+`proc_released_before_exit=3`, `proc_teardown=47`,
+`proc_teardown_unsupported=0`, `proc_rejected_transition=0`,
+`task_invariants=0`.
+
+**Kontrol negatif:** 9 varian host (`NO_EXIT_HOOK`, `CLEAR_STATUS`,
+`CORRUPT_STATUS`, `STALE_PID`, `NO_RELEASE_STATE`, `BAD_STATE`, `DUP_PID`,
+`BAD_FLAGS`, `BAD_TEARDOWN`) + 1 varian QEMU (`NO_EXIT_HOOK`).
+
+**Ditunda ke milestone berikutnya:** address space dan PML4 cloning, CR3
+switching, pemisahan mapping user/kernel, user stack, kernel stack per
+process, TSS/GDT/IDT, ring 3, SYSRET, ELF loader, syscall pointer, cleanup
+IPC/sync otomatis, FPU/SSE, SMP, thread ganda, parent/child dan `waitpid`.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

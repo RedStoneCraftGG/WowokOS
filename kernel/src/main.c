@@ -2466,19 +2466,44 @@ static void task_demo_process(void)
     g_proc_ok = ok;
 }
 
+/* Baris detail yang dicetak. DEAD dipertahankan sampai slot dipakai ulang,
+ * jadi tabel bisa penuh; 4 baris sudah cukup untuk membuktikan PID/state/
+ * status tanpa membanjiri serial. Agregat per-state tetap lengkap. */
+#define PROC_DUMP_ROWS 4u
+static wos_process_slot_t g_proc_rows[PROC_DUMP_ROWS];
+
 static void dump_process(void)
 {
     wos_process_stats_t st;
     process_get_stats(&st);
 
+    /* Snapshot singkat di dalam critical section; format dan cetak setelah
+     * interrupt dipulihkan, sehingga tidak ada formatting di bawah IF=0. */
+    wos_process_counts_t cnt;
+    process_snapshot(g_proc_rows, PROC_DUMP_ROWS, &cnt);
+
     kputs("\n-- process --\n");
     kprintf_kv("proc_created", st.created);
     kprintf_kv("proc_exiting", st.exiting);
     kprintf_kv("proc_dead", st.dead);
+    kprintf_kv("proc_released_before_exit", st.released_before_exit);
     kprintf_kv("proc_teardown", st.teardown_records);
     kprintf_kv("proc_teardown_unsupported", st.teardown_unsupported);
     kprintf_kv("proc_rejected_query", st.rejected_query);
     kprintf_kv("proc_rejected_create", st.rejected_create);
+    kprintf_kv("proc_rejected_transition", st.rejected_transition);
+    kprintf_kv("proc_active_now", cnt.active);
+    kprintf_kv("proc_exiting_now", cnt.exiting);
+    kprintf_kv("proc_dead_now", cnt.dead);
+    kprintf_kv("proc_rows", cnt.rows);
+    for (uint32_t i = 0; i < cnt.rows; i++) {
+        kprintf_kv("proc_row_slot", g_proc_rows[i].slot);
+        kprintf_kv("proc_row_pid", g_proc_rows[i].pid);
+        kprintf_kv("proc_row_state", (uint64_t)g_proc_rows[i].state);
+        /* exit_status hanya final pada EXITING/DEAD; ACTIVE tercetak 0. */
+        kprintf_kv("proc_row_status", (uint64_t)g_proc_rows[i].exit_status);
+        kprintf_kv("proc_row_flags", g_proc_rows[i].flags);
+    }
     kprintf_kv("proc_ok", (uint64_t)g_proc_ok);
     kprintf_kv("proc_status", (uint64_t)g_proc_status_seen);
     kprintf_kv("proc_default_status", (uint64_t)g_proc_default_status);

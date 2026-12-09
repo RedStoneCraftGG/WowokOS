@@ -75,15 +75,55 @@ typedef struct {
     uint64_t kstack_va;
 } proc_teardown_t;
 
+/*
+ * Counter diagnostik (N8.4.2.4). Dua keluarga, mengikuti konvensi task.c:
+ *   - lifetime counter: uint64 biasa (created/exiting/dead/released_before_exit/
+ *     teardown_records) - tidak mungkin wrap dalam satu boot;
+ *   - counter penolakan: saturasi (rejected_*, teardown_unsupported) - pola
+ *     sat_inc() yang sama dengan counter diagnostik task.c, supaya tidak wrap.
+ *
+ * created - dead BUKAN jumlah ACTIVE: record DEAD dipertahankan sampai slot
+ * dipakai ulang, dan task yang dilepas sebelum exit tidak pernah melewati
+ * EXITING. Jumlah per-state dihitung dengan memindai tabel (process_snapshot),
+ * bukan diturunkan dari counter.
+ */
 typedef struct {
     uint64_t created;
-    uint64_t exiting;
-    uint64_t dead;
+    uint64_t exiting;              /* transisi ACTIVE -> EXITING */
+    uint64_t dead;                 /* transisi -> DEAD */
+    uint64_t released_before_exit; /* ACTIVE -> DEAD tanpa pernah task_exit */
     uint64_t teardown_records;
     uint64_t teardown_unsupported; /* resource non-zero padahal belum didukung */
     uint64_t rejected_query;
     uint64_t rejected_create;      /* slot masih ACTIVE/EXITING: pelanggaran I5 */
+    uint64_t rejected_transition;  /* transisi tidak sah (DEAD->EXITING, RUNNING->DEAD) */
 } wos_process_stats_t;
+
+/* Satu baris snapshot untuk dump. exit_status sudah difinalkan: 0 bila ACTIVE. */
+typedef struct {
+    uint32_t slot;
+    wos_task_id_t pid;
+    wos_process_state_t state;
+    int32_t exit_status;
+    uint32_t flags;
+    uint64_t aspace_pml4;
+    uint64_t kstack_va;
+} wos_process_slot_t;
+
+typedef struct {
+    uint32_t active;
+    uint32_t exiting;
+    uint32_t dead;
+    uint32_t rows; /* baris yang benar-benar ditulis ke out[] */
+} wos_process_counts_t;
+
+/*
+ * Snapshot seluruh record non-NONE dalam SATU critical section, supaya dump
+ * tidak mencampur field dari transisi berbeda dan tidak memegang IF=0 selama
+ * formatting serial. out boleh NULL (hanya menghitung).
+ */
+void process_snapshot(wos_process_slot_t *out, uint32_t cap,
+                      wos_process_counts_t *counts);
 
 /*
  * Membuat record process untuk task yang baru dibuat. Dipanggil dari

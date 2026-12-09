@@ -810,6 +810,166 @@ static void test_generation_increments(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+/* ----------------- N8.4.2.4: diagnostics dan snapshot ----------------- */
+
+static void test_counts_and_snapshot(void)
+{
+    env_reset();
+    wos_process_counts_t c;
+
+    process_snapshot(0, 0, &c); /* hanya menghitung */
+    CHECK_EQ(c.active, 0u);
+    CHECK_EQ(c.exiting, 0u);
+    CHECK_EQ(c.dead, 0u);
+    CHECK_EQ(c.rows, 0u);
+
+    wos_task_id_t a = task_create("c1", entry_noop, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t b = task_create("c2", entry_noop, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t d = task_create("c3", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0 && b != 0 && d != 0);
+
+    process_snapshot(0, 0, &c);
+    CHECK_EQ(c.active, 3u);
+    CHECK_EQ(c.exiting, 0u);
+    CHECK_EQ(c.dead, 0u);
+
+    /* Satu task keluar, satu dilepas tanpa eksekusi. */
+    CHECK_EQ(task_run_once(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_release(b), 1);
+
+    wos_process_slot_t rows[WOS_TASK_MAX];
+    process_snapshot(rows, WOS_TASK_MAX, &c);
+    CHECK_EQ(c.active, 1u);
+    CHECK_EQ(c.exiting, 1u);
+    CHECK_EQ(c.dead, 1u);
+    CHECK_EQ(c.rows, 3u);
+
+    /* Baris memuat PID dan state yang benar; ACTIVE melaporkan status 0. */
+    uint32_t seen_active = 0, seen_exiting = 0, seen_dead = 0;
+    for (uint32_t i = 0; i < c.rows; i++) {
+        const wos_process_t *pp = process_peek(rows[i].slot);
+        CHECK(pp != 0);
+        CHECK_EQ(rows[i].pid, pp->pid);
+        if (rows[i].state == WOS_PROC_ACTIVE) {
+            seen_active++;
+            CHECK_EQ(rows[i].exit_status, 0);
+        } else if (rows[i].state == WOS_PROC_EXITING) {
+            seen_exiting++;
+        } else if (rows[i].state == WOS_PROC_DEAD) {
+            seen_dead++;
+        }
+        CHECK_EQ(rows[i].flags, 0u);
+        CHECK_EQ(rows[i].aspace_pml4, 0);
+        CHECK_EQ(rows[i].kstack_va, 0);
+    }
+    CHECK_EQ(seen_active, 1u);
+    CHECK_EQ(seen_exiting, 1u);
+    CHECK_EQ(seen_dead, 1u);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_snapshot_cap(void)
+{
+    env_reset();
+    for (int i = 0; i < 4; i++)
+        CHECK(task_create("cap", entry_noop, 0, WOS_TASK_STACK_MIN) != 0);
+
+    wos_process_slot_t rows[2];
+    wos_process_counts_t c;
+    process_snapshot(rows, 2, &c);
+    CHECK_EQ(c.rows, 2u);      /* dibatasi cap */
+    CHECK_EQ(c.active, 4u);    /* hitungan tetap lengkap */
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_released_before_exit_counter(void)
+{
+    env_reset();
+    wos_process_stats_t st0, st1;
+
+    process_get_stats(&st0);
+
+    /* Jalur exit tidak boleh menambah released_before_exit. */
+    wos_task_id_t a = task_create("rb1", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0);
+    CHECK_EQ(task_run_once(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_reap(), 1);
+
+    process_get_stats(&st1);
+    CHECK_EQ(st1.released_before_exit, st0.released_before_exit);
+    CHECK_EQ(st1.exiting, st0.exiting + 1u);
+    CHECK_EQ(st1.dead, st0.dead + 1u);
+
+    /* Pelepasan READY menambah released_before_exit, bukan exiting. */
+    wos_task_id_t b = task_create("rb2", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(b != 0);
+    CHECK_EQ(task_release(b), 1);
+
+    process_get_stats(&st1);
+    CHECK_EQ(st1.released_before_exit, st0.released_before_exit + 1u);
+    CHECK_EQ(st1.exiting, st0.exiting + 1u); /* tidak bertambah lagi */
+    CHECK_EQ(st1.dead, st0.dead + 2u);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_rejected_transition_counter(void)
+{
+    env_reset();
+    wos_process_stats_t st0, st1;
+
+    wos_task_id_t id = task_create("rt", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+
+    process_get_stats(&st0);
+
+    /* Pelepasan process milik task RUNNING: ditolak dan dihitung. */
+    proc_teardown_t rec;
+    process_mark_dead_locked(slot, WOS_TASK_RUNNING, &rec);
+    process_get_stats(&st1);
+    CHECK_EQ(st1.rejected_transition, st0.rejected_transition + 1u);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_ACTIVE); /* tidak berubah */
+    CHECK_EQ(rec.aspace_pml4, 0);                             /* record tetap nol */
+
+    /* Hook exit pada process yang sudah DEAD: transisi tidak sah. */
+    CHECK_EQ(task_release(id), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+    process_get_stats(&st0);
+    process_mark_exiting_locked(slot);
+    process_get_stats(&st1);
+    CHECK_EQ(st1.rejected_transition, st0.rejected_transition + 1u);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_snapshot_masks_pending_status(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("sm", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(task_run_once(id), 1);
+    process_test_set_status(id, -12345); /* status tertunda, masih ACTIVE */
+
+    wos_process_slot_t rows[WOS_TASK_MAX];
+    wos_process_counts_t c;
+    process_snapshot(rows, WOS_TASK_MAX, &c);
+    CHECK_EQ(c.rows, 1u);
+    CHECK_EQ(rows[0].state, WOS_PROC_ACTIVE);
+    CHECK_EQ(rows[0].exit_status, 0); /* tidak dilaporkan sebagai final */
+
+    /* Setelah transisi resmi, snapshot memuat nilai final. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    process_snapshot(rows, WOS_TASK_MAX, &c);
+    CHECK_EQ(rows[0].state, WOS_PROC_EXITING);
+    CHECK_EQ(rows[0].exit_status, -12345);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
 /* ------------------------------- main -------------------------------- */
 
 int main(void)
@@ -841,6 +1001,11 @@ int main(void)
     test_release_without_execution_status_zero();
     test_lifecycle_stress();
     test_generation_increments();
+    test_counts_and_snapshot();
+    test_snapshot_cap();
+    test_released_before_exit_counter();
+    test_rejected_transition_counter();
+    test_snapshot_masks_pending_status();
 
     printf("%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

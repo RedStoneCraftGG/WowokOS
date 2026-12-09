@@ -2809,10 +2809,10 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_process.exe` | **616** |
+| `test_process.exe` | **689** |
 | `test_syscall.exe` | 272 |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **28 suite / 11863 assertion, 0 gagal** |
+| **Total** | **28 suite / 11936 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3140,6 +3140,52 @@ Host membuktikan kebijakan status, transisi, dan invarian memakai simulasi
 `task_test_mark_terminated` (bukan `task_switch.S`). QEMU membuktikan jalur
 `task_exit()` yang sesungguhnya untuk ketiga kelas keluar: `process_exit(42)`,
 `task_exit()` langsung (status 0), dan pelepasan READY (status 0).
+
+## N8.4.2.4 — Diagnostics & penutupan (CLOSED)
+
+### Cakupan host tambahan (616 -> 689 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Hitung per-state | snapshot: 3 ACTIVE, lalu 1 ACTIVE + 1 EXITING + 1 DEAD |
+| Cap snapshot | `cap=2` membatasi baris, hitungan tetap lengkap |
+| `released_before_exit` | jalur exit tidak menambah; pelepasan READY menambah |
+| `rejected_transition` | `RUNNING -> DEAD` dan `DEAD -> EXITING` ditolak dan dihitung |
+| Masking status di snapshot | status tertunda pada ACTIVE tercetak 0, EXITING memuat nilai asli |
+| Isi baris | PID cocok dengan record, flags/aspace/kstack 0 |
+
+### Matriks kontrol negatif
+
+| Varian | Cacat | Tanda kegagalan |
+|---|---|---|
+| `NO_EXIT_HOOK` | `ACTIVE -> EXITING` dilewati | `task_check_invariants() == 0` |
+| `CLEAR_STATUS` | status dihapus saat DEAD | `pi.exit_status == vals[i]` |
+| `CORRUPT_STATUS` | status dirusak saat disimpan | `0x5a5a5a70` |
+| `STALE_PID` | PID/generation tidak dicocokkan | `process_get_info(stale, &pi) == 0` |
+| `NO_RELEASE_STATE` | transisi pelepasan dilewati | `WOS_PROC_DEAD` |
+| `BAD_STATE` | state di luar enum | `0x1d` (invarian 29) |
+| `DUP_PID` | PID tidak menempel pada slot | `0x1e` (invarian 30) |
+| `BAD_FLAGS` | flag kepemilikan tanpa resource | `0x1c` (invarian 28 / I10) |
+| `BAD_TEARDOWN` | snapshot mengaku punya resource | `st.teardown_unsupported == 0` |
+| `NO_EXIT_HOOK` (QEMU) | hook hilang di kernel | `proc_ok=0`, `proc_exiting=0` |
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `proc_ok=1`, `proc_active_now=0`, `proc_exiting_now=0`, `proc_dead_now>=1` |
+| Counter | `proc_created=47`, `proc_dead=47`, `proc_released_before_exit=3`, `proc_teardown=47` |
+| Penolakan | `proc_rejected_query=1`, `proc_rejected_create=0`, `proc_rejected_transition=0` |
+| Dump | `proc_rows=4`, baris berisi `proc_row_state=3` (DEAD) dengan PID dan status |
+| Invarian | `task_invariants=0`, `pf_ok=1`, `sys_ok=1` |
+
+### Pemisahan bukti
+
+Host membuktikan counter, snapshot, dan invarian memakai simulasi
+`task_test_mark_terminated`. QEMU membuktikan counter dan dump pada jalur
+`task_exit()` yang sesungguhnya. `I11` (teardown hanya dari snapshot) tidak
+dapat diperiksa runtime karena snapshot adalah variabel stack; ia dijaga
+oleh kontrol negatif, bukan oleh assertion runtime.
 
 ## Temuan yang ditunda (status N7.7.6)
 

@@ -14,6 +14,7 @@
  *     membaca snapshot proc_teardown_t.
  */
 #include "wos/process.h"
+#include "wos/string.h"
 
 #ifdef WOS_HOST_TEST
 extern uint64_t task_test_irq_save(void);
@@ -38,6 +39,12 @@ static uint32_t slot_of(wos_task_id_t id)
     return (uint32_t)(id & 0xFFu);
 }
 
+/* Counter penolakan tidak boleh wrap; pola sama dengan sat_inc() di task.c. */
+static uint64_t proc_sat_inc(uint64_t v)
+{
+    return (v == 0xFFFFFFFFFFFFFFFFull) ? v : v + 1u;
+}
+
 /* --- pembuatan --- */
 
 int process_create(wos_task_id_t id)
@@ -55,7 +62,7 @@ int process_create(wos_task_id_t id)
      * Ditolak di sini supaya record yang masih hidup tidak tertimpa diam-diam.
      */
     if (p->state == WOS_PROC_ACTIVE || p->state == WOS_PROC_EXITING) {
-        g_pst.rejected_create++;
+        g_pst.rejected_create = proc_sat_inc(g_pst.rejected_create);
         PROC_RESTORE(flags);
         return 0;
     }
@@ -65,6 +72,10 @@ int process_create(wos_task_id_t id)
     p->flags = 0;
     p->aspace_pml4 = 0;
     p->kstack_va = 0;
+#ifdef WOS_FAULT_PROC_BAD_FLAGS
+    /* Kontrol negatif N8.4.2.4: flag kepemilikan tanpa resource. */
+    p->flags = WOS_PROC_FLAG_AS_OWNED;
+#endif
     g_pst.created++;
     PROC_RESTORE(flags);
     return 1;
@@ -79,7 +90,7 @@ int process_get_info(wos_task_id_t pid, wos_process_info_t *out)
 
     uint32_t slot = slot_of(pid);
     if (pid == 0 || slot >= (uint32_t)WOS_TASK_MAX) {
-        g_pst.rejected_query++;
+        g_pst.rejected_query = proc_sat_inc(g_pst.rejected_query);
         return 0;
     }
 
@@ -90,13 +101,13 @@ int process_get_info(wos_task_id_t pid, wos_process_info_t *out)
     /* Kontrol negatif N8.4.2.3: hanya indeks slot yang diperiksa, PID penuh
      * dan generation diabaikan - handle basi akan diterima. */
     if (p->state == WOS_PROC_NONE) {
-        g_pst.rejected_query++;
+        g_pst.rejected_query = proc_sat_inc(g_pst.rejected_query);
         PROC_RESTORE(flags);
         return 0;
     }
 #else
     if (p->state == WOS_PROC_NONE || p->pid != pid) {
-        g_pst.rejected_query++;
+        g_pst.rejected_query = proc_sat_inc(g_pst.rejected_query);
         PROC_RESTORE(flags);
         return 0;
     }
@@ -109,13 +120,17 @@ int process_get_info(wos_task_id_t pid, wos_process_info_t *out)
     if (p->state != WOS_PROC_DEAD) {
         wos_task_info_t ti;
         if (!task_get_info(pid, &ti) || ti.id != pid) {
-            g_pst.rejected_query++;
+            g_pst.rejected_query = proc_sat_inc(g_pst.rejected_query);
             PROC_RESTORE(flags);
             return 0;
         }
     }
 #endif
 
+    /* Nolkan lebih dulu: struct punya padding antara flags dan aspace_pml4,
+     * dan snapshot harus deterministik (tanpa byte padding yang tidak
+     * diinisialisasi). Pola sama dengan task_get_info(). */
+    memset(out, 0, sizeof(*out));
     out->pid = p->pid;
     out->state = p->state;
     /*
@@ -185,8 +200,14 @@ void process_mark_exiting_locked(uint32_t slot)
     if (slot >= (uint32_t)WOS_TASK_MAX)
         return;
     wos_process_t *p = &g_proc[slot];
-    if (p->state != WOS_PROC_ACTIVE)
-        return; /* tanpa process: tidak ada yang perlu diubah */
+    if (p->state != WOS_PROC_ACTIVE) {
+        /* NONE: tidak ada process. DEAD/EXITING: transisi tidak sah - process
+         * sudah melewati titik ini, jadi ini pelanggaran kontrak, bukan no-op
+         * yang wajar. Dihitung supaya tidak hilang diam-diam. */
+        if (p->state == WOS_PROC_DEAD || p->state == WOS_PROC_EXITING)
+            g_pst.rejected_transition = proc_sat_inc(g_pst.rejected_transition);
+        return;
+    }
     p->state = WOS_PROC_EXITING;
     g_pst.exiting++;
 }
@@ -221,8 +242,16 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
 
     /* Defensif: pemanggil sudah menolak RUNNING, tetapi helper tidak boleh
      * melepas process milik task yang masih berjalan. */
-    if (task_state == WOS_TASK_RUNNING)
+    if (task_state == WOS_TASK_RUNNING) {
+        g_pst.rejected_transition = proc_sat_inc(g_pst.rejected_transition);
         return;
+    }
+
+    /* ACTIVE -> DEAD berarti task dilepas tanpa pernah menjalani task_exit
+     * (READY/BLOCKED). Dicatat terpisah: ini bukan exit, jadi status tetap 0
+     * dan tidak boleh dihitung sebagai process yang "keluar". */
+    if (p->state == WOS_PROC_ACTIVE)
+        g_pst.released_before_exit++;
 
     /* Pindahkan kepemilikan ke record, lalu kosongkan di tabel. Pada titik
      * ini resource tidak lagi dimiliki process, sehingga slot boleh dipakai
@@ -235,12 +264,26 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
     p->flags = 0;
     p->aspace_pml4 = 0;
     p->kstack_va = 0;
+#ifdef WOS_FAULT_PROC_BAD_TEARDOWN
+    /* Kontrol negatif N8.4.2.4: snapshot mengaku memiliki resource yang
+     * tidak didukung teardown, sehingga hitungan unsupported harus naik. */
+    rec->aspace_pml4 = 0x1000ull;
+    rec->flags = WOS_PROC_FLAG_AS_OWNED;
+#endif
 #ifdef WOS_FAULT_PROC_CLEAR_STATUS
     /* Kontrol negatif N8.4.2.3: status akhir dihapus saat transisi DEAD. */
     p->exit_status = 0;
 #endif
     p->state = WOS_PROC_DEAD;
     g_pst.dead++;
+#ifdef WOS_FAULT_PROC_BAD_STATE
+    /* Kontrol negatif N8.4.2.4: nilai state di luar enum. */
+    p->state = (wos_process_state_t)99;
+#endif
+#ifdef WOS_FAULT_PROC_DUP_PID
+    /* Kontrol negatif N8.4.2.4: PID tidak lagi menempel pada slotnya. */
+    p->pid = p->pid ^ 1u;
+#endif
 }
 
 /* --- teardown di luar critical section --- */
@@ -264,7 +307,7 @@ void process_teardown(const proc_teardown_t *rec)
      */
     if (rec->aspace_pml4 != 0 || rec->kstack_va != 0 ||
         (rec->flags & (WOS_PROC_FLAG_AS_OWNED | WOS_PROC_FLAG_KSTACK_OWNED)) != 0) {
-        g_pst.teardown_unsupported++;
+        g_pst.teardown_unsupported = proc_sat_inc(g_pst.teardown_unsupported);
     }
 }
 
@@ -275,6 +318,41 @@ const wos_process_t *process_peek(uint32_t slot)
     if (slot >= (uint32_t)WOS_TASK_MAX)
         return 0;
     return &g_proc[slot];
+}
+
+void process_snapshot(wos_process_slot_t *out, uint32_t cap,
+                      wos_process_counts_t *counts)
+{
+    wos_process_counts_t c = {0, 0, 0, 0};
+    uint64_t flags = PROC_SAVE();
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++) {
+        const wos_process_t *p = &g_proc[i];
+        if (p->state == WOS_PROC_NONE)
+            continue;
+        if (p->state == WOS_PROC_ACTIVE)
+            c.active++;
+        else if (p->state == WOS_PROC_EXITING)
+            c.exiting++;
+        else if (p->state == WOS_PROC_DEAD)
+            c.dead++;
+
+        if (out != 0 && c.rows < cap) {
+            wos_process_slot_t *r = &out[c.rows];
+            memset(r, 0, sizeof(*r));
+            r->slot = i;
+            r->pid = p->pid;
+            r->state = p->state;
+            /* Status hanya final pada EXITING/DEAD; ACTIVE selalu 0. */
+            r->exit_status = (p->state == WOS_PROC_ACTIVE) ? 0 : p->exit_status;
+            r->flags = p->flags;
+            r->aspace_pml4 = p->aspace_pml4;
+            r->kstack_va = p->kstack_va;
+            c.rows++;
+        }
+    }
+    PROC_RESTORE(flags);
+    if (counts != 0)
+        *counts = c;
 }
 
 void process_get_stats(wos_process_stats_t *out)
