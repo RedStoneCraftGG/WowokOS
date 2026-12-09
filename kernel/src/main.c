@@ -2384,6 +2384,8 @@ static void task_demo_preempt(void)
 
 static volatile int g_proc_ok;
 static volatile int32_t g_proc_status_seen;
+static volatile int32_t g_proc_default_status;
+static volatile int32_t g_proc_release_status;
 
 static void proc_demo_entry(void *ctx)
 {
@@ -2391,16 +2393,26 @@ static void proc_demo_entry(void *ctx)
     process_exit(42); /* noreturn: simpan status lalu task_exit() */
 }
 
+/* Entry yang kembali normal: trampoline memanggil task_exit() tanpa
+ * process_exit(), sehingga status harus default 0. */
+static void proc_demo_entry_default(void *ctx)
+{
+    (void)ctx;
+}
+
 /*
- * Membuktikan di QEMU: process lahir bersama task, exit task membuat process
- * EXITING (bukan langsung DEAD), reap membuatnya DEAD dengan PID dan exit
- * status tetap terbaca, dan slot yang dipakai ulang menghasilkan PID baru
- * sehingga PID lama ditolak.
+ * Membuktikan di QEMU tiga jalur keluar yang berbeda:
+ *   1. process_exit(42)  -> EXITING 42 -> DEAD 42
+ *   2. release saat READY -> DEAD 0 (tanpa pernah menjalani task_exit)
+ *   3. task_exit() langsung -> EXITING 0 -> DEAD 0
+ * Ditambah: slot dipakai ulang menghasilkan PID baru sehingga PID lama basi.
  */
 static void task_demo_process(void)
 {
     int ok = 1;
     g_proc_status_seen = -1;
+    g_proc_default_status = -1;
+    g_proc_release_status = -1;
 
     wos_task_id_t a = task_create("proc-a", proc_demo_entry, 0,
                                   WOS_TASK_STACK_DEFAULT);
@@ -2426,16 +2438,29 @@ static void task_demo_process(void)
     ok = ok && process_get_info(a, &pi) == 1 && pi.state == WOS_PROC_DEAD &&
          pi.pid == a && pi.exit_status == 42;
 
-    /* Slot dipakai ulang: PID lama harus basi. */
+    /* Slot dipakai ulang: PID lama harus basi. Pelepasan saat READY tidak
+     * pernah menjalani task_exit(), jadi status tetap 0. */
     wos_task_id_t b = task_create("proc-b", proc_demo_entry, 0,
                                   WOS_TASK_STACK_DEFAULT);
     ok = ok && b != 0 && b != a;
     ok = ok && process_get_info(a, &pi) == 0;
     ok = ok && process_get_info(b, &pi) == 1 && pi.state == WOS_PROC_ACTIVE;
-
-    /* Pelepasan task READY dari bootstrap: tanpa API khusus bootstrap. */
     ok = ok && task_release(b) == 1;
-    ok = ok && process_get_info(b, &pi) == 1 && pi.state == WOS_PROC_DEAD;
+    ok = ok && process_get_info(b, &pi) == 1 && pi.state == WOS_PROC_DEAD &&
+         pi.exit_status == 0;
+    g_proc_release_status = pi.exit_status;
+
+    /* Jalur task_exit() langsung: status default 0, hook tetap berjalan. */
+    wos_task_id_t d = task_create("proc-d", proc_demo_entry_default, 0,
+                                  WOS_TASK_STACK_DEFAULT);
+    ok = ok && d != 0;
+    ok = ok && task_run_once(d) == 1;
+    ok = ok && process_get_info(d, &pi) == 1 && pi.state == WOS_PROC_EXITING &&
+         pi.exit_status == 0;
+    g_proc_default_status = pi.exit_status;
+    ok = ok && task_reap() == 1;
+    ok = ok && process_get_info(d, &pi) == 1 && pi.state == WOS_PROC_DEAD &&
+         pi.exit_status == 0;
 
     ok = ok && task_check_invariants() == 0;
     g_proc_ok = ok;
@@ -2453,8 +2478,11 @@ static void dump_process(void)
     kprintf_kv("proc_teardown", st.teardown_records);
     kprintf_kv("proc_teardown_unsupported", st.teardown_unsupported);
     kprintf_kv("proc_rejected_query", st.rejected_query);
+    kprintf_kv("proc_rejected_create", st.rejected_create);
     kprintf_kv("proc_ok", (uint64_t)g_proc_ok);
     kprintf_kv("proc_status", (uint64_t)g_proc_status_seen);
+    kprintf_kv("proc_default_status", (uint64_t)g_proc_default_status);
+    kprintf_kv("proc_release_status", (uint64_t)g_proc_release_status);
 }
 
 /* --- N8.3.2: bukti runtime system call --------------------------------- */

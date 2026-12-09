@@ -661,7 +661,48 @@ n_pt=$(sed -n 's/^  proc_teardown = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
 [ "$n_pt" -eq "$n_pc" ] || fail "teardown ($n_pt) != dibuat ($n_pc)"
 n_rq=$(sed -n 's/^  proc_rejected_query = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
 [ -n "$n_rq" ] && [ "$n_rq" -ge 1 ] || fail "PID basi tidak pernah ditolak"
+grep -q "proc_default_status = 0" "$NORM" || fail "task_exit() langsung tidak memakai status default 0"
+grep -q "proc_release_status = 0" "$NORM" || fail "pelepasan READY tidak memakai status 0"
+grep -q "proc_rejected_create = 0" "$NORM" || fail "process_create menolak slot yang seharusnya sah"
 ok "process: $n_pc dibuat, $n_pd DEAD, $n_pt teardown, status 42, PID basi ditolak"
+
+# ---------------------------------------------------------------- #
+# N8.4.2.3: kontrol negatif host. Tiap varian menyuntik satu cacat dan
+# harus GAGAL pada assertion yang menjadi tanggung jawabnya.
+step "process: kontrol negatif status dan state (fault injection)"
+for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE; do
+    case "$pf" in
+        NO_EXIT_HOOK)     sig="task_check_invariants() == 0" ;;
+        CLEAR_STATUS)     sig="pi.exit_status == vals[i]" ;;
+        CORRUPT_STATUS)   sig="0x5a5a5a70" ;;
+        STALE_PID)        sig="process_get_info(stale, &pi) == 0" ;;
+        NO_RELEASE_STATE) sig="WOS_PROC_DEAD" ;;
+        *)                sig="" ;;
+    esac
+    PLOG="$CI/proc-fault-$pf.log"
+    if "$ROOT/build/test_process_fault_$pf.exe" > "$PLOG" 2>&1; then
+        fail "process-fault $pf: test LULUS padahal cacat disuntikkan"
+    fi
+    grep -q "FAIL" "$PLOG" || fail "process-fault $pf: tidak ada assertion yang gagal"
+    grep -qF "$sig" "$PLOG" || fail "process-fault $pf: gagal karena alasan yang salah"
+done
+ok "process-fault: 5 varian gagal pada assertion yang tepat (sensitif)"
+
+# ---------------------------------------------------------------- #
+# N8.4.2.3: hook exit atomik dilewati -> process tidak pernah EXITING.
+step "process: hook exit dilewati (fault injection QEMU)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_PROC_NO_EXIT_HOOK" bash "$ROOT/build.sh" \
+    > "$CI/build-procnoeh.log" 2>&1 \
+    || { tail -20 "$CI/build-procnoeh.log"; fail "build proc-no-exit-hook gagal"; }
+PEHLOG="$CI/serial-procnoeh.log"
+PEHNORM="$CI/serial-procnoeh.norm"
+boot "$PEHLOG"
+pehrc=$?
+sed 's/\r$//' "$PEHLOG" > "$PEHNORM"
+[ "$pehrc" -eq 33 ] || fail "proc-no-exit-hook: exit $pehrc, bukan 33"
+grep -q "proc_ok = 0" "$PEHNORM" || fail "proc-no-exit-hook: demo tidak mendeteksi hook yang hilang"
+grep -q "proc_exiting = 0" "$PEHNORM" || fail "proc-no-exit-hook: transisi EXITING masih terjadi"
+ok "proc-no-exit-hook: transisi hilang terdeteksi (proc_ok=0, proc_exiting=0)"
 
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"

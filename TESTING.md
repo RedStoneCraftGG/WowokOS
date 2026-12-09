@@ -2809,10 +2809,10 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_process.exe` | **271** |
+| `test_process.exe` | **616** |
 | `test_syscall.exe` | 272 |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **28 suite / 11518 assertion, 0 gagal** |
+| **Total** | **28 suite / 11863 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3096,6 +3096,50 @@ dibuktikan di sana.
 Tidak ada address space, kernel stack, cleanup IPC/sync otomatis, syscall
 baru, atau perubahan ABI. `proc_teardown_unsupported` di-assert 0 karena
 resource tersebut memang belum dialokasikan.
+
+## N8.4.2.3 — Exit status & state machine (CLOSED)
+
+### Cakupan host tambahan (271 -> 616 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Nilai status | `0`, `1`, `-1`, `INT32_MIN`, `INT32_MAX` persis di EXITING dan DEAD |
+| Status ACTIVE | nilai tertunda ditulis langsung ke record -> query melaporkan 0 |
+| Transisi | NONE->ACTIVE, ACTIVE->EXITING, EXITING->DEAD, READY->DEAD, BLOCKED->DEAD |
+| Pelepasan ganda | `task_release` kedua ditolak, record DEAD identik |
+| Pelepasan tanpa eksekusi | status 0, tidak berpura-pura `task_exit` |
+| Stress | 20 siklus create/exit/reap dengan status -10..9, tanpa record hidup tersisa |
+| Generation | slot dipakai ulang 5x, generation naik monoton, PID lama basi |
+
+### Kontrol negatif (host, build terpisah)
+
+| Varian | Cacat yang disuntikkan | Assertion yang gagal |
+|---|---|---|
+| `WOS_FAULT_PROC_NO_EXIT_HOOK` | `ACTIVE -> EXITING` dilewati | `task_check_invariants() == 0` (I4) |
+| `WOS_FAULT_PROC_CLEAR_STATUS` | status dihapus saat transisi DEAD | `pi.exit_status == vals[i]` |
+| `WOS_FAULT_PROC_CORRUPT_STATUS` | status dirusak saat disimpan | nilai `0x5a5a5a70` muncul |
+| `WOS_FAULT_PROC_STALE_PID` | PID/generation tidak dicocokkan | `process_get_info(stale, &pi) == 0` |
+| `WOS_FAULT_PROC_NO_RELEASE_STATE` | transisi pelepasan dilewati | `WOS_PROC_DEAD` (I5) |
+
+Setiap varian dibangun terpisah dan CI memeriksa bahwa kegagalannya berasal
+dari assertion yang memang menjadi tanggung jawabnya.
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `proc_ok=1`, `proc_status=42`, `proc_default_status=0`, `proc_release_status=0` |
+| Reklamasi | `proc_created=47`, `proc_dead=47`, `proc_teardown=47`, `proc_teardown_unsupported=0` |
+| Pembuatan | `proc_rejected_create=0` |
+| Invarian | `task_invariants=0`, `pf_ok=1`, `sys_ok=1` |
+| `WOS_FAULT_PROC_NO_EXIT_HOOK` | exit 33, `proc_ok=0`, `proc_exiting=0` |
+
+### Pemisahan bukti
+
+Host membuktikan kebijakan status, transisi, dan invarian memakai simulasi
+`task_test_mark_terminated` (bukan `task_switch.S`). QEMU membuktikan jalur
+`task_exit()` yang sesungguhnya untuk ketiga kelas keluar: `process_exit(42)`,
+`task_exit()` langsung (status 0), dan pelepasan READY (status 0).
 
 ## Temuan yang ditunda (status N7.7.6)
 

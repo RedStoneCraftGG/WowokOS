@@ -3263,6 +3263,57 @@ hilang. Tidak mengekspos pointer TCB, alokasi stack, atau context.
   (`proc_teardown_unsupported` harus 0).
 - Tidak ada syscall baru; ABI syscall tidak berubah.
 
+## N8.4.2.3 — Exit status dan state machine process
+
+### Semantik exit status
+
+`exit_status` adalah `int32_t` dan disimpan apa adanya: `0`, positif,
+negatif, `INT32_MIN`, dan `INT32_MAX` dipertahankan persis. Tidak ada
+konversi signed/unsigned, dan nilai negatif **bukan** errno syscall.
+
+| Jalur keluar | Status |
+|---|---|
+| `process_exit(v)` | `v`, persis |
+| `task_exit()` langsung (entry kembali normal) | 0 |
+| `task_release()` saat READY/BLOCKED | 0 (task tidak pernah menjalankan `task_exit`) |
+
+### Status hanya final pada EXITING dan DEAD
+
+`process_exit()` menyimpan status sebelum `task_exit()` berjalan, sehingga
+selama state masih `ACTIVE` record dapat berisi nilai yang belum resmi.
+`process_get_info()` karena itu melaporkan `0` untuk state `ACTIVE` dan nilai
+apa adanya untuk `EXITING`/`DEAD`. Tanpa aturan ini, pemanggil yang melihat
+`ACTIVE` dengan status 42 akan menyimpulkan task sudah keluar padahal masih
+hidup.
+
+Tidak ada field tambahan: nilai tertunda dan nilai final memakai field yang
+sama, dibedakan oleh `state`.
+
+### Transisi
+
+```
+NONE --create--> ACTIVE --exit--> EXITING --release/reap--> DEAD --create--> ACTIVE
+                   |                                            ^
+                   +---------- release (READY/BLOCKED) ----------+
+```
+
+- `process_create()` hanya menerima `NONE`/`DEAD`; slot yang masih
+  `ACTIVE`/`EXITING` ditolak dan dihitung di `proc_rejected_create`
+  (pelanggaran I5, tidak boleh terjadi).
+- `task_exit()` melakukan `ACTIVE → EXITING` di region `IF=0` yang sama
+  dengan `RUNNING → TERMINATED`.
+- `task_release()` dan `task_reap()` melakukan `ACTIVE|EXITING → DEAD`.
+- `process_mark_dead_locked()` bersifat idempoten terhadap `DEAD`, sehingga
+  pelepasan ganda tidak mengubah record.
+- State tidak pernah mundur.
+
+### DEAD
+
+PID dan `exit_status` dipertahankan; `process_get_info()` tetap menerima
+record `DEAD` dan **tidak** menyentuh TCB yang sudah `UNUSED`. Record hanya
+ditimpa ketika `task_create()` memilih slot itu dengan generation baru;
+setelah itu PID lama ditolak.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

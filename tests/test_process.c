@@ -638,6 +638,178 @@ static void test_negative_missing_hook_detected(void)
     CHECK_EQ(task_check_invariants(), 0);
 }
 
+/* ------------------- N8.4.2.3: status dan state --------------------- */
+
+static int32_t exit_and_read(wos_task_id_t id, int32_t status, wos_process_state_t want)
+{
+    CHECK_EQ(task_run_once(id), 1);
+    process_exit(status);
+    task_test_end_run();
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)want);
+    return pi.exit_status;
+}
+
+static void test_exit_status_values(void)
+{
+    static const int32_t vals[] = {0, 1, -1, INT32_MIN, INT32_MAX};
+    for (uint32_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        env_reset();
+        wos_task_id_t id = task_create("sv", entry_noop, 0, WOS_TASK_STACK_MIN);
+        CHECK(id != 0);
+
+        /* EXITING: nilai final persis, tanpa konversi. */
+        CHECK_EQ(exit_and_read(id, vals[i], WOS_PROC_EXITING), vals[i]);
+
+        /* DEAD: nilai yang sama dipertahankan setelah TCB di-memset. */
+        CHECK_EQ(task_reap(), 1);
+        wos_process_info_t pi;
+        CHECK_EQ(process_get_info(id, &pi), 1);
+        CHECK_EQ((int)pi.state, (int)WOS_PROC_DEAD);
+        CHECK_EQ(pi.exit_status, vals[i]);
+        CHECK_EQ(task_check_invariants(), 0);
+    }
+}
+
+static void test_active_status_not_final(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("af", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+
+    /* Jalankan dulu agar slot keluar dari ready queue; RUNNING tetap ACTIVE. */
+    CHECK_EQ(task_run_once(id), 1);
+
+    /* Nilai "tertunda" ditulis langsung ke record selagi state ACTIVE,
+     * meniru jendela antara process_exit() dan task_exit(). */
+    process_test_set_status(id, 77);
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_ACTIVE);
+    CHECK_EQ(pi.exit_status, 0); /* BELUM final: tidak dilaporkan */
+
+    /* Setelah transisi resmi, nilai yang sama menjadi final. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_EXITING);
+    CHECK_EQ(pi.exit_status, 77);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_EXITING);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_state_transitions(void)
+{
+    env_reset();
+    CHECK_EQ((int)proc_state_of(0), (int)WOS_PROC_NONE);
+
+    wos_task_id_t id = task_create("st", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_ACTIVE); /* NONE -> ACTIVE */
+
+    CHECK_EQ(task_run_once(id), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_ACTIVE); /* RUNNING tetap ACTIVE */
+    task_test_end_run();
+
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_EXITING); /* ACTIVE -> EXITING */
+
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD); /* EXITING -> DEAD */
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_duplicate_release(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("dr", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+
+    CHECK_EQ(task_release(id), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+
+    wos_process_info_t before;
+    CHECK_EQ(process_get_info(id, &before), 1);
+
+    /* Pelepasan kedua: task sudah UNUSED -> ditolak, DEAD tidak berubah. */
+    CHECK_EQ(task_release(id), 0);
+    wos_process_info_t after;
+    CHECK_EQ(process_get_info(id, &after), 1);
+    CHECK_EQ((int)after.state, (int)WOS_PROC_DEAD);
+    CHECK_EQ(memcmp(&before, &after, sizeof(before)), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_release_without_execution_status_zero(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("rx", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(task_release(id), 1);
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_DEAD);
+    CHECK_EQ(pi.exit_status, 0); /* tidak berpura-pura menjalani task_exit() */
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_lifecycle_stress(void)
+{
+    env_reset();
+    for (int i = 0; i < 20; i++) {
+        int32_t want = (int32_t)(i - 10); /* -10..9, termasuk 0 */
+        wos_task_id_t id = task_create("ls", entry_noop, 0, WOS_TASK_STACK_MIN);
+        CHECK(id != 0);
+        CHECK_EQ(exit_and_read(id, want, WOS_PROC_EXITING), want);
+        CHECK_EQ(task_reap(), 1);
+
+        wos_process_info_t pi;
+        CHECK_EQ(process_get_info(id, &pi), 1);
+        CHECK_EQ((int)pi.state, (int)WOS_PROC_DEAD);
+        CHECK_EQ(pi.exit_status, want);
+        CHECK_EQ(task_check_invariants(), 0);
+    }
+
+    /* Tidak ada record ACTIVE/EXITING yang tersisa (slot yang tak pernah
+     * dipakai tetap NONE, jadi yang diperiksa adalah "tidak ada yang hidup"). */
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++) {
+        wos_process_state_t ps = proc_state_of(i);
+        CHECK(ps != WOS_PROC_ACTIVE && ps != WOS_PROC_EXITING);
+    }
+
+    wos_process_stats_t st;
+    process_get_stats(&st);
+    CHECK_EQ(st.created, 20);
+    CHECK_EQ(st.dead, 20);
+    CHECK_EQ(st.teardown_unsupported, 0);
+}
+
+static void test_generation_increments(void)
+{
+    env_reset();
+    wos_task_id_t prev = 0;
+    for (int i = 0; i < 5; i++) {
+        wos_task_id_t id = task_create("gen", entry_noop, 0, WOS_TASK_STACK_MIN);
+        CHECK(id != 0);
+        CHECK_EQ(slot_of(id), 0u); /* slot terendah selalu dipakai ulang */
+        if (prev != 0) {
+            CHECK((id >> 8) > (prev >> 8)); /* generation naik monoton */
+            wos_process_info_t pi;
+            CHECK_EQ(process_get_info(prev, &pi), 0); /* PID lama basi */
+        }
+        CHECK_EQ(task_release(id), 1);
+        prev = id;
+    }
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
 /* ------------------------------- main -------------------------------- */
 
 int main(void)
@@ -662,6 +834,13 @@ int main(void)
     test_negative_double_teardown();
     test_negative_stale_pid();
     test_negative_missing_hook_detected();
+    test_exit_status_values();
+    test_active_status_not_final();
+    test_state_transitions();
+    test_duplicate_release();
+    test_release_without_execution_status_zero();
+    test_lifecycle_stress();
+    test_generation_increments();
 
     printf("%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

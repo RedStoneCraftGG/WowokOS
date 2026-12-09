@@ -268,6 +268,20 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_process.exe"
 
+    # N8.4.2.3: varian kontrol negatif. Build ini SENGAJA gagal pada
+    # assertion tertentu; CI memeriksa tanda kegagalan yang spesifik.
+    for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE; do
+        "${HOSTCC[@]}" -DWOS_HOST_TEST -DWOS_FAULT_PROC_$pf \
+              -o "$BUILD/test_process_fault_$pf.exe" \
+              "$ROOT/tests/test_process.c" \
+              "$ROOT/kernel/src/process.c" \
+              "$ROOT/kernel/src/sync.c" \
+              "$ROOT/kernel/src/task.c" \
+              "$ROOT/kernel/src/kwork.c" \
+            || { echo "   ld  test_process_fault_$pf.exe GAGAL"; exit 1; }
+    done
+    echo "   ld  test_process_fault_*.exe (5 varian)"
+
     echo "== unit test host (wait queue) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \
           "$ROOT/tests/test_waitq.c" \

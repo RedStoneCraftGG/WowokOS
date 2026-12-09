@@ -48,6 +48,17 @@ int process_create(wos_task_id_t id)
 
     uint64_t flags = PROC_SAVE();
     wos_process_t *p = &g_proc[slot];
+    /*
+     * N8.4.2.3: transisi yang sah hanyalah NONE/DEAD -> ACTIVE. Slot dipilih
+     * task_create() hanya ketika TCB-nya UNUSED, yang menurut I5 berarti
+     * process NONE atau DEAD; keadaan lain menandakan pelanggaran kontrak.
+     * Ditolak di sini supaya record yang masih hidup tidak tertimpa diam-diam.
+     */
+    if (p->state == WOS_PROC_ACTIVE || p->state == WOS_PROC_EXITING) {
+        g_pst.rejected_create++;
+        PROC_RESTORE(flags);
+        return 0;
+    }
     p->pid = id;
     p->state = WOS_PROC_ACTIVE;
     p->exit_status = 0;
@@ -75,6 +86,15 @@ int process_get_info(wos_task_id_t pid, wos_process_info_t *out)
     uint64_t flags = PROC_SAVE();
     const wos_process_t *p = &g_proc[slot];
 
+#ifdef WOS_FAULT_PROC_STALE_PID
+    /* Kontrol negatif N8.4.2.3: hanya indeks slot yang diperiksa, PID penuh
+     * dan generation diabaikan - handle basi akan diterima. */
+    if (p->state == WOS_PROC_NONE) {
+        g_pst.rejected_query++;
+        PROC_RESTORE(flags);
+        return 0;
+    }
+#else
     if (p->state == WOS_PROC_NONE || p->pid != pid) {
         g_pst.rejected_query++;
         PROC_RESTORE(flags);
@@ -94,10 +114,21 @@ int process_get_info(wos_task_id_t pid, wos_process_info_t *out)
             return 0;
         }
     }
+#endif
 
     out->pid = p->pid;
     out->state = p->state;
-    out->exit_status = p->exit_status;
+    /*
+     * N8.4.2.3: status hanya FINAL pada EXITING dan DEAD.
+     *
+     * process_exit() menyimpan status sebelum task_exit() sempat berjalan,
+     * sehingga selama state masih ACTIVE record dapat berisi nilai yang belum
+     * resmi. Nilai itu tidak boleh dilaporkan sebagai status akhir: pemanggil
+     * akan menyimpulkan task sudah keluar padahal masih hidup. ACTIVE selalu
+     * dilaporkan 0 (nilai awal record), EXITING/DEAD melaporkan nilai apa
+     * adanya tanpa konversi.
+     */
+    out->exit_status = (p->state == WOS_PROC_ACTIVE) ? 0 : p->exit_status;
     out->flags = p->flags;
     out->aspace_pml4 = p->aspace_pml4;
     out->kstack_va = p->kstack_va;
@@ -117,6 +148,10 @@ void process_exit(int32_t status)
      * task_exit(), sehingga tidak pernah ada jendela "process EXITING tetapi
      * task masih RUNNING".
      */
+#ifdef WOS_FAULT_PROC_CORRUPT_STATUS
+    /* Kontrol negatif N8.4.2.3: nilai status dirusak sebelum disimpan. */
+    status = (int32_t)(status ^ 0x5A5A5A5A);
+#endif
     wos_task_id_t id = task_current_id();
     if (id != 0) {
         uint32_t slot = slot_of(id);
@@ -143,6 +178,10 @@ void process_exit(int32_t status)
 
 void process_mark_exiting_locked(uint32_t slot)
 {
+#ifdef WOS_FAULT_PROC_NO_EXIT_HOOK
+    /* Kontrol negatif N8.4.2.3: transisi ACTIVE -> EXITING dilewati. */
+    return;
+#endif
     if (slot >= (uint32_t)WOS_TASK_MAX)
         return;
     wos_process_t *p = &g_proc[slot];
@@ -168,6 +207,11 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
     if (slot >= (uint32_t)WOS_TASK_MAX)
         return;
 
+#ifdef WOS_FAULT_PROC_NO_RELEASE_STATE
+    /* Kontrol negatif N8.4.2.3: state process tidak diubah saat pelepasan. */
+    return;
+#endif
+
     wos_process_t *p = &g_proc[slot];
     /* NONE: tidak ada process. DEAD: kepemilikan sudah dipindahkan pada
      * pemanggilan sebelumnya, sehingga penandaan kedua tidak boleh
@@ -191,6 +235,10 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
     p->flags = 0;
     p->aspace_pml4 = 0;
     p->kstack_va = 0;
+#ifdef WOS_FAULT_PROC_CLEAR_STATUS
+    /* Kontrol negatif N8.4.2.3: status akhir dihapus saat transisi DEAD. */
+    p->exit_status = 0;
+#endif
     p->state = WOS_PROC_DEAD;
     g_pst.dead++;
 }
@@ -252,5 +300,16 @@ void process_test_reset(void)
 uint32_t process_test_teardown_calls(void)
 {
     return g_teardown_calls;
+}
+
+void process_test_set_status(wos_task_id_t pid, int32_t status)
+{
+    uint32_t slot = slot_of(pid);
+    if (slot >= (uint32_t)WOS_TASK_MAX)
+        return;
+    uint64_t flags = PROC_SAVE();
+    if (g_proc[slot].pid == pid)
+        g_proc[slot].exit_status = status;
+    PROC_RESTORE(flags);
 }
 #endif

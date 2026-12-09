@@ -82,6 +82,7 @@ typedef struct {
     uint64_t teardown_records;
     uint64_t teardown_unsupported; /* resource non-zero padahal belum didukung */
     uint64_t rejected_query;
+    uint64_t rejected_create;      /* slot masih ACTIVE/EXITING: pelanggaran I5 */
 } wos_process_stats_t;
 
 /*
@@ -137,6 +138,9 @@ void process_get_stats(wos_process_stats_t *out);
 #ifdef WOS_HOST_TEST
 void process_test_reset(void);
 uint32_t process_test_teardown_calls(void);
+/* Menulis exit_status record tanpa transisi state; dipakai untuk membuktikan
+ * bahwa status sementara pada ACTIVE tidak dilaporkan sebagai status final. */
+void process_test_set_status(wos_task_id_t pid, int32_t status);
 #endif
 
 #endif /* WOS_PROCESS_H */
