@@ -68,7 +68,7 @@ for f in ${WOS_EXTRA_KERNEL_CFLAGS:-}; do
     esac
 done
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task sync ipc input_ipc syscall"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task process sync ipc input_ipc syscall"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -168,6 +168,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task.exe" \
           "$ROOT/tests/test_task.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task.exe"
 
@@ -175,6 +176,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task_guard.exe" \
           "$ROOT/tests/test_task_guard.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_guard.exe"
 
@@ -182,6 +184,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_kwork_task.exe" \
           "$ROOT/tests/test_kwork_task.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_kwork_task.exe"
 
@@ -189,6 +192,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task_input.exe" \
           "$ROOT/tests/test_task_input.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_input.exe"
 
@@ -198,6 +202,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/input_ipc.c" \
           "$ROOT/kernel/src/ipc.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_input_ipc.exe"
 
@@ -206,6 +211,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_ipc.c" \
           "$ROOT/kernel/src/ipc.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_ipc.exe"
 
@@ -214,6 +220,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_sync.c" \
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_sync.exe"
 
@@ -223,6 +230,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/ipc.c" \
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_integration.exe"
 
@@ -232,6 +240,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/ipc.c" \
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_lifecycle.exe"
 
@@ -240,6 +249,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_preempt.c" \
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_preempt.exe"
 
@@ -249,10 +259,20 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/syscall.c"
     echo "   ld  test_syscall.exe"
 
+    echo "== unit test host (process) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_process.exe" \
+          "$ROOT/tests/test_process.c" \
+          "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/sync.c" \
+          "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/kwork.c"
+    echo "   ld  test_process.exe"
+
     echo "== unit test host (wait queue) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_waitq.exe" \
           "$ROOT/tests/test_waitq.c" \
           "$ROOT/kernel/src/task.c" \
+          "$ROOT/kernel/src/process.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_waitq.exe"
 

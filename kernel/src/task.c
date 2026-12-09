@@ -13,6 +13,7 @@
 #include "wos/task.h"
 
 #include "wos/kwork.h"
+#include "wos/process.h"
 #include "wos/string.h"
 
 #ifdef WOS_HOST_TEST
@@ -526,6 +527,25 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
         return 0;
     }
 
+    /*
+     * N8.4.2.2: record process dibuat di dalam critical section yang sama,
+     * setelah rq_push() berhasil dan sebelum state READY dipublikasikan.
+     * Semua titik kegagalan task_create() berada SEBELUM baris ini, sehingga
+     * tidak pernah ada record ACTIVE yang tertinggal saat pembuatan gagal.
+     * process_create() tidak mengalokasikan memori; kegagalannya hanya dapat
+     * terjadi pada argumen tidak valid dan tetap ditangani dengan rollback
+     * yang sama seperti kegagalan rq_push().
+     */
+    if (!process_create(t->id)) {
+        rq_remove(t->id);
+        memset(t, 0, sizeof(*t));
+        t->generation = generation;
+        TASK_RESTORE(flags);
+        TASK_FREE(alloc);
+        count_reject(&g_rejected_no_slot);
+        return 0;
+    }
+
     /* Publikasi paling akhir: state berubah dari UNUSED ke READY hanya setelah
      * seluruh field, canary, dan entri queue siap. */
     t->state = WOS_TASK_READY;
@@ -581,6 +601,11 @@ int task_release(wos_task_id_t id)
      * pernah dapat menjadi valid kembali. */
     uint64_t generation = t->generation;
     int retired = t->retired || (generation >= TASK_GENERATION_MAX);
+    /* N8.4.2.2: state task dan indeks slot harus diambil SEBELUM memset,
+     * karena keduanya dipakai untuk memindahkan kepemilikan process. */
+    wos_task_state_t prev_state = t->state;
+    uint32_t slot = (uint32_t)(t - g_tasks);
+    proc_teardown_t td;
     if (t->queued)
         rq_remove(id); /* jangan tinggalkan entri basi di ready queue */
     memset(t, 0, sizeof(*t));
@@ -588,12 +613,23 @@ int task_release(wos_task_id_t id)
     t->retired = retired;
     t->state = WOS_TASK_UNUSED;
 
+    /*
+     * Snapshot kepemilikan process di region IF=0 yang sama dengan pelepasan
+     * TCB. Setelah ini g_proc[slot] tidak lagi memiliki resource apa pun,
+     * sehingga slot boleh dipakai ulang tanpa membuat teardown menyentuh
+     * pemilik baru (Alternatif B, N8.4.2.1.2).
+     */
+    process_mark_dead_locked(slot, prev_state, &td);
+
     if (g_stack_bytes >= total)
         g_stack_bytes -= total;
     else
         g_stack_bytes = 0;
 
     TASK_RESTORE(flags);
+
+    /* Teardown hanya membaca snapshot; tidak ada lookup ulang ke g_proc. */
+    process_teardown(&td);
 
     if (alloc != 0)
         TASK_FREE(alloc);
@@ -818,6 +854,61 @@ int task_check_invariants(void)
         }
     }
 
+    /*
+     * N8.4.2.2: invarian process <-> task (I1..I6, I9, I10). Diperiksa di
+     * sini karena hanya berkas ini yang melihat g_tasks[]; tabel process
+     * dibaca lewat process_peek() yang hanya-baca dan dipanggil dengan IF=0.
+     */
+    for (int i = 0; i < WOS_TASK_MAX && err == 0; i++) {
+        const wos_process_t *p = process_peek((uint32_t)i);
+        const task_slot_t *t = &g_tasks[i];
+        if (p == 0) {
+            err = 20;
+            break;
+        }
+        int task_used = (t->state != WOS_TASK_UNUSED);
+        int id_match = (t->id == p->pid);
+
+        if (p->state != WOS_PROC_NONE && p->pid == 0) {
+            err = 21; /* I1 */
+            break;
+        }
+        if ((p->state == WOS_PROC_ACTIVE || p->state == WOS_PROC_EXITING) &&
+            (!task_used || !id_match)) {
+            err = 22; /* I2: ACTIVE/EXITING wajib punya task dengan ID sama */
+            break;
+        }
+        if ((t->state == WOS_TASK_READY || t->state == WOS_TASK_RUNNING ||
+             t->state == WOS_TASK_BLOCKED) &&
+            p->state != WOS_PROC_ACTIVE) {
+            err = 23; /* I3: task hidup wajib punya process ACTIVE */
+            break;
+        }
+        if (t->state == WOS_TASK_TERMINATED && p->state != WOS_PROC_EXITING) {
+            err = 24; /* I4 */
+            break;
+        }
+        if (t->state == WOS_TASK_UNUSED && p->state != WOS_PROC_NONE &&
+            p->state != WOS_PROC_DEAD) {
+            err = 25; /* I5 */
+            break;
+        }
+        if (p->state == WOS_PROC_DEAD && task_used) {
+            err = 26; /* I6: DEAD hanya boleh menempel pada slot UNUSED */
+            break;
+        }
+        if (p->state == WOS_PROC_DEAD &&
+            (p->aspace_pml4 != 0 || p->kstack_va != 0 || p->flags != 0)) {
+            err = 27; /* I9: kepemilikan sudah dipindahkan ke snapshot */
+            break;
+        }
+        if (p->state == WOS_PROC_ACTIVE &&
+            (p->aspace_pml4 != 0 || p->kstack_va != 0 || p->flags != 0)) {
+            err = 28; /* I10: N8.4.2 belum mengalokasikan resource apa pun */
+            break;
+        }
+    }
+
     TASK_RESTORE(flags);
     return err;
 }
@@ -927,6 +1018,11 @@ int task_reap(void)
 
     uint8_t *to_free[WOS_TASK_MAX];
     int nfree = 0;
+    /* N8.4.2.2: snapshot kepemilikan process per slot yang di-reap.
+     * sizeof(proc_teardown_t) == 32 -> 32*32 = 1024 B, ditambah to_free
+     * 256 B; total ~1.3 KiB pada bootstrap stack 16 KiB. */
+    proc_teardown_t to_teardown[WOS_TASK_MAX];
+    int ntd = 0;
 
     uint64_t flags = TASK_SAVE();
     for (int i = 0; i < WOS_TASK_MAX; i++) {
@@ -945,13 +1041,16 @@ int task_reap(void)
         uint64_t total = t->stack_alloc_size;
         uint64_t generation = t->generation;
         int retired = t->retired || (generation >= TASK_GENERATION_MAX);
+        wos_task_state_t prev_state = t->state;
 
-        /* Slot kembali UNUSED: reclamation berikutnya tidak akan menemukannya
-         * lagi, jadi tidak ada double free. */
         memset(t, 0, sizeof(*t));
         t->generation = generation;
         t->retired = retired;
         t->state = WOS_TASK_UNUSED;
+
+        /* Snapshot di dalam region IF=0; tidak ada lookup ulang nanti. */
+        if (ntd < WOS_TASK_MAX)
+            process_mark_dead_locked((uint32_t)i, prev_state, &to_teardown[ntd++]);
 
         if (g_stack_bytes >= total)
             g_stack_bytes -= total;
@@ -964,7 +1063,10 @@ int task_reap(void)
     }
     TASK_RESTORE(flags);
 
-    /* Heap dibebaskan di luar critical section. */
+    /* Heap dan resource process dibebaskan di luar critical section, dari
+     * snapshot masing-masing - tepat satu kali per slot. */
+    for (int i = 0; i < ntd; i++)
+        process_teardown(&to_teardown[i]);
     for (int i = 0; i < nfree; i++)
         TASK_FREE(to_free[i]);
 
@@ -1902,6 +2004,14 @@ void task_exit(void)
 
     uint64_t flags = TASK_SAVE();
     t->state = WOS_TASK_TERMINATED;
+    /*
+     * N8.4.2.2: transisi process ACTIVE -> EXITING terjadi di region IF=0 yang
+     * sama, sehingga tidak ada observer yang dapat melihat process EXITING
+     * sementara task masih RUNNING. Hook diletakkan di sini - bukan di
+     * process_exit() - supaya tetap berjalan bila task_exit() dipanggil
+     * langsung; dalam hal itu exit_status tetap 0 (nilai awal record).
+     */
+    process_mark_exiting_locked((uint32_t)(t - g_tasks));
     ctx_set_coop(t);
     g_current = 0; /* N8.2.2: identitas dilepas di region IF=0 yang sama */
     g_exited++;
@@ -2330,7 +2440,13 @@ int task_test_mark_terminated(wos_task_id_t id)
     task_slot_t *t = slot_by_id(id);
     if (t == 0 || t->state == WOS_TASK_UNUSED)
         return 0;
+    /* N8.4.2.2: helper ini mensimulasikan task_exit(), jadi hook process
+     * harus ikut berjalan agar invarian I4 (TERMINATED <-> EXITING) tetap
+     * dapat diperiksa setelahnya. */
+    uint64_t flags = TASK_SAVE();
     t->state = WOS_TASK_TERMINATED;
+    process_mark_exiting_locked((uint32_t)(t - g_tasks));
+    TASK_RESTORE(flags);
     return 1;
 }
 
@@ -2400,6 +2516,7 @@ int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind)
 void task_test_reset(void)
 {
     memset(g_tasks, 0, sizeof(g_tasks));
+    process_test_reset();
     rq_reset();
     g_yields = 0;
     g_ready = 0;

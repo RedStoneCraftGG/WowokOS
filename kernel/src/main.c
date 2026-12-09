@@ -35,6 +35,7 @@
 #include "wos/ipc.h"
 #include "wos/sync.h"
 #include "wos/syscall.h"
+#include "wos/process.h"
 #include "wos/task.h"
 #include "wos/terminal.h"
 #include "wos/timer.h"
@@ -2379,6 +2380,83 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_ok", g_pf_ok);
 }
 
+/* --- N8.4.2.2: bukti runtime process model ----------------------------- */
+
+static volatile int g_proc_ok;
+static volatile int32_t g_proc_status_seen;
+
+static void proc_demo_entry(void *ctx)
+{
+    (void)ctx;
+    process_exit(42); /* noreturn: simpan status lalu task_exit() */
+}
+
+/*
+ * Membuktikan di QEMU: process lahir bersama task, exit task membuat process
+ * EXITING (bukan langsung DEAD), reap membuatnya DEAD dengan PID dan exit
+ * status tetap terbaca, dan slot yang dipakai ulang menghasilkan PID baru
+ * sehingga PID lama ditolak.
+ */
+static void task_demo_process(void)
+{
+    int ok = 1;
+    g_proc_status_seen = -1;
+
+    wos_task_id_t a = task_create("proc-a", proc_demo_entry, 0,
+                                  WOS_TASK_STACK_DEFAULT);
+    if (a == 0) {
+        g_proc_ok = 0;
+        return;
+    }
+
+    wos_process_info_t pi;
+    ok = ok && process_get_info(a, &pi) == 1 && pi.pid == a &&
+         pi.state == WOS_PROC_ACTIVE && pi.exit_status == 0;
+
+    /* Entry memanggil process_exit(42) lalu berpindah kembali ke bootstrap. */
+    ok = ok && task_run_once(a) == 1;
+
+    wos_task_info_t ti;
+    ok = ok && task_get_info(a, &ti) == 1 && ti.state == WOS_TASK_TERMINATED;
+    ok = ok && process_get_info(a, &pi) == 1 && pi.state == WOS_PROC_EXITING &&
+         pi.exit_status == 42;
+    g_proc_status_seen = pi.exit_status;
+
+    ok = ok && task_reap() == 1;
+    ok = ok && process_get_info(a, &pi) == 1 && pi.state == WOS_PROC_DEAD &&
+         pi.pid == a && pi.exit_status == 42;
+
+    /* Slot dipakai ulang: PID lama harus basi. */
+    wos_task_id_t b = task_create("proc-b", proc_demo_entry, 0,
+                                  WOS_TASK_STACK_DEFAULT);
+    ok = ok && b != 0 && b != a;
+    ok = ok && process_get_info(a, &pi) == 0;
+    ok = ok && process_get_info(b, &pi) == 1 && pi.state == WOS_PROC_ACTIVE;
+
+    /* Pelepasan task READY dari bootstrap: tanpa API khusus bootstrap. */
+    ok = ok && task_release(b) == 1;
+    ok = ok && process_get_info(b, &pi) == 1 && pi.state == WOS_PROC_DEAD;
+
+    ok = ok && task_check_invariants() == 0;
+    g_proc_ok = ok;
+}
+
+static void dump_process(void)
+{
+    wos_process_stats_t st;
+    process_get_stats(&st);
+
+    kputs("\n-- process --\n");
+    kprintf_kv("proc_created", st.created);
+    kprintf_kv("proc_exiting", st.exiting);
+    kprintf_kv("proc_dead", st.dead);
+    kprintf_kv("proc_teardown", st.teardown_records);
+    kprintf_kv("proc_teardown_unsupported", st.teardown_unsupported);
+    kprintf_kv("proc_rejected_query", st.rejected_query);
+    kprintf_kv("proc_ok", (uint64_t)g_proc_ok);
+    kprintf_kv("proc_status", (uint64_t)g_proc_status_seen);
+}
+
 /* --- N8.3.2: bukti runtime system call --------------------------------- */
 
 #define SC_TASK_CALLS 32u
@@ -3102,6 +3180,10 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N7.7.6.3: X04-A producer task_exit, consumer melanjutkan. */
     task_demo_lifecycle();
     dump_lifecycle();
+
+    /* N8.4.2.2: tabel process, exit atomik, dan reklamasi berbasis snapshot. */
+    task_demo_process();
+    dump_process();
 
     /* N8.2.3: preemption timer nyata (dua task CPU-bound). */
     task_demo_preempt();

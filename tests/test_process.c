@@ -1,0 +1,668 @@
+/*
+ * WowokOS Next - unit test process model (N8.4.2.2)
+ *
+ * HOST test. Yang dibuktikan di sini adalah kebijakan tabel process dan
+ * integrasinya dengan lifecycle task: pembuatan, snapshot, exit, pelepasan,
+ * reklamasi berbasis snapshot, dan invarian process <-> task.
+ *
+ * TIDAK dibuktikan di sini: context switch assembly, IRETQ, atau transisi
+ * RUNNING -> TERMINATED yang sesungguhnya (task_exit() tidak dikompilasi di
+ * host). Itu dibuktikan di QEMU.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wos/kwork.h"
+#include "wos/process.h"
+#include "wos/task.h"
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (cond) {                                                     \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);    \
+        }                                                               \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                  \
+    do {                                                                \
+        unsigned long long _a = (unsigned long long)(a);                \
+        unsigned long long _b = (unsigned long long)(b);                \
+        if (_a == _b) {                                                 \
+            g_pass++;                                                   \
+        } else {                                                        \
+            g_fail++;                                                   \
+            printf("  FAIL %s:%d  %s == %s (0x%llx != 0x%llx)\n",        \
+                   __FILE__, __LINE__, #a, #b, _a, _b);                 \
+        }                                                               \
+    } while (0)
+
+/* ------------------------- simulasi IF + shim ------------------------- */
+
+static int g_in_isr;
+static int g_if = 1;
+static int g_depth;
+
+static uint64_t sim_save(void)
+{
+    uint64_t flags = (uint64_t)(g_if & 1);
+    g_if = 0;
+    g_depth++;
+    return flags;
+}
+
+static void sim_restore(uint64_t flags)
+{
+    if (g_depth > 0)
+        g_depth--;
+    g_if = (int)(flags & 1u);
+}
+
+uint64_t task_test_irq_save(void) { return sim_save(); }
+void task_test_irq_restore(uint64_t flags) { sim_restore(flags); }
+int task_test_in_interrupt(void) { return g_in_isr; }
+int task_test_if_enabled(void) { return g_if; }
+
+uint64_t kwork_test_irq_save(void) { return sim_save(); }
+void kwork_test_irq_restore(uint64_t flags) { sim_restore(flags); }
+int kwork_test_in_interrupt(void) { return g_in_isr; }
+int kwork_test_if_enabled(void) { return g_if; }
+
+/* ---------------------------- allocator ------------------------------ */
+
+#define ARENA_SIZE (1024u * 1024u)
+static uint8_t g_arena[ARENA_SIZE] __attribute__((aligned(16)));
+static size_t g_used;
+static uint32_t g_live;
+static int g_alloc_fail;
+
+void *task_test_alloc(uint64_t size)
+{
+    if (g_alloc_fail)
+        return 0;
+    uint64_t rounded = (size + 15u) & ~(uint64_t)15u;
+    if (g_used + rounded + 16u > ARENA_SIZE)
+        return 0;
+    uint8_t *p = &g_arena[g_used];
+    g_used += (size_t)(rounded + 16u);
+    *(uint64_t *)(void *)p = rounded;
+    g_live++;
+    return p + 16;
+}
+
+void task_test_free(void *ptr)
+{
+    (void)ptr;
+    if (g_live > 0)
+        g_live--;
+}
+
+/* ------------------------------ fixtures ----------------------------- */
+
+static void entry_noop(void *ctx)
+{
+    (void)ctx;
+}
+
+static void env_reset(void)
+{
+    g_in_isr = 0;
+    g_if = 1;
+    g_depth = 0;
+    g_used = 0;
+    g_live = 0;
+    g_alloc_fail = 0;
+
+    task_test_reset();
+    task_test_set_block_stub(1);
+    kwork_test_reset();
+    (void)task_init();
+    (void)kwork_init();
+}
+
+static wos_task_state_t task_state_of(wos_task_id_t id)
+{
+    wos_task_info_t ti;
+    if (!task_get_info(id, &ti))
+        return WOS_TASK_UNUSED;
+    return ti.state;
+}
+
+static wos_process_state_t proc_state_of(uint32_t slot)
+{
+    const wos_process_t *p = process_peek(slot);
+    return p ? p->state : WOS_PROC_NONE;
+}
+
+static uint32_t slot_of(wos_task_id_t id)
+{
+    return (uint32_t)(id & 0xFFu);
+}
+
+/* ------------------------------ layout ------------------------------- */
+
+static void test_info_layout(void)
+{
+    /* Snapshot tidak boleh membawa pointer TCB, alokasi stack, atau context:
+     * ukuran tetap dan offset yang dipin membuat penambahan field internal
+     * terlihat sebagai perubahan kontrak. */
+    CHECK_EQ(sizeof(wos_process_info_t), 40);
+    CHECK_EQ(offsetof(wos_process_info_t, pid), 0);
+    CHECK_EQ(offsetof(wos_process_info_t, state), 8);
+    CHECK_EQ(offsetof(wos_process_info_t, exit_status), 12);
+    CHECK_EQ(offsetof(wos_process_info_t, flags), 16);
+    CHECK_EQ(offsetof(wos_process_info_t, aspace_pml4), 24);
+    CHECK_EQ(offsetof(wos_process_info_t, kstack_va), 32);
+    CHECK_EQ(sizeof(proc_teardown_t), 32);
+}
+
+/* ----------------------------- creation ------------------------------ */
+
+static void test_initial_none(void)
+{
+    env_reset();
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++)
+        CHECK_EQ((int)proc_state_of(i), (int)WOS_PROC_NONE);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_create_basic(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("p1", entry_noop, 0, WOS_TASK_STACK_DEFAULT);
+    CHECK(id != 0);
+
+    uint32_t slot = slot_of(id);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_ACTIVE);
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_READY);
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ(pi.pid, id);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_ACTIVE);
+    CHECK_EQ(pi.exit_status, 0);
+    CHECK_EQ(pi.flags, 0);
+    CHECK_EQ(pi.aspace_pml4, 0);
+    CHECK_EQ(pi.kstack_va, 0);
+
+    wos_process_stats_t st;
+    process_get_stats(&st);
+    CHECK_EQ(st.created, 1);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_create_multiple(void)
+{
+    env_reset();
+    wos_task_id_t a = task_create("pa", entry_noop, 0, WOS_TASK_STACK_DEFAULT);
+    wos_task_id_t b = task_create("pb", entry_noop, 0, WOS_TASK_STACK_DEFAULT);
+    wos_task_id_t c = task_create("pc", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0 && b != 0 && c != 0);
+    CHECK(a != b && b != c && a != c);
+
+    /* Tidak ada PID aktif ganda. */
+    uint32_t active = 0;
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++)
+        if (proc_state_of(i) == WOS_PROC_ACTIVE)
+            active++;
+    CHECK_EQ(active, 3);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_create_alloc_failure(void)
+{
+    env_reset();
+    g_alloc_fail = 1;
+    wos_task_id_t id = task_create("pz", entry_noop, 0, WOS_TASK_STACK_DEFAULT);
+    CHECK_EQ(id, 0);
+
+    wos_process_stats_t st;
+    process_get_stats(&st);
+    CHECK_EQ(st.created, 0); /* tidak ada record ACTIVE yang tertinggal */
+
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++)
+        CHECK_EQ((int)proc_state_of(i), (int)WOS_PROC_NONE);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_create_no_slot(void)
+{
+    env_reset();
+    wos_task_id_t ids[WOS_TASK_MAX];
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        char name[WOS_TASK_NAME_MAX];
+        name[0] = 'a';
+        name[1] = (char)('a' + (i % 26));
+        name[2] = 0;
+        ids[i] = task_create(name, entry_noop, 0, WOS_TASK_STACK_MIN);
+        CHECK(ids[i] != 0);
+    }
+    /* Slot habis: pembuatan gagal, tidak ada record ACTIVE tambahan. */
+    wos_process_stats_t before;
+    process_get_stats(&before);
+    CHECK_EQ(task_create("over", entry_noop, 0, WOS_TASK_STACK_MIN), 0);
+    wos_process_stats_t after;
+    process_get_stats(&after);
+    CHECK_EQ(after.created, before.created);
+
+    uint32_t active = 0;
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++)
+        if (proc_state_of(i) == WOS_PROC_ACTIVE)
+            active++;
+    CHECK_EQ(active, (uint32_t)WOS_TASK_MAX);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+/* ------------------------------ query -------------------------------- */
+
+static void test_query_rejects(void)
+{
+    env_reset();
+    wos_process_info_t pi;
+
+    CHECK_EQ(process_get_info(0, &pi), 0);          /* PID 0 */
+    CHECK_EQ(process_get_info(12345, &pi), 0);      /* slot kosong */
+
+    /* Slot di luar jangkauan: 0x1FF melebihi WOS_TASK_MAX. */
+    CHECK_EQ(process_get_info(((uint64_t)1 << 8) | 200u, &pi), 0);
+
+    wos_task_id_t id = task_create("q1", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(process_get_info(id, 0), 0); /* output NULL */
+
+    /* PID dengan generation berbeda pada slot yang sama: basi. */
+    wos_task_id_t stale = (id & ~0xFFFFFFFFFFFFFF00ull) | (((id >> 8) + 1u) << 8);
+    CHECK_EQ(process_get_info(stale, &pi), 0);
+    CHECK_EQ(process_get_info(id, &pi), 1);
+
+    wos_process_stats_t st;
+    process_get_stats(&st);
+    CHECK(st.rejected_query >= 4);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_query_exiting_and_dead(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("q2", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+
+    CHECK_EQ(task_run_once(id), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_ACTIVE); /* masih ACTIVE */
+    task_test_end_run();
+
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_TERMINATED);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_EXITING);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_EXITING);
+    CHECK_EQ(pi.pid, id);
+
+    /* Reap: EXITING -> DEAD, record tetap dapat dibaca. */
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_UNUSED);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_DEAD);
+    CHECK_EQ(pi.pid, id); /* PID dipertahankan */
+    CHECK_EQ(pi.exit_status, 0);
+    CHECK_EQ(pi.aspace_pml4, 0);
+    CHECK_EQ(pi.kstack_va, 0);
+    CHECK_EQ(pi.flags, 0);
+}
+
+/* ------------------------------- exit -------------------------------- */
+
+static void test_exit_status(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("e1", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+    CHECK_EQ(task_run_once(id), 1);
+
+    process_exit(42); /* host: menyimpan status lalu menandai TERMINATED */
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_TERMINATED);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_EXITING);
+    task_test_end_run();
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ(pi.exit_status, 42);
+
+    /* Status bertahan melewati reap. */
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_DEAD);
+    CHECK_EQ(pi.exit_status, 42);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_exit_default_status_zero(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("e2", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(task_run_once(id), 1);
+    task_test_end_run();
+
+    /* Jalur task_exit() langsung (disimulasikan helper): status tetap 0. */
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_EXITING);
+    CHECK_EQ(pi.exit_status, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+/* ------------------------------ release ------------------------------ */
+
+static void test_release_ready(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("r1", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_READY);
+
+    CHECK_EQ(task_release(id), 1);
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_UNUSED);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(id, &pi), 1);
+    CHECK_EQ((int)pi.state, (int)WOS_PROC_DEAD);
+    CHECK_EQ(pi.exit_status, 0); /* task tidak pernah berjalan */
+}
+
+static void test_release_running_rejected(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("r2", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(task_run_once(id), 1);
+
+    CHECK_EQ(task_release(id), 0); /* RUNNING ditolak */
+    CHECK_EQ((int)proc_state_of(slot_of(id)), (int)WOS_PROC_ACTIVE);
+    CHECK_EQ(task_check_invariants(), 0);
+    task_test_end_run();
+}
+
+static void test_release_blocked(void)
+{
+    env_reset();
+    wos_waitq_t wq = WOS_WAITQ_INIT;
+    wos_task_id_t id = task_create("r3", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+
+    CHECK_EQ(task_run_once(id), 1);
+    CHECK_EQ(task_block_on(&wq), 1);
+    CHECK_EQ((int)task_state_of(id), (int)WOS_TASK_BLOCKED);
+    CHECK_EQ(wq.count, 1u);
+    task_test_end_run();
+
+    /* Pelepasan task BLOCKED harus melepas tautan wait queue lebih dulu. */
+    CHECK_EQ(task_release(id), 1);
+    CHECK_EQ(wq.count, 0u);
+    CHECK_EQ((int)proc_state_of(slot_of(id)), (int)WOS_PROC_DEAD);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_release_terminated(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("r4", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(task_run_once(id), 1);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ((int)proc_state_of(slot_of(id)), (int)WOS_PROC_EXITING);
+
+    CHECK_EQ(task_release(id), 1);
+    CHECK_EQ((int)proc_state_of(slot_of(id)), (int)WOS_PROC_DEAD);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+static void test_teardown_exactly_once(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("t1", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+
+    uint32_t before = process_test_teardown_calls();
+    CHECK_EQ(task_reap(), 0); /* belum TERMINATED: tidak ada reclamation */
+    CHECK_EQ(process_test_teardown_calls(), before);
+
+    CHECK_EQ(task_run_once(id), 1);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+
+    CHECK_EQ(task_reap(), 1);
+    uint32_t after_first = process_test_teardown_calls();
+    CHECK_EQ(after_first, before + 1u);
+
+    /* Reap kedua tidak menemukan slot TERMINATED lagi: tidak ada teardown
+     * kedua untuk slot yang sama. */
+    CHECK_EQ(task_reap(), 0);
+    CHECK_EQ(process_test_teardown_calls(), after_first);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+/* -------------------------- slot reuse race -------------------------- */
+
+static void test_slot_reuse_snapshot(void)
+{
+    env_reset();
+    wos_task_id_t a = task_create("A", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0);
+    uint32_t slot = slot_of(a);
+    CHECK_EQ(task_run_once(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+
+    /* 1. Pindahkan kepemilikan A ke snapshot, lepas slot (DEAD). */
+    CHECK_EQ(task_release(a), 1);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+
+    wos_process_info_t pa;
+    CHECK_EQ(process_get_info(a, &pa), 1);
+    CHECK_EQ(pa.pid, a);
+
+    /* 2. Slot kini reusable. 3. Process B memakai slot yang sama dengan
+     * generation baru. */
+    wos_task_id_t b = task_create("B", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(b != 0);
+    CHECK_EQ(slot_of(b), slot);
+    CHECK(b != a);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_ACTIVE);
+
+    wos_process_info_t pb;
+    CHECK_EQ(process_get_info(b, &pb), 1);
+    CHECK_EQ(pb.pid, b);
+    CHECK_EQ((int)pb.state, (int)WOS_PROC_ACTIVE);
+    CHECK_EQ(pb.exit_status, 0);
+
+    /* 4. PID lama tidak valid lagi. */
+    CHECK_EQ(process_get_info(a, &pa), 0);
+
+    /* 5. Metadata B tidak berubah oleh apa pun yang berkaitan dengan A. */
+    wos_process_info_t pb2;
+    CHECK_EQ(process_get_info(b, &pb2), 1);
+    CHECK_EQ(memcmp(&pb, &pb2, sizeof(pb)), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+/* --------------------------- negative controls ------------------------ */
+
+/*
+ * Kontrol negatif 1: implementasi teardown yang SALAH akan membaca ulang
+ * g_proc[slot] setelah critical section. Test ini membuktikan bahwa pada
+ * titik itu slot sudah berisi process B, sehingga lookup ulang PASTI mengenai
+ * pemilik baru - dan karenanya assertion "B tidak berubah" benar-benar
+ * bergigi, bukan sekadar lolos karena kebetulan.
+ */
+static void test_negative_slot_lookup_would_hit_new_owner(void)
+{
+    env_reset();
+    wos_task_id_t a = task_create("A", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0);
+    uint32_t slot = slot_of(a);
+    CHECK_EQ(task_run_once(a), 1);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_release(a), 1);
+
+    /* Slot dipakai ulang SEBELUM teardown A dijalankan (meniru preemption
+     * antara TASK_RESTORE dan process_teardown). */
+    wos_task_id_t b = task_create("B", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(b != 0);
+    CHECK_EQ(slot_of(b), slot);
+
+    wos_process_info_t pb_before;
+    CHECK_EQ(process_get_info(b, &pb_before), 1);
+
+    /* Implementasi yang SALAH akan melakukan lookup slot di titik ini dan
+     * PASTI mengenai B, bukan A. Itulah bukti bahwa assertion berikutnya
+     * bergigi. */
+    const wos_process_t *p = process_peek(slot);
+    CHECK(p != 0);
+    CHECK_EQ(p->pid, b);
+    CHECK(p->pid != a);
+
+    /* Implementasi yang BENAR memakai snapshot A (tanpa resource). */
+    proc_teardown_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.slot = slot;
+    rec.pid = a;
+    process_teardown(&rec);
+
+    /* Metadata B tidak berubah sedikit pun. */
+    wos_process_info_t pb_after;
+    CHECK_EQ(process_get_info(b, &pb_after), 1);
+    CHECK_EQ(memcmp(&pb_before, &pb_after, sizeof(pb_before)), 0);
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+/*
+ * Kontrol negatif 2: double teardown. Record hasil mark_dead selalu kosong
+ * untuk resource, dan mark_dead pada slot yang sudah DEAD tidak memindahkan
+ * apa pun - sehingga teardown kedua tidak dapat membebaskan resource dua kali.
+ */
+static void test_negative_double_teardown(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("D", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = slot_of(id);
+
+    proc_teardown_t r1;
+    process_mark_dead_locked(slot, WOS_TASK_READY, &r1);
+    CHECK_EQ(r1.pid, id);
+    CHECK_EQ(r1.aspace_pml4, 0);
+    CHECK_EQ(r1.kstack_va, 0);
+    CHECK_EQ(r1.flags, 0);
+    CHECK_EQ((int)proc_state_of(slot), (int)WOS_PROC_DEAD);
+
+    /* Mark kedua pada slot yang sudah DEAD: tidak ada resource untuk
+     * dipindahkan. */
+    proc_teardown_t r2;
+    process_mark_dead_locked(slot, WOS_TASK_READY, &r2);
+    CHECK_EQ(r2.aspace_pml4, 0);
+    CHECK_EQ(r2.kstack_va, 0);
+    CHECK_EQ(r2.flags, 0);
+
+    /* Kedua teardown aman: tidak ada resource yang dibebaskan dua kali. */
+    uint32_t before = process_test_teardown_calls();
+    process_teardown(&r1);
+    process_teardown(&r2);
+    CHECK_EQ(process_test_teardown_calls(), before + 2u);
+
+    wos_process_stats_t st;
+    process_get_stats(&st);
+    CHECK_EQ(st.teardown_unsupported, 0);
+}
+
+/*
+ * Kontrol negatif 3: mismatch PID/generation. Handle dengan generation lama
+ * harus ditolak setelah slot dipakai ulang.
+ */
+static void test_negative_stale_pid(void)
+{
+    env_reset();
+    wos_task_id_t a = task_create("S", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0);
+    CHECK_EQ(task_release(a), 1);
+
+    wos_task_id_t b = task_create("S", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(b != 0);
+    CHECK_EQ(slot_of(b), slot_of(a));
+    CHECK(b != a);
+
+    wos_process_info_t pi;
+    CHECK_EQ(process_get_info(a, &pi), 0); /* PID basi ditolak */
+    CHECK_EQ(process_get_info(b, &pi), 1);
+    CHECK_EQ(pi.pid, b);
+}
+
+/*
+ * Kontrol negatif 4: hook exit yang hilang harus membuat invariant checker
+ * gagal. Disimulasikan dengan menghapus tabel process selagi task masih
+ * hidup (keadaan yang sama dengan hook yang tidak pernah berjalan).
+ */
+static void test_negative_missing_hook_detected(void)
+{
+    env_reset();
+    wos_task_id_t id = task_create("M", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    process_test_reset(); /* tabel process dikosongkan, task tetap READY */
+    CHECK(task_check_invariants() != 0); /* I3 terdeteksi */
+
+    /* Pulihkan agar test berikutnya bersih. */
+    env_reset();
+    CHECK_EQ(task_check_invariants(), 0);
+}
+
+/* ------------------------------- main -------------------------------- */
+
+int main(void)
+{
+    test_info_layout();
+    test_initial_none();
+    test_create_basic();
+    test_create_multiple();
+    test_create_alloc_failure();
+    test_create_no_slot();
+    test_query_rejects();
+    test_query_exiting_and_dead();
+    test_exit_status();
+    test_exit_default_status_zero();
+    test_release_ready();
+    test_release_running_rejected();
+    test_release_blocked();
+    test_release_terminated();
+    test_teardown_exactly_once();
+    test_slot_reuse_snapshot();
+    test_negative_slot_lookup_would_hit_new_owner();
+    test_negative_double_teardown();
+    test_negative_stale_pid();
+    test_negative_missing_hook_detected();
+
+    printf("%d lulus, %d gagal\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

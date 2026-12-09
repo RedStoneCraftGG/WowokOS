@@ -1,0 +1,256 @@
+/*
+ * WowokOS Next - tabel process dan integrasi lifecycle (N8.4.2.2).
+ *
+ * Tabel statis paralel dengan slot task: g_proc[i] adalah process milik
+ * g_tasks[i]. Tidak ada alokasi heap, tidak ada ID space terpisah, dan tidak
+ * ada pointer ke TCB (yang akan terhapus oleh memset di task_create /
+ * task_release / task_reap).
+ *
+ * Kontrak critical section:
+ *   - process_create(), process_mark_exiting_locked(), dan
+ *     process_mark_dead_locked() berjalan dengan IF=0 (pemanggil memegang
+ *     region kritis task).
+ *   - process_teardown() berjalan SETELAH interrupt dipulihkan dan hanya
+ *     membaca snapshot proc_teardown_t.
+ */
+#include "wos/process.h"
+
+#ifdef WOS_HOST_TEST
+extern uint64_t task_test_irq_save(void);
+extern void task_test_irq_restore(uint64_t flags);
+#define PROC_SAVE() task_test_irq_save()
+#define PROC_RESTORE(f) task_test_irq_restore(f)
+#else
+#include "wos/io.h"
+#define PROC_SAVE() irq_save()
+#define PROC_RESTORE(f) irq_restore(f)
+#endif
+
+static wos_process_t g_proc[WOS_TASK_MAX];
+static wos_process_stats_t g_pst;
+
+#ifdef WOS_HOST_TEST
+static uint32_t g_teardown_calls;
+#endif
+
+static uint32_t slot_of(wos_task_id_t id)
+{
+    return (uint32_t)(id & 0xFFu);
+}
+
+/* --- pembuatan --- */
+
+int process_create(wos_task_id_t id)
+{
+    uint32_t slot = slot_of(id);
+    if (id == 0 || slot >= (uint32_t)WOS_TASK_MAX)
+        return 0;
+
+    uint64_t flags = PROC_SAVE();
+    wos_process_t *p = &g_proc[slot];
+    p->pid = id;
+    p->state = WOS_PROC_ACTIVE;
+    p->exit_status = 0;
+    p->flags = 0;
+    p->aspace_pml4 = 0;
+    p->kstack_va = 0;
+    g_pst.created++;
+    PROC_RESTORE(flags);
+    return 1;
+}
+
+/* --- snapshot untuk pemanggil --- */
+
+int process_get_info(wos_task_id_t pid, wos_process_info_t *out)
+{
+    if (out == 0)
+        return 0;
+
+    uint32_t slot = slot_of(pid);
+    if (pid == 0 || slot >= (uint32_t)WOS_TASK_MAX) {
+        g_pst.rejected_query++;
+        return 0;
+    }
+
+    uint64_t flags = PROC_SAVE();
+    const wos_process_t *p = &g_proc[slot];
+
+    if (p->state == WOS_PROC_NONE || p->pid != pid) {
+        g_pst.rejected_query++;
+        PROC_RESTORE(flags);
+        return 0;
+    }
+
+    /*
+     * ACTIVE/EXITING: task harus masih ada dan ID-nya cocok (generation sama).
+     * DEAD: TCB sudah UNUSED, jadi pemeriksaan ini DILEWATI - kalau tidak,
+     * record DEAD tidak akan pernah dapat dibaca dan exit status hilang.
+     */
+    if (p->state != WOS_PROC_DEAD) {
+        wos_task_info_t ti;
+        if (!task_get_info(pid, &ti) || ti.id != pid) {
+            g_pst.rejected_query++;
+            PROC_RESTORE(flags);
+            return 0;
+        }
+    }
+
+    out->pid = p->pid;
+    out->state = p->state;
+    out->exit_status = p->exit_status;
+    out->flags = p->flags;
+    out->aspace_pml4 = p->aspace_pml4;
+    out->kstack_va = p->kstack_va;
+    PROC_RESTORE(flags);
+    return 1;
+}
+
+/* --- keluar --- */
+
+void process_exit(int32_t status)
+{
+    /*
+     * Status disimpan lebih dulu sebagai store biasa. Bila task di-preempt
+     * di antara sini dan task_exit(), record masih ACTIVE sehingga status
+     * yang belum "resmi" itu tidak terbaca sebagai keadaan process yang aneh.
+     * Transisi ACTIVE -> EXITING sendiri terjadi di dalam critical section
+     * task_exit(), sehingga tidak pernah ada jendela "process EXITING tetapi
+     * task masih RUNNING".
+     */
+    wos_task_id_t id = task_current_id();
+    if (id != 0) {
+        uint32_t slot = slot_of(id);
+        if (slot < (uint32_t)WOS_TASK_MAX && g_proc[slot].pid == id)
+            g_proc[slot].exit_status = status;
+    }
+
+#ifdef WOS_HOST_TEST
+    /*
+     * Host tidak mengompilasi task_exit() (diguard #ifndef WOS_HOST_TEST).
+     * Helper ini menjalankan transisi TERMINATED + hook process yang sama,
+     * sehingga urutan "status disimpan -> EXITING" tetap diuji di host.
+     */
+    if (id != 0)
+        (void)task_test_mark_terminated(id);
+    return;
+#else
+    task_exit();
+    __builtin_unreachable();
+#endif
+}
+
+/* --- transisi di dalam critical section task --- */
+
+void process_mark_exiting_locked(uint32_t slot)
+{
+    if (slot >= (uint32_t)WOS_TASK_MAX)
+        return;
+    wos_process_t *p = &g_proc[slot];
+    if (p->state != WOS_PROC_ACTIVE)
+        return; /* tanpa process: tidak ada yang perlu diubah */
+    p->state = WOS_PROC_EXITING;
+    g_pst.exiting++;
+}
+
+void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
+                              proc_teardown_t *rec)
+{
+    if (rec == 0)
+        return;
+
+    /* Default: tidak ada resource. Pemanggil boleh langsung teardown. */
+    rec->slot = slot;
+    rec->flags = 0;
+    rec->pid = 0;
+    rec->aspace_pml4 = 0;
+    rec->kstack_va = 0;
+
+    if (slot >= (uint32_t)WOS_TASK_MAX)
+        return;
+
+    wos_process_t *p = &g_proc[slot];
+    /* NONE: tidak ada process. DEAD: kepemilikan sudah dipindahkan pada
+     * pemanggilan sebelumnya, sehingga penandaan kedua tidak boleh
+     * memindahkan apa pun (mencegah double teardown). */
+    if (p->state == WOS_PROC_NONE || p->state == WOS_PROC_DEAD)
+        return;
+
+    /* Defensif: pemanggil sudah menolak RUNNING, tetapi helper tidak boleh
+     * melepas process milik task yang masih berjalan. */
+    if (task_state == WOS_TASK_RUNNING)
+        return;
+
+    /* Pindahkan kepemilikan ke record, lalu kosongkan di tabel. Pada titik
+     * ini resource tidak lagi dimiliki process, sehingga slot boleh dipakai
+     * ulang tanpa membuat teardown menyentuh pemilik baru. */
+    rec->pid = p->pid;
+    rec->flags = p->flags;
+    rec->aspace_pml4 = p->aspace_pml4;
+    rec->kstack_va = p->kstack_va;
+
+    p->flags = 0;
+    p->aspace_pml4 = 0;
+    p->kstack_va = 0;
+    p->state = WOS_PROC_DEAD;
+    g_pst.dead++;
+}
+
+/* --- teardown di luar critical section --- */
+
+void process_teardown(const proc_teardown_t *rec)
+{
+    if (rec == 0)
+        return;
+
+#ifdef WOS_HOST_TEST
+    g_teardown_calls++;
+#endif
+    g_pst.teardown_records++;
+
+    /*
+     * N8.4.2 belum mengalokasikan address space maupun kernel stack, sehingga
+     * jalur ini harus selalu kosong. Bila tidak kosong, resource TIDAK
+     * dibebaskan (belum ada implementasinya) tetapi dihitung supaya
+     * kebocoran diam-diam tidak lolos: CI meng-assert hitungan ini 0.
+     * N8.4.3/N8.4.5 wajib mengganti cabang ini dengan pembebasan nyata.
+     */
+    if (rec->aspace_pml4 != 0 || rec->kstack_va != 0 ||
+        (rec->flags & (WOS_PROC_FLAG_AS_OWNED | WOS_PROC_FLAG_KSTACK_OWNED)) != 0) {
+        g_pst.teardown_unsupported++;
+    }
+}
+
+/* --- akses baca --- */
+
+const wos_process_t *process_peek(uint32_t slot)
+{
+    if (slot >= (uint32_t)WOS_TASK_MAX)
+        return 0;
+    return &g_proc[slot];
+}
+
+void process_get_stats(wos_process_stats_t *out)
+{
+    if (out == 0)
+        return;
+    uint64_t flags = PROC_SAVE();
+    *out = g_pst;
+    PROC_RESTORE(flags);
+}
+
+#ifdef WOS_HOST_TEST
+void process_test_reset(void)
+{
+    uint64_t flags = PROC_SAVE();
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++)
+        g_proc[i] = (wos_process_t){0};
+    g_pst = (wos_process_stats_t){0};
+    g_teardown_calls = 0;
+    PROC_RESTORE(flags);
+}
+
+uint32_t process_test_teardown_calls(void)
+{
+    return g_teardown_calls;
+}
+#endif

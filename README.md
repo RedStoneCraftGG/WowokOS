@@ -3187,6 +3187,82 @@ assembly. Penolakan ISR dan perbaikan frame hanya dibuktikan di QEMU. Nilai
 batas `INT64_MAX` untuk tick/ID tidak dapat dihasilkan handler nyata; yang
 diuji adalah guard dan helper, bukan uptime 2.9e9 tahun.
 
+## N8.4.2.2 — Process Table dan Integrasi Lifecycle
+
+### Kontrak process/task
+
+- **1:1**: satu process memiliki tepat satu task; tidak ada thread.
+- **PID = task ID 64-bit**, termasuk generation. Tidak ada generation process
+  terpisah, sehingga PID basi ditolak oleh mekanisme generation task yang
+  sudah ada.
+- **Task ID tetap authoritative**; process hanya metadata tambahan.
+
+### Tabel statis paralel
+
+```c
+static wos_process_t g_proc[WOS_TASK_MAX];   /* indeks == slot task */
+```
+
+Tabel sengaja TIDAK berada di dalam TCB: `task_create()`, `task_release()`,
+dan `task_reap()` melakukan `memset` seluruh `task_slot_t`, sehingga field
+process di dalamnya akan terhapus pada setiap transisi lifecycle. Tidak ada
+alokasi heap dan tidak ada ID space terpisah.
+
+Metadata yang tetap milik task (tidak diduplikasi): alokasi stack, context
+CPU, nama, tautan wait queue, `ctx_kind`, `irq_rsp`, quantum, generation.
+
+### State machine
+
+| Process | Task | Arti |
+|---|---|---|
+| `NONE` | `UNUSED` | tidak ada process |
+| `ACTIVE` | `READY`/`RUNNING`/`BLOCKED` | hidup |
+| `EXITING` | `TERMINATED` | task mati, resource belum dilepas |
+| `DEAD` | `UNUSED` | resource dilepas; record masih terbaca |
+
+### Exit atomik
+
+`process_exit(status)` hanya menyimpan status; transisi `ACTIVE → EXITING`
+terjadi di dalam region `IF=0` milik `task_exit()` lewat
+`process_mark_exiting_locked()`. Dengan begitu tidak pernah ada observer yang
+melihat process `EXITING` sementara task masih `RUNNING`. Hook berada di
+`task_exit()`, bukan di `process_exit()`, sehingga tetap berjalan bila
+`task_exit()` dipanggil langsung (status default 0). Signature `task_exit()`
+tidak diubah.
+
+### Reklamasi berbasis snapshot
+
+`process_mark_dead_locked(slot, task_state, &rec)` dipanggil di region `IF=0`
+yang sama dengan pelepasan TCB: ia memindahkan `aspace_pml4`, `kstack_va`,
+dan `flags` ke `proc_teardown_t`, **mengosongkan** field itu di tabel, lalu
+menandai `DEAD`. `process_teardown(&rec)` berjalan setelah interrupt
+dipulihkan dan **hanya** membaca record — tidak pernah melakukan lookup ulang
+ke `g_proc[]`/`g_tasks[]`.
+
+Ini menutup race nyata: slot menjadi `UNUSED` sebelum `TASK_RESTORE`, sehingga
+`task_create()` dapat memakai ulang slot itu (dengan generation baru) sebelum
+teardown selesai. Lookup berbasis slot pada titik itu akan mengenai pemilik
+baru; snapshot tidak.
+
+`task_release()` memakai satu record; `task_reap()` memakai array
+`proc_teardown_t[WOS_TASK_MAX]` (32 × 32 B = 1 KiB) di samping `to_free[]`
+(256 B), seluruhnya ~1.3 KiB pada bootstrap stack 16 KiB.
+
+### `process_get_info()`
+
+Snapshot di bawah `irq_save()/irq_restore()`. Menerima `ACTIVE`, `EXITING`,
+dan `DEAD`. Untuk `ACTIVE`/`EXITING` task ID harus cocok; untuk `DEAD` TCB
+sudah `UNUSED` sehingga pemeriksaan itu dilewati — kalau tidak, exit status
+hilang. Tidak mengekspos pointer TCB, alokasi stack, atau context.
+
+### Batas
+
+- **Tidak ada cleanup IPC/sync otomatis**: tidak ada pelacakan kepemilikan.
+- **Tidak ada address space atau kernel stack** pada tahap ini;
+  `aspace_pml4`/`kstack_va` selalu 0 dan teardown bersifat no-op
+  (`proc_teardown_unsupported` harus 0).
+- Tidak ada syscall baru; ABI syscall tidak berubah.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

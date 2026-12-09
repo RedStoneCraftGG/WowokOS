@@ -2809,9 +2809,10 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_syscall.exe` | **272** |
+| `test_process.exe` | **271** |
+| `test_syscall.exe` | 272 |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **27 suite / 11247 assertion, 0 gagal** |
+| **Total** | **28 suite / 11518 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3040,6 +3041,61 @@ sensitivitas gerbang dibuktikan lewat `sys_bad_frame`, bukan lewat crash.
 | Penolakan ISR pada jalur assembly | QEMU (injeksi di handler timer) |
 | Perbaikan frame rusak sebelum IRETQ | QEMU (N8.3.3.2) |
 | Nilai batas `INT64_MAX` dari handler nyata | **tidak diklaim**; hanya guard + helper yang diuji |
+
+## N8.4.2.2 — Process table & lifecycle (CLOSED)
+
+### Cakupan `test_process.c` (271 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Layout snapshot | `sizeof == 40`, offset pid/state/status/flags/aspace/kstack dipin |
+| Awal | seluruh slot `NONE`, invariant 0 |
+| Pembuatan | PID == task ID, ACTIVE, status 0, aspace/kstack 0 |
+| Banyak process | 3 process ACTIVE, tanpa PID ganda |
+| Alokasi gagal | tidak ada record ACTIVE tertinggal |
+| Slot habis | 33rd create gagal, jumlah record tidak bertambah |
+| Query | ACTIVE / EXITING / DEAD, NULL out, PID 0, slot kosong, slot > max, PID basi |
+| Exit | `process_exit(42)` -> TERMINATED + EXITING, status 42 bertahan melewati reap |
+| Exit langsung | status default 0, tetap EXITING |
+| Release | READY, BLOCKED (unlink wait queue), TERMINATED, RUNNING ditolak |
+| Reap | EXITING -> DEAD, record tetap terbaca |
+| Exactly-once | reap kedua tidak memanggil teardown lagi |
+| Slot reuse | A dilepas, B memakai slot sama dengan generation baru, PID A ditolak |
+
+### Kontrol negatif (host)
+
+| Kontrol | Bukti |
+|---|---|
+| Lookup slot pada teardown | slot sudah berisi PID B saat teardown A; assertion "B tidak berubah" bergigi |
+| Double teardown | mark kedua pada slot DEAD tidak memindahkan resource apa pun |
+| PID/generation mismatch | PID lama ditolak, PID baru diterima |
+| Hook exit hilang | tabel process dikosongkan saat task hidup -> `task_check_invariants() != 0` |
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `BOOTOK`, `proc_ok=1`, `proc_status=42` |
+| Pembuatan/reklamasi | `proc_created=46`, `proc_dead=46`, `proc_teardown=46` |
+| Exit atomik | `proc_exiting=43` (task yang benar-benar menjalankan `task_exit`) |
+| Teardown | `proc_teardown_unsupported=0` |
+| PID basi | `proc_rejected_query>=1` |
+| Invarian | `task_invariants=0`, `task_switch_violations=0`, `pf_ok=1` |
+| Syscall | `sys_ok=1`, `sys_calls=151` (tidak berubah) |
+
+### Pemisahan bukti
+
+Host membuktikan kebijakan tabel, snapshot, dan invarian. QEMU membuktikan
+transisi `RUNNING → TERMINATED → EXITING → DEAD` yang sesungguhnya lewat
+`task_exit()` dan context switch assembly, serta reklamasi slot nyata.
+`task_exit()` tidak dikompilasi di host, sehingga transisi itu tidak dapat
+dibuktikan di sana.
+
+### Batas
+
+Tidak ada address space, kernel stack, cleanup IPC/sync otomatis, syscall
+baru, atau perubahan ABI. `proc_teardown_unsupported` di-assert 0 karena
+resource tersebut memang belum dialokasikan.
 
 ## Temuan yang ditunda (status N7.7.6)
 

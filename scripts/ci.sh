@@ -164,6 +164,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-preempt.log") (scheduler preempt
     || { cat "$CI/test-syscall.log"; fail "unit test syscall gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-syscall.log") (syscall: layout, dispatch, counter, MSR)"
 
+"$ROOT/build/test_process.exe" > "$CI/test-process.log" 2>&1 \
+    || { cat "$CI/test-process.log"; fail "unit test process gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-process.log") (process: tabel, snapshot, exit, reklamasi)"
+
 "$ROOT/build/test_input_ipc.exe" > "$CI/test-input-ipc.log" 2>&1 \
     || { cat "$CI/test-input-ipc.log"; fail "unit test input->ipc gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-input-ipc.log") (input -> ipc)"
@@ -643,6 +647,21 @@ grep -q "sys_abi6_bad = 0" "$NORM" || fail "ada register argumen yang berubah (b
 grep -q "sys_task_query_ok = 1" "$NORM" || fail "SYS_TASK_QUERY gagal (state/stack/generation/EINVAL)"
 grep -q "sys_task_query_state = 2" "$NORM" || fail "SYS_TASK_QUERY state bukan RUNNING untuk task berjalan"
 ok "syscall: SYSCALL/IRETQ, frame 176 B (5 nilai), 12 GPR utuh, rsp tepat berulang, regresi jendela return"
+
+# N8.4.2.2: process model.
+grep -q "proc_ok = 1" "$NORM" || fail "demo process model gagal"
+grep -q "proc_status = 42" "$NORM" || fail "exit status process tidak tersimpan"
+grep -q "proc_teardown_unsupported = 0" "$NORM" || fail "teardown menyentuh resource yang belum didukung"
+n_pc=$(sed -n 's/^  proc_created = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+n_pd=$(sed -n 's/^  proc_dead = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+n_pt=$(sed -n 's/^  proc_teardown = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+[ -n "$n_pc" ] && [ -n "$n_pd" ] && [ -n "$n_pt" ] || fail "counter process tidak terbaca"
+[ "$n_pc" -gt 0 ] || fail "tidak ada process yang dibuat"
+[ "$n_pd" -eq "$n_pc" ] || fail "process DEAD ($n_pd) != dibuat ($n_pc)"
+[ "$n_pt" -eq "$n_pc" ] || fail "teardown ($n_pt) != dibuat ($n_pc)"
+n_rq=$(sed -n 's/^  proc_rejected_query = \([0-9]*\)$/\1/p' "$NORM" | tail -1)
+[ -n "$n_rq" ] && [ "$n_rq" -ge 1 ] || fail "PID basi tidak pernah ditolak"
+ok "process: $n_pc dibuat, $n_pd DEAD, $n_pt teardown, status 42, PID basi ditolak"
 
 ok "ipc stress: 2 produsen + 2 konsumen, 8 pesan, FIFO per produsen, tanpa duplikat, invariant 0"
 ok "deferred: callback membuat 2 task, bootstrap menjalankan D1 E1 D2 E2, 6 slice, di-reap"
