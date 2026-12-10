@@ -974,6 +974,8 @@ static void test_snapshot_masks_pending_status(void)
 
 int main(void)
 {
+    /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
+    task_set_kernel_root(0x0000000010000000ULL);
     test_info_layout();
     test_initial_none();
     test_create_basic();

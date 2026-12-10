@@ -10,6 +10,7 @@
  * sehingga task tetap RUNNING setelah task_dispatch() dan g_current tetap
  * menunjuk task sampai task_test_end_run().
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -151,6 +152,118 @@ static int prepare(wos_preempt_plan_t *pl)
     int r = task_preempt_prepare(pl);
     g_if = saved;
     return r;
+}
+
+/* --------------------- N8.4.3.4.2: root address space ------------------ */
+
+/*
+ * Yang dibuktikan di host: plumbing field dan kebijakan pengisian. TIDAK ada
+ * `mov %cr3` di sini - host tidak dapat mengeksekusinya dan tidak memiliki
+ * TLB. Perpindahan CR3 yang sesungguhnya dibuktikan di QEMU.
+ */
+static void test_cr3_plumbing(void)
+{
+    printf("[P29 root address space pada context dan plan]\n");
+
+    /* --- layout: kontrak yang dibaca assembly --- */
+    CHECK_EQ(offsetof(wos_task_context_t, cr3), 80);
+    CHECK_EQ(sizeof(wos_task_context_t), 88);
+    CHECK_EQ(offsetof(wos_task_context_t, rsp), 48);
+    CHECK_EQ(offsetof(wos_task_context_t, rip), 56);
+    CHECK_EQ(offsetof(wos_task_context_t, rflags), 64);
+    CHECK_EQ(offsetof(wos_task_context_t, rdi), 72);
+    CHECK_EQ(offsetof(wos_preempt_plan_t, save_frame), 0);
+    CHECK_EQ(offsetof(wos_preempt_plan_t, to_ctx), 8);
+    CHECK_EQ(offsetof(wos_preempt_plan_t, to_frame), 16);
+    CHECK_EQ(offsetof(wos_preempt_plan_t, kind), 24);
+    CHECK_EQ(offsetof(wos_preempt_plan_t, to_cr3), 32);
+
+    /* --- context awal task membawa root kernel --- */
+    env_reset();
+    uint64_t kroot = task_kernel_root();
+    CHECK(kroot != 0);
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.context.cr3, kroot);
+    CHECK_EQ(ai.ctx_kind, WOS_CTX_COOP);
+
+    /* --- plan COOP: to_cr3 == to_ctx->cr3 --- */
+    CHECK_EQ(task_dispatch(), 1);
+    task_tick();
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK(pl.to_ctx != 0);
+    CHECK_EQ(pl.to_cr3, pl.to_ctx->cr3);
+    CHECK_EQ(pl.to_cr3, kroot);
+
+    /* --- plan IRQ: root diambil dari context task TUJUAN --- */
+    env_reset();
+    a = make_task("a");
+    b = make_task("b");
+    CHECK_EQ(task_dispatch(), 1); /* a RUNNING, queue [b] */
+
+    wos_task_info_t bi;
+    CHECK_EQ(task_get_info(b, &bi), 1);
+    uint64_t frame = (uint64_t)(uintptr_t)(bi.stack_top - WOS_IRQ_FRAME_BYTES);
+    CHECK_EQ(task_test_set_ctx_kind(b, WOS_CTX_IRQ), 1);
+    CHECK_EQ(task_test_set_irq_rsp(b, frame), 1);
+    CHECK_EQ(task_test_irq_frame_valid(b), 1);
+
+    task_tick();
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+    CHECK_EQ(pl.kind, WOS_CTX_IRQ);
+    CHECK_EQ(pl.to_ctx, 0);
+    CHECK_EQ(pl.to_cr3, bi.context.cr3);
+    CHECK_EQ(pl.to_cr3, kroot);
+
+    /* --- layanan bootstrap: root kernel, bukan root task --- */
+    env_reset();
+    a = make_task("a");
+    b = make_task("b");
+    CHECK(a != 0 && b != 0);
+    CHECK_EQ(task_dispatch(), 1);
+    /* Beri task root berbeda supaya "root task" dan "root kernel" dapat
+       dibedakan oleh assertion. */
+    CHECK_EQ(task_test_set_context_cr3(a, 0x0000000020000000ULL), 1);
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    CHECK_EQ(task_test_service_due(), 1);
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK(pl.to_ctx != 0);
+    CHECK_EQ(pl.to_cr3, kroot);
+    CHECK_EQ(pl.to_cr3, pl.to_ctx->cr3);
+    CHECK_EQ(task_test_current_raw(), 0);
+
+    /* --- kontrol negatif: root target 0 harus ditolak, tanpa switch --- */
+    env_reset();
+    a = make_task("a");
+    b = make_task("b");
+    CHECK_EQ(task_dispatch(), 1); /* a RUNNING, queue [b] */
+    CHECK_EQ(task_test_set_context_cr3(b, 0), 1);
+    task_tick();
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 0);
+    CHECK_EQ(task_test_current_raw(), a);      /* tidak berpindah */
+    CHECK_EQ(task_test_queue_count(), 1);      /* b dikembalikan ke queue */
+    CHECK_EQ(task_test_queue_pop(), b);
+
+    /* --- kontrol negatif: task_init menolak tanpa root --- */
+    task_test_reset();
+    task_set_kernel_root(0);
+    CHECK_EQ(task_init(), 0);
+    task_set_kernel_root(kroot);
+    CHECK_EQ(task_init(), 1);
+    CHECK_EQ(task_kernel_root(), kroot);
 }
 
 /* ------------------------------- tests -------------------------------- */
@@ -1013,6 +1126,8 @@ static void test_existing_lifecycle_still_ok(void)
 
 int main(void)
 {
+    /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
+    task_set_kernel_root(0x0000000010000000ULL);
     setvbuf(stdout, NULL, _IONBF, 0);
 
     printf("== unit test host: scheduler preemptive (bookkeeping) ==\n");
@@ -1030,6 +1145,7 @@ int main(void)
     test_bootstrap_skip();
     test_if_required();
     test_run_once_guards();
+    test_cr3_plumbing();
     test_irq_target_plan();
     test_invalid_irq_frame();
     test_irq_frame_bounds();

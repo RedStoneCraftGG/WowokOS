@@ -403,6 +403,7 @@ grep -q "task_input_delivered = 0" "$NORM" || fail "event sudah dikonsumsi sebel
 grep -q "task_input_dropped = 0" "$NORM" || fail "event dibuang saat boot"
 grep -q "task_yields = 10" "$NORM" || fail "jumlah yield bukan 10 (9 demo + 1 self-test)"
 grep -q "task_invariants = 0" "$NORM" || fail "invariant lifecycle/queue dilanggar"
+grep -q "task_root_ok = 1" "$NORM" || fail "scheduler tidak memegang root address space yang sah"
 grep -q "task_demo_ok = 1" "$NORM" || fail "demo scheduler gagal"
 grep -q "task_demo_slices = 12" "$NORM" || fail "jumlah slice demo bukan 12"
 grep -q "task_demo_ran_a = 3" "$NORM" || fail "task A tidak berjalan 3 iterasi"

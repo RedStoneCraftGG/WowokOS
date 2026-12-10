@@ -10,6 +10,8 @@
  * lalu slot dipublikasikan setelah seluruh field siap — tidak ada task
  * setengah jadi yang terlihat.
  */
+#include <stddef.h>
+
 #include "wos/task.h"
 
 #include "wos/kwork.h"
@@ -58,7 +60,7 @@ static wos_task_id_t g_test_block_last_id;
 
 /* Kontrak layout untuk assembly context switch N7.6b.2: tanpa padding dan
  * offset tetap. Bila salah satu gagal, switch tidak boleh ditulis. */
-_Static_assert(sizeof(wos_task_context_t) == 80, "konteks task harus 80 byte");
+_Static_assert(sizeof(wos_task_context_t) == 88, "konteks task harus 88 byte");
 _Static_assert(offsetof(wos_task_context_t, r15) == 0, "offset r15");
 _Static_assert(offsetof(wos_task_context_t, r14) == 8, "offset r14");
 _Static_assert(offsetof(wos_task_context_t, r13) == 16, "offset r13");
@@ -118,6 +120,35 @@ static uint64_t g_stack_bytes;
 
 /* --- context switch (N7.6b.2) --- */
 static wos_task_context_t g_bootstrap_ctx; /* context permanen bootstrap */
+
+/*
+ * N8.4.3.4.2: root PML4 yang dipakai task dan bootstrap. Disimpan sebagai
+ * alamat fisik; TCB tidak pernah memegang handle aspace_t.
+ */
+static uint64_t g_kernel_root;
+
+/*
+ * Kontrak layout yang dibaca assembly. Offset lama tidak boleh bergeser:
+ * task_switch.S memakai 0..72, irq_stubs.S memakai plan+0/8/16/24.
+ */
+_Static_assert(offsetof(wos_task_context_t, cr3) == 80,
+               "cr3 harus berada di offset 80");
+_Static_assert(sizeof(wos_task_context_t) == 88,
+               "wos_task_context_t harus 88 byte (11 x 8)");
+_Static_assert(offsetof(wos_task_context_t, rsp) == 48,
+               "offset rsp adalah kontrak assembly");
+_Static_assert(offsetof(wos_task_context_t, rip) == 56,
+               "offset rip adalah kontrak assembly");
+_Static_assert(offsetof(wos_task_context_t, rflags) == 64,
+               "offset rflags adalah kontrak assembly");
+_Static_assert(offsetof(wos_task_context_t, rdi) == 72,
+               "offset rdi adalah kontrak assembly");
+_Static_assert(offsetof(wos_preempt_plan_t, to_cr3) == 32,
+               "to_cr3 harus berada di offset 32");
+_Static_assert(offsetof(wos_preempt_plan_t, kind) == 24,
+               "offset kind adalah kontrak assembly");
+_Static_assert(offsetof(wos_preempt_plan_t, to_frame) == 16,
+               "offset to_frame adalah kontrak assembly");
 
 /*
  * N8.2.2: identitas current. 0 = bootstrap. Ini SATU-SATUNYA sumber kebenaran
@@ -348,6 +379,16 @@ static void rq_reset(void)
  * [rsp] diisi 0 sebagai placeholder; N7.6b.2 wajib menggantinya dengan
  * trampoline exit sebelum task pertama dijalankan.
  */
+void task_set_kernel_root(uint64_t root_phys)
+{
+    g_kernel_root = root_phys;
+}
+
+uint64_t task_kernel_root(void)
+{
+    return g_kernel_root;
+}
+
 static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *context)
 {
     memset(&t->ctx, 0, sizeof(t->ctx));
@@ -364,6 +405,9 @@ static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *
     t->ctx.rip = task_entry_rip();
     t->ctx.rflags = WOS_TASK_RFLAGS_INIT;
     t->ctx.rdi = (uint64_t)(uintptr_t)context;
+    /* Root awal: kernel. TIDAK memakai 0 sebagai fallback; task_init()
+     * menolak berjalan tanpa root, jadi nilainya selalu sah di sini. */
+    t->ctx.cr3 = g_kernel_root;
 
     *(uint64_t *)(uintptr_t)(t->stack_top - 8) = 0;
 
@@ -381,6 +425,17 @@ int task_init(void)
         TASK_RESTORE(flags);
         return 1;
     }
+
+    /* Root harus sudah diserahkan pemanggil (kernel: aspace_kernel_root()).
+     * Menolak di sini mencegah context terbentuk dengan cr3 == 0. */
+    if (g_kernel_root == 0) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+
+    /* Bootstrap selalu berjalan di address space kernel. */
+    memset(&g_bootstrap_ctx, 0, sizeof(g_bootstrap_ctx));
+    g_bootstrap_ctx.cr3 = g_kernel_root;
 
     memset(g_tasks, 0, sizeof(g_tasks));
     rq_reset();
@@ -1858,6 +1913,14 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
     /* 1) Layanan bootstrap: deadline waktu, mendahului round-robin. Task yang
      *    berjalan tetap masuk TAIL, jadi FIFO tidak berubah. */
     if (g_service_due) {
+        /* N8.4.3.4.2: target layanan adalah bootstrap; root-nya wajib sah
+         * SEBELUM state dikomit. */
+        if (g_bootstrap_ctx.cr3 == 0) {
+            g_preempt_bad_context = sat_inc(g_preempt_bad_context);
+            g_service_ticks = 0;
+            g_service_due = 0;
+            return 0;
+        }
         cur->state = WOS_TASK_READY;
         if (!rq_push(cur->id)) {
             cur->state = WOS_TASK_RUNNING;
@@ -1872,6 +1935,7 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
         plan->to_ctx = &g_bootstrap_ctx;
         plan->to_frame = 0;
         plan->kind = WOS_CTX_COOP;
+        plan->to_cr3 = g_bootstrap_ctx.cr3; /* == root kernel */
         g_service_decisions = sat_inc(g_service_decisions);
 #ifndef WOS_HOST_TEST
         g_service_pending = 1;
@@ -1899,8 +1963,11 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
         return 0;
     }
 
-    /* Validasi sebelum commit: frame IRQ target harus berada di stack-nya. */
-    if (next->ctx_kind == WOS_CTX_IRQ && !ctx_irq_valid(next)) {
+    /* Validasi sebelum commit: frame IRQ target harus berada di stack-nya,
+     * dan root address space target harus sah. Root diambil dari context
+     * kooperatif task tujuan, bukan dari task yang diinterupsi. */
+    if ((next->ctx_kind == WOS_CTX_IRQ && !ctx_irq_valid(next)) ||
+        next->ctx.cr3 == 0) {
         next->state = WOS_TASK_READY;
         (void)rq_push(next_id);
         g_preempt_bad_state = sat_inc(g_preempt_bad_state);
@@ -1930,6 +1997,11 @@ int task_preempt_prepare(wos_preempt_plan_t *plan)
     plan->to_ctx = (next->ctx_kind == WOS_CTX_IRQ) ? 0 : &next->ctx;
     plan->to_frame = (next->ctx_kind == WOS_CTX_IRQ) ? next->irq_rsp : 0;
     plan->kind = next->ctx_kind;
+    /* Root diambil dari context kooperatif task tujuan untuk kedua jenis
+     * transisi: frame interrupt tidak menyimpan root, dan root sebuah task
+     * tidak berubah antara context COOP dan IRQ. Untuk kind == COOP ini
+     * berarti to_cr3 == to_ctx->cr3 secara konstruksi. */
+    plan->to_cr3 = next->ctx.cr3;
     if (next->ctx_kind == WOS_CTX_IRQ)
         g_irq_resume_planned = sat_inc(g_irq_resume_planned);
 
@@ -2521,6 +2593,15 @@ int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp)
 int task_test_irq_frame_valid(wos_task_id_t id)
 {
     return ctx_irq_valid(slot_by_id(id));
+}
+
+int task_test_set_context_cr3(wos_task_id_t id, uint64_t cr3)
+{
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0)
+        return 0;
+    t->ctx.cr3 = cr3;
+    return 1;
 }
 
 int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind)

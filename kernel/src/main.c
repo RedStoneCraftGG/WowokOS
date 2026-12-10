@@ -3093,6 +3093,8 @@ static void dump_task(void)
     kprintf_kv("task_stack_min", WOS_TASK_STACK_MIN);
     kprintf_kv("task_stack_max", WOS_TASK_STACK_MAX);
     kprintf_kv("task_retired", st.retired);
+    /* N8.4.3.4.2: root address space yang dipakai scheduler harus sah. */
+    kprintf_kv("task_root_ok", (task_kernel_root() != 0) ? 1 : 0);
     kprintf_kv("task_created", st.created);
     kprintf_kv("task_rejected_invalid", st.rejected_invalid);
     kprintf_kv("task_rejected_no_slot", st.rejected_no_slot);
@@ -3239,6 +3241,9 @@ void kernel_main(const wos_bootinfo_t *bi)
     vmm_switch(&g_vmm);
     /* N8.4.3.3: catat root kernel (CR3 saat ini) untuk address space. */
     aspace_init((pmm_t *)mem_pmm());
+    /* N8.4.3.4.2: serahkan root kernel ke scheduler. Sumber otoritatifnya
+     * tetap aspace_kernel_root(); task tidak pernah menebak nilainya. */
+    task_set_kernel_root(aspace_kernel_root());
     if (!vmm_post_check(&g_vmm, bi))
         kpanic("akses gagal setelah CR3 switch");
     if (!vmm_read_check())

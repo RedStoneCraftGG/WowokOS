@@ -397,6 +397,8 @@ static void test_two_tasks_do_not_share(void)
 
 int main(void)
 {
+    /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
+    task_set_kernel_root(0x0000000010000000ULL);
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("WowokOS Next - unit test antrean input task\n\n");
 

@@ -103,6 +103,12 @@ typedef enum {
  *          56  rip
  *          64  rflags
  *          72  rdi   (argumen entry; dipulihkan switch sebelum lompat ke rip)
+ *          80  cr3   (N8.4.3.4.2: alamat fisik PML4 root milik task)
+ *
+ * `cr3` ditambahkan sebagai field KESEBELAS di akhir supaya seluruh offset
+ * lama tidak berubah. Ukuran struktur menjadi 88 byte. Nilainya adalah
+ * alamat fisik root, BUKAN handle aspace_t: TCB tidak boleh memegang
+ * kepemilikan address space.
  *
  * rdi disertakan karena entry task menerima `void *context` di RDI menurut
  * ABI System V. Tanpa field ini, switch harus memakai trampoline tambahan.
@@ -118,6 +124,7 @@ typedef struct {
     uint64_t rip;
     uint64_t rflags;
     uint64_t rdi;
+    uint64_t cr3;
 } wos_task_context_t;
 
 typedef struct {
@@ -367,12 +374,22 @@ void task_tick(void);
  *   to_ctx     : context kooperatif tujuan (valid bila kind == COOP).
  *   to_frame   : frame pointer tujuan (valid bila kind == IRQ).
  *   kind       : WOS_CTX_COOP atau WOS_CTX_IRQ.
+ *   to_cr3     : alamat fisik root PML4 tujuan (N8.4.3.4.2). Wajib bukan 0
+ *                pada plan yang valid. Untuk kind == COOP nilainya sama
+ *                dengan to_ctx->cr3; untuk kind == IRQ nilainya diambil dari
+ *                context kooperatif task tujuan, karena frame interrupt
+ *                tidak menyimpan root.
+ *
+ * Layout ini kontrak yang dibaca assembly (irq_stubs.S memakai offset
+ * 0, 8, 16, 24); to_cr3 diletakkan di offset 32, di area padding setelah
+ * `kind`, sehingga offset lama tidak berubah.
  */
 typedef struct {
     uint64_t *save_frame;
     const wos_task_context_t *to_ctx;
     uint64_t to_frame;
     uint32_t kind;
+    uint64_t to_cr3;
 } wos_preempt_plan_t;
 
 /*
@@ -387,6 +404,19 @@ typedef struct {
  * target menjadi RUNNING, dan g_current sudah diperbarui.
  */
 int task_preempt_prepare(wos_preempt_plan_t *plan);
+
+/*
+ * N8.4.3.4.2: root PML4 yang dipakai task dan bootstrap.
+ *
+ * Nilainya disimpan sebagai alamat fisik (bukan aspace_t) sehingga TCB tidak
+ * pernah memegang kepemilikan address space. Sumber otoritatifnya adalah
+ * aspace_kernel_root(); pemanggil kernel menyerahkannya sekali setelah
+ * aspace_init(). Nilai 0 TIDAK pernah dipakai sebagai fallback: task_init()
+ * menolak berjalan tanpa root, dan context yang terbentuk selalu membawa
+ * root yang sah.
+ */
+void task_set_kernel_root(uint64_t root_phys);
+uint64_t task_kernel_root(void);
 
 /*
  * N8.2.3: mengaktifkan preemption timer. Sebelum dipanggil, timer tetap
@@ -671,6 +701,8 @@ int task_test_corrupt_canary(wos_task_id_t id);
 
 /* N8.2.2: memaksa ctx_kind sebuah task untuk menguji cabang plan. */
 int task_test_set_ctx_kind(wos_task_id_t id, uint32_t kind);
+/* N8.4.3.4.2: menulis root context langsung; hanya untuk kontrol negatif. */
+int task_test_set_context_cr3(wos_task_id_t id, uint64_t cr3);
 
 /* N8.2.3: menyetel/memeriksa frame IRQ tersimpan (host test). */
 int task_test_set_irq_rsp(wos_task_id_t id, uint64_t rsp);

@@ -3524,6 +3524,64 @@ Tidak ada CR3 di context task, integrasi scheduler, pemetaan user, atau
 kepemilikan halaman data. `aspace_create` hanya mengalokasikan satu halaman
 root; tabel privat baru muncul saat pemetaan (N8.4.3.2).
 
+## N8.4.3.4.2 — Root address space pada context dan plan
+
+**Belum ada perpindahan CR3.** Milestone ini hanya menyiapkan metadata.
+
+### Layout `wos_task_context_t`
+
+| Offset | Field |
+|---:|---|
+| 0–72 | r15, r14, r13, r12, rbx, rbp, rsp, rip, rflags, rdi (tidak berubah) |
+| **80** | **cr3** — alamat fisik PML4 root milik task |
+| ukuran | **88 byte** |
+
+`cr3` adalah field kesebelas di akhir, sehingga seluruh offset lama tetap.
+Nilai yang disimpan adalah **alamat fisik root**, bukan handle `aspace_t`:
+TCB tidak pernah memegang kepemilikan address space.
+
+### Layout `wos_preempt_plan_t`
+
+| Offset | Field |
+|---:|---|
+| 0 | `save_frame` |
+| 8 | `to_ctx` |
+| 16 | `to_frame` |
+| 24 | `kind` (+4 byte padding) |
+| **32** | **`to_cr3`** |
+
+### Sumber root
+
+| Konteks | Root |
+|---|---|
+| `build_initial_context()` | `task_kernel_root()` |
+| `g_bootstrap_ctx` | `task_kernel_root()` (di-set di `task_init`) |
+| Plan layanan bootstrap | `g_bootstrap_ctx.cr3` — root kernel |
+| Plan round-robin (COOP atau IRQ) | `next->ctx.cr3` — context kooperatif task **tujuan** |
+
+Root task tujuan diambil dari context kooperatifnya, bukan dari task yang
+diinterupsi dan bukan dari CR3 aktif: frame interrupt tidak menyimpan root,
+dan root sebuah task tidak berubah antara context COOP dan IRQ.
+
+`task_kernel_root()` diisi sekali oleh `main.c` dari `aspace_kernel_root()`
+setelah `aspace_init()`. `task_init()` **menolak berjalan** bila root masih 0,
+sehingga tidak ada context yang terbentuk dengan `cr3 == 0`. Nilai 0 tidak
+pernah dipakai sebagai fallback.
+
+### Validasi
+
+- `task_init()` gagal bila root 0.
+- `task_preempt_prepare()` menolak plan bila root target 0 — state
+  dikembalikan (task target kembali ke ready queue, `g_current` tidak
+  berubah) dan `preempt_bad_context`/`preempt_bad_state` dihitung.
+- Layout dijaga `_Static_assert` (`offsetof`/`sizeof`) di `task.c`.
+
+### Batas
+
+Tidak ada `mov %cr3` di assembly, tidak ada perubahan titik switch, dan
+`task_irq_resume()` belum berubah. Perpindahan CR3 sesungguhnya adalah
+N8.4.3.4.3.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

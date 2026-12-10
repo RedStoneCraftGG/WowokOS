@@ -2809,12 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
+| `test_aspace.exe` | 725 |
 | `test_process.exe` | 689 |
-| `test_aspace.exe` | **725** |
+| `test_preempt.exe` | **353** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
-| 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **30 suite / 12754 assertion, 0 gagal** |
+| 26 suite lain (N1–N8.2) | 10673 |
+| **Total** | **30 suite / 12805 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3272,6 +3273,46 @@ lebih dulu, bukan sebagai syarat loop. Sebelumnya, bila wake ISR kebetulan
 sudah terjadi sebelum jendela dibuka, `idle_step()` tidak pernah dipanggil
 dan CPU tidak pernah diberi kesempatan HLT. Assertion tidak dilemahkan:
 `hlt_count` tetap harus naik.
+
+## N8.4.3.4.2 — Root address space pada context/plan (CLOSED)
+
+### Cakupan host (`test_preempt.c`, 302 -> 353 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Layout context | `offsetof(cr3) == 80`, `sizeof == 88`, offset rsp/rip/rflags/rdi tetap |
+| Layout plan | `save_frame`=0, `to_ctx`=8, `to_frame`=16, `kind`=24, `to_cr3`=32 |
+| Context awal | `info.context.cr3 == task_kernel_root()` dan bukan 0 |
+| Plan COOP | `to_cr3 == to_ctx->cr3` |
+| Plan IRQ | `to_cr3 == context task tujuan` (bukan task yang diinterupsi) |
+| Layanan bootstrap | `to_cr3 == root kernel`, berbeda dari root task yang di-preempt |
+| Root 0 | plan ditolak, `g_current` tidak berubah, task target kembali ke queue |
+| `task_init` tanpa root | mengembalikan 0 |
+
+### Kontrol negatif
+
+| Kontrol | Bukti |
+|---|---|
+| Offset salah | `offsetof`/`sizeof` di-assert; field di tempat lain langsung gagal |
+| Context valid dengan cr3 0 | `task_init()` menolak, jadi context tidak pernah terbentuk |
+| `to_cr3` dari task yang diinterupsi | task diberi root berbeda; assertion membandingkan dengan root **tujuan** |
+| Layanan bootstrap memakai root task | task diberi root sintetis berbeda; plan tetap memakai root kernel |
+| `to_cr3` COOP menyimpang dari `to_ctx->cr3` | dibandingkan langsung |
+
+### Batas bukti host
+
+Host tidak mengeksekusi `mov %cr3` dan tidak memiliki TLB. Yang diuji hanya
+plumbing field dan kebijakan pengisian. Perpindahan CR3 sesungguhnya baru
+dibuktikan di QEMU pada N8.4.3.4.3.
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Boot normal | exit 33, `BOOTOK`, `task_root_ok=1` |
+| Regresi | `task_invariants=0`, `blk_hlt_ok=1`, `pf_ok=1`, `sys_ok=1`, `proc_ok=1` |
+
+Perilaku runtime tidak berubah karena CR3 tidak pernah ditulis.
 
 ## Temuan yang ditunda (status N7.7.6)
 
