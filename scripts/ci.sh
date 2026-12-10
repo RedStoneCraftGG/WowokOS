@@ -755,6 +755,33 @@ grep -q "aspace_tables_freed = 4" "$ASPNORM" || fail "tabel privat tidak dibebas
 ok "aspace: root kedua dibuat+dipetakan+dihancurkan, PMM kembali ke baseline"
 
 # ---------------------------------------------------------------- #
+# N8.4.3.4.3: CR3 benar-benar berpindah. Dua address space dengan mapping
+# privat di VA yang sama; root kernel tidak punya VA itu, jadi bila CR3 tidak
+# berpindah task akan fault saat membacanya.
+step "cr3: perpindahan CR3 antar root (demo build)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_CR3" bash "$ROOT/build.sh" \
+    > "$CI/build-cr3.log" 2>&1 \
+    || { tail -20 "$CI/build-cr3.log"; fail "build demo cr3 gagal"; }
+C3LOG="$CI/serial-cr3.log"
+C3NORM="$CI/serial-cr3.norm"
+boot "$C3LOG"
+c3rc=$?
+sed 's/\r$//' "$C3LOG" > "$C3NORM"
+[ "$c3rc" -eq 33 ] || fail "cr3: exit $c3rc, bukan 33"
+grep -q '^BOOTOK$' "$C3NORM" || fail "cr3: BOOTOK tidak muncul"
+grep -q "cr3_demo_ok = 1" "$C3NORM" || fail "demo perpindahan CR3 gagal"
+grep -q "cr3_roots_distinct = 1" "$C3NORM" || fail "root address space tidak berbeda"
+grep -q "cr3_coop_bad = 0" "$C3NORM" || fail "switch cooperative memakai root yang salah"
+grep -q "cr3_coop_seen = 6" "$C3NORM" || fail "jumlah observasi cooperative tidak sesuai"
+grep -q "cr3_pre_bad = 0" "$C3NORM" || fail "preemption memakai root yang salah"
+grep -q "cr3_back_ok = 1" "$C3NORM" || fail "kembali ke bootstrap tidak memakai root kernel"
+n_pf=$(sed -n 's/^  cr3_preempts = \([0-9]*\)$/\1/p' "$C3NORM" | tail -1)
+[ -n "$n_pf" ] && [ "$n_pf" -gt 0 ] || fail "tidak ada preemption nyata pada demo CR3"
+n_ps=$(sed -n 's/^  cr3_pre_seen = \([0-9]*\)$/\1/p' "$C3NORM" | tail -1)
+[ -n "$n_ps" ] && [ "$n_ps" -gt 0 ] || fail "tidak ada observasi CR3 saat preemption"
+ok "cr3: $n_pf preemption, $n_ps observasi root benar, kembali ke root kernel"
+
+# ---------------------------------------------------------------- #
 # N8.4.2.3: hook exit atomik dilewati -> process tidak pernah EXITING.
 step "process: hook exit dilewati (fault injection QEMU)"
 WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_PROC_NO_EXIT_HOOK" bash "$ROOT/build.sh" \

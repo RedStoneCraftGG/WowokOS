@@ -311,7 +311,8 @@ void task_switch_blocked(wos_task_context_t *from,
  * Keduanya INTERNAL: pemanggil wajib IF=0 dan frame sudah tervalidasi.
  */
 void task_irq_resume(uint64_t frame_rsp) __attribute__((noreturn));
-void task_switch_irq_from_coop(wos_task_context_t *from, uint64_t frame_rsp);
+void task_switch_irq_from_coop(wos_task_context_t *from, uint64_t frame_rsp,
+                                uint64_t cr3);
 
 /*
  * Demo/diagnostik N7.7.2: minta handler timer membangunkan `id` pada tick
@@ -416,6 +417,15 @@ int task_preempt_prepare(wos_preempt_plan_t *plan);
  * root yang sah.
  */
 void task_set_kernel_root(uint64_t root_phys);
+
+/*
+ * N8.4.3.4.3: mengikat task ke root address space tertentu. Hanya boleh
+ * untuk task READY yang belum pernah dijalankan - mengubah root task yang
+ * sedang berjalan akan membuat stack/context-nya tidak lagi terpetakan.
+ * Root 0 atau tidak selaras ditolak; tidak ada fallback diam-diam.
+ * Pemilik address space (process) tetap di luar cakupan milestone ini.
+ */
+int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys);
 uint64_t task_kernel_root(void);
 
 /*

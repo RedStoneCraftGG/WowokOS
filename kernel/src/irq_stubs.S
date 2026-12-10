@@ -101,6 +101,16 @@ irq_common:
     popfq
     movq 72(%rsi), %rdi
     movq 48(%rsi), %rsp
+
+    /* N8.4.3.4.3: CR3 target dari plan, dipasang setelah stack target aktif.
+     * Root yang sama dilewati agar TLB tidak dibuang percuma. */
+    movq task_preempt_plan+32(%rip), %rcx
+    movq %cr3, %rdx
+    cmpq %rdx, %rcx
+    je .Lirq_cr3_same
+    movq %rcx, %cr3
+.Lirq_cr3_same:
+
     movq 56(%rsi), %rax
     movl $0, task_switch_guard(%rip)
     sti
@@ -109,6 +119,8 @@ irq_common:
     /* --- IRQ -> IRQ: lanjutkan frame target lewat task_irq_resume --- */
 .Lirq_to_irq:
     movq task_preempt_plan+16(%rip), %rdi
+    /* N8.4.3.4.3: CR3 target untuk jalur resume frame. */
+    movq task_preempt_plan+32(%rip), %rsi
     jmp task_irq_resume
 
 .Lirq_restore:

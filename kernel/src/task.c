@@ -389,6 +389,22 @@ uint64_t task_kernel_root(void)
     return g_kernel_root;
 }
 
+int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys)
+{
+    if (root_phys == 0 || (root_phys & 0xFFFULL) != 0)
+        return 0;
+
+    uint64_t flags = TASK_SAVE();
+    task_slot_t *t = slot_by_id(id);
+    if (t == 0 || t->state != WOS_TASK_READY) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    t->ctx.cr3 = root_phys;
+    TASK_RESTORE(flags);
+    return 1;
+}
+
 static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *context)
 {
     memset(&t->ctx, 0, sizeof(t->ctx));
@@ -1741,7 +1757,7 @@ static int task_start_locked(task_slot_t *t, uint64_t flags)
     if (t->ctx_kind == WOS_CTX_IRQ) {
         if (!ctx_irq_valid(t))
             kpanic("task_start_locked: frame IRQ tidak valid");
-        task_switch_irq_from_coop(&g_bootstrap_ctx, t->irq_rsp);
+        task_switch_irq_from_coop(&g_bootstrap_ctx, t->irq_rsp, t->ctx.cr3);
     } else {
         task_switch(&g_bootstrap_ctx, &t->ctx);
     }

@@ -2393,6 +2393,190 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_ok", g_pf_ok);
 }
 
+#ifdef WOS_DEMO_CR3
+/* --- N8.4.3.4.3: bukti runtime perpindahan CR3 ------------------------ */
+
+/*
+ * Dua address space dengan mapping privat di VA yang SAMA tetapi isi
+ * berbeda. Root kernel tidak memiliki VA itu sama sekali, sehingga bila CR3
+ * tidak benar-benar berpindah, task akan fault saat membacanya - kegagalan
+ * fail-closed, bukan lolos diam-diam.
+ */
+#define CR3_DEMO_VA 0x0000010000000000ULL /* PML4[2], privat */
+#define CR3_MARK_A 0xA11CE00000000001ULL
+#define CR3_MARK_B 0xB0B0000000000002ULL
+#define CR3_COOP_ROUNDS 3u
+#define CR3_PRE_TICKS 6u
+
+static uint64_t g_cr3_kroot;
+static uint64_t g_cr3_ra;
+static uint64_t g_cr3_rb;
+static volatile uint64_t g_cr3_coop_seen;
+static volatile uint64_t g_cr3_coop_bad;
+static volatile uint64_t g_cr3_pre_seen;
+static volatile uint64_t g_cr3_pre_bad;
+static volatile uint64_t g_cr3_preempts;
+static volatile int g_cr3_back_ok;
+static volatile int g_cr3_demo_ok;
+
+static uint64_t cr3_read(void)
+{
+    uint64_t v;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(v));
+    return v & PTE_ADDR_MASK;
+}
+
+static void cr3_check(uint64_t root, uint64_t marker, int pre)
+{
+    uint64_t m = *(volatile uint64_t *)(uintptr_t)CR3_DEMO_VA;
+    if (cr3_read() == root && m == marker) {
+        if (pre)
+            g_cr3_pre_seen++;
+        else
+            g_cr3_coop_seen++;
+    } else {
+        if (pre)
+            g_cr3_pre_bad++;
+        else
+            g_cr3_coop_bad++;
+    }
+}
+
+static void cr3_coop_body(uint64_t root, uint64_t marker)
+{
+    for (uint32_t i = 0; i < CR3_COOP_ROUNDS; i++) {
+        cr3_check(root, marker, 0);
+        task_yield();
+    }
+}
+
+static void cr3_coop_a(void *ctx) { (void)ctx; cr3_coop_body(g_cr3_ra, CR3_MARK_A); }
+static void cr3_coop_b(void *ctx) { (void)ctx; cr3_coop_body(g_cr3_rb, CR3_MARK_B); }
+
+static void cr3_pre_body(uint64_t root, uint64_t marker)
+{
+    uint64_t start = timer_ticks();
+    uint64_t n = 0;
+    while ((timer_ticks() - start) < CR3_PRE_TICKS) {
+        n++;
+        if ((n & 0xFFu) == 0)
+            cr3_check(root, marker, 1);
+    }
+}
+
+static void cr3_pre_a(void *ctx) { (void)ctx; cr3_pre_body(g_cr3_ra, CR3_MARK_A); }
+static void cr3_pre_b(void *ctx) { (void)ctx; cr3_pre_body(g_cr3_rb, CR3_MARK_B); }
+
+static uint64_t cr3_fill_page(uint64_t pa, uint64_t marker)
+{
+    volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)pa;
+    for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+        z[i] = 0;
+    *(uint64_t *)(uintptr_t)pa = marker;
+    return pa;
+}
+
+static void cr3_demo(void)
+{
+    pmm_t *pmm = (pmm_t *)mem_pmm();
+    int ok = 1;
+
+    g_cr3_demo_ok = 0;
+    g_cr3_back_ok = 0;
+    g_cr3_coop_seen = 0;
+    g_cr3_coop_bad = 0;
+    g_cr3_pre_seen = 0;
+    g_cr3_pre_bad = 0;
+    g_cr3_preempts = 0;
+
+    g_cr3_kroot = vmm_active_root();
+
+    aspace_t aa, ab;
+    if (!aspace_create(&aa) || !aspace_create(&ab))
+        return;
+    g_cr3_ra = aa.root_phys;
+    g_cr3_rb = ab.root_phys;
+    ok = ok && g_cr3_ra != g_cr3_kroot;
+    ok = ok && g_cr3_rb != g_cr3_kroot;
+    ok = ok && g_cr3_ra != g_cr3_rb;
+
+    uint64_t da = pmm_alloc(pmm);
+    uint64_t db = pmm_alloc(pmm);
+    if (da == 0 || db == 0)
+        return;
+    cr3_fill_page(da, CR3_MARK_A);
+    cr3_fill_page(db, CR3_MARK_B);
+
+    ok = ok && vmm_map_phys_into(pmm, g_cr3_ra, CR3_DEMO_VA, da, WOS_PAGE_SIZE,
+                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
+    ok = ok && vmm_map_phys_into(pmm, g_cr3_rb, CR3_DEMO_VA, db, WOS_PAGE_SIZE,
+                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
+    /* Root kernel TIDAK punya VA ini: perpindahan CR3 wajib terjadi. */
+    ok = ok && vmm_walk_root(g_cr3_kroot, CR3_DEMO_VA, 0, 0) == 0;
+
+    /* --- Fase 1: cooperative (bootstrap -> task -> task -> bootstrap) --- */
+    wos_task_id_t a = task_create("cr3-a", cr3_coop_a, 0, WOS_TASK_STACK_DEFAULT);
+    wos_task_id_t b = task_create("cr3-b", cr3_coop_b, 0, WOS_TASK_STACK_DEFAULT);
+    ok = ok && a != 0 && b != 0;
+    ok = ok && task_set_aspace_root(a, g_cr3_ra) == 1;
+    ok = ok && task_set_aspace_root(b, g_cr3_rb) == 1;
+
+    pf_drain(PF_LOOP_GUARD);
+    (void)task_reap();
+
+    ok = ok && g_cr3_coop_bad == 0;
+    ok = ok && g_cr3_coop_seen >= (uint64_t)CR3_COOP_ROUNDS * 2u;
+
+    /* Kembali ke bootstrap: CR3 harus root kernel lagi. */
+    g_cr3_back_ok = (cr3_read() == g_cr3_kroot) ? 1 : 0;
+    ok = ok && g_cr3_back_ok;
+
+    /* --- Fase 2: preemption timer antara dua root berbeda -------------- */
+    wos_task_stats_t s0, s1;
+    task_get_stats(&s0);
+
+    a = task_create("cr3-pa", cr3_pre_a, 0, WOS_TASK_STACK_MIN);
+    b = task_create("cr3-pb", cr3_pre_b, 0, WOS_TASK_STACK_MIN);
+    ok = ok && a != 0 && b != 0;
+    ok = ok && task_set_aspace_root(a, g_cr3_ra) == 1;
+    ok = ok && task_set_aspace_root(b, g_cr3_rb) == 1;
+
+    task_preempt_enable();
+    pf_drain(PF_LOOP_GUARD);
+    task_get_stats(&s1);
+
+    g_cr3_preempts = s1.preemptions - s0.preemptions;
+    ok = ok && g_cr3_preempts > 0;
+    ok = ok && g_cr3_pre_bad == 0;
+    ok = ok && g_cr3_pre_seen > 0;
+    ok = ok && cr3_read() == g_cr3_kroot;
+    (void)task_reap();
+
+    /* --- Reklamasi ----------------------------------------------------- */
+    (void)vmm_unmap_into(g_cr3_ra, CR3_DEMO_VA, 1);
+    (void)vmm_unmap_into(g_cr3_rb, CR3_DEMO_VA, 1);
+    ok = ok && aspace_destroy(&aa) == 1;
+    ok = ok && aspace_destroy(&ab) == 1;
+    (void)pmm_free(pmm, da, 1);
+    (void)pmm_free(pmm, db, 1);
+
+    ok = ok && task_check_invariants() == 0;
+    g_cr3_demo_ok = ok;
+}
+
+static void cr3_demo_dump(void)
+{
+    kprintf_kv("cr3_demo_ok", (uint64_t)g_cr3_demo_ok);
+    kprintf_kv("cr3_roots_distinct", (g_cr3_ra != g_cr3_rb && g_cr3_ra != g_cr3_kroot) ? 1 : 0);
+    kprintf_kv("cr3_coop_seen", g_cr3_coop_seen);
+    kprintf_kv("cr3_coop_bad", g_cr3_coop_bad);
+    kprintf_kv("cr3_pre_seen", g_cr3_pre_seen);
+    kprintf_kv("cr3_pre_bad", g_cr3_pre_bad);
+    kprintf_kv("cr3_preempts", g_cr3_preempts);
+    kprintf_kv("cr3_back_ok", (uint64_t)g_cr3_back_ok);
+}
+#endif /* WOS_DEMO_CR3 */
+
 #ifdef WOS_DEMO_ASPACE
 /* --- N8.4.3.3: bukti runtime address space ---------------------------- */
 
@@ -3447,6 +3631,11 @@ void kernel_main(const wos_bootinfo_t *bi)
      * tambahan sebelum demo task menggeser fase tick timer dan membuat
      * jendela HLT pada demo BLOCKED menjadi tidak deterministik. */
     /* DIAG: demo dimatikan sementara. */
+
+#ifdef WOS_DEMO_CR3
+    cr3_demo();
+    cr3_demo_dump();
+#endif
 
 #ifdef WOS_DEMO_ASPACE
     aspace_demo();

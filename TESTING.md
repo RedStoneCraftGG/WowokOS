@@ -2811,11 +2811,11 @@ hardware fisik, VMware, atau SMP.
 |---|---|
 | `test_aspace.exe` | 725 |
 | `test_process.exe` | 689 |
-| `test_preempt.exe` | **353** |
+| `test_preempt.exe` | **378** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 12805 assertion, 0 gagal** |
+| **Total** | **30 suite / 12830 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3313,6 +3313,41 @@ dibuktikan di QEMU pada N8.4.3.4.3.
 | Regresi | `task_invariants=0`, `blk_hlt_ok=1`, `pf_ok=1`, `sys_ok=1`, `proc_ok=1` |
 
 Perilaku runtime tidak berubah karena CR3 tidak pernah ditulis.
+
+## N8.4.3.4.3 — Perpindahan CR3 (CLOSED)
+
+### Cakupan host (`test_preempt.c`, 353 -> 378 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Pengikatan | `task_set_aspace_root` menerima root sah pada task READY |
+| Penolakan | root 0, root tidak selaras, id tidak sah, dan task RUNNING ditolak |
+| Plan COOP | `to_cr3` = root task **tujuan**, bukan task yang berjalan |
+| Layanan bootstrap | `to_cr3` = root kernel meski task punya root lain |
+
+Host tidak mengeksekusi `mov %reg, %cr3`; yang diuji hanya kebijakan.
+
+### Bukti QEMU (`-DWOS_DEMO_CR3`)
+
+| Metrik | Nilai |
+|---|---|
+| `cr3_demo_ok` | 1 |
+| `cr3_roots_distinct` | 1 |
+| `cr3_coop_seen` / `cr3_coop_bad` | 6 / 0 |
+| `cr3_pre_seen` / `cr3_pre_bad` | 8540 / 0 |
+| `cr3_preempts` | 6 |
+| `cr3_back_ok` | 1 |
+| Boot | `BOOTOK`, exit 33 |
+
+Jalur yang dibuktikan: bootstrap → task, task → bootstrap (yield), task
+exit → bootstrap, preemption timer antar dua root berbeda, dan kembali ke
+root kernel. Setiap observasi membaca CR3 **dan** halaman privat yang hanya
+ada di address space task tersebut.
+
+### Batas
+
+Tidak ada lifecycle guard `aspace_destroy`, pengikatan oleh process, user
+mapping, ring 3, PCID/PGE, atau FPU/SSE.
 
 ## Temuan yang ditunda (status N7.7.6)
 

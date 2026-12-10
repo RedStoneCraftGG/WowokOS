@@ -266,6 +266,71 @@ static void test_cr3_plumbing(void)
     CHECK_EQ(task_kernel_root(), kroot);
 }
 
+/* ------------- N8.4.3.4.3: pengikatan root ke task ------------------- */
+
+/*
+ * Host hanya membuktikan kebijakan pengikatan dan bahwa plan membawa root
+ * TUJUAN. Instruksi `mov %reg, %cr3` tidak dapat dieksekusi di host; bukti
+ * perpindahan sesungguhnya ada di QEMU (cr3_demo).
+ */
+static void test_cr3_binding(void)
+{
+    printf("[P30 pengikatan root address space ke task]\n");
+    env_reset();
+
+    uint64_t kroot = task_kernel_root();
+    CHECK(kroot != 0);
+
+    wos_task_id_t a = make_task("a");
+    wos_task_id_t b = make_task("b");
+    CHECK(a != 0 && b != 0);
+
+    /* Root tidak sah ditolak. */
+    CHECK_EQ(task_set_aspace_root(a, 0), 0);
+    CHECK_EQ(task_set_aspace_root(a, 0x1234), 0);
+    CHECK_EQ(task_set_aspace_root(0, 0x20000000ULL), 0);
+
+    uint64_t ra = 0x0000000020000000ULL;
+    uint64_t rb = 0x0000000030000000ULL;
+    CHECK_EQ(task_set_aspace_root(a, ra), 1);
+    CHECK_EQ(task_set_aspace_root(b, rb), 1);
+
+    wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.context.cr3, ra);
+    CHECK_EQ(task_get_info(b, &ai), 1);
+    CHECK_EQ(ai.context.cr3, rb);
+
+    /* Task RUNNING tidak boleh diikat ulang. */
+    CHECK_EQ(task_dispatch(), 1); /* a RUNNING */
+    CHECK_EQ(task_set_aspace_root(a, kroot), 0);
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.context.cr3, ra);
+
+    /* Plan round-robin membawa root TUJUAN (b), bukan root task berjalan. */
+    task_tick();
+    wos_preempt_plan_t pl;
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+    CHECK_EQ(pl.kind, WOS_CTX_COOP);
+    CHECK_EQ(pl.to_cr3, rb);
+    CHECK(pl.to_cr3 != ra);
+    CHECK_EQ(pl.to_cr3, pl.to_ctx->cr3);
+
+    /* Layanan bootstrap tetap memakai root kernel, bukan root task. */
+    env_reset();
+    a = make_task("a");
+    b = make_task("b");
+    CHECK_EQ(task_set_aspace_root(a, ra), 1);
+    CHECK_EQ(task_dispatch(), 1);
+    for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
+        task_tick();
+    memset(&pl, 0, sizeof(pl));
+    CHECK_EQ(prepare(&pl), 1);
+    CHECK_EQ(pl.to_cr3, kroot);
+    CHECK(pl.to_cr3 != ra);
+}
+
 /* ------------------------------- tests -------------------------------- */
 
 static void test_current_identity(void)
@@ -1146,6 +1211,7 @@ int main(void)
     test_if_required();
     test_run_once_guards();
     test_cr3_plumbing();
+    test_cr3_binding();
     test_irq_target_plan();
     test_invalid_irq_frame();
     test_irq_frame_bounds();

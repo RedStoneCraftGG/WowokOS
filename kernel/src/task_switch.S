@@ -85,6 +85,22 @@ task_switch:
 
     movq 72(%rsi), %rdi
     movq 48(%rsi), %rsp
+
+    /*
+     * N8.4.3.4.3: pindahkan CR3 SETELAH stack tujuan terpasang dan SEBELUM
+     * instruksi berikutnya. Urutan ini wajib: rsp target sudah menunjuk
+     * stack di heap kernel (shared PML4[511]), jadi penulisan CR3 tidak
+     * membuat stack yang sedang dipakai hilang. %rcx dan %rdx scratch -
+     * keduanya tidak termasuk context yang disimpan.
+     * Root yang sama dilewati supaya TLB tidak dibuang percuma.
+     */
+    movq 80(%rsi), %rcx
+    movq %cr3, %rdx
+    cmpq %rdx, %rcx
+    je .Lsw_cr3_same
+    movq %rcx, %cr3
+.Lsw_cr3_same:
+
     movq 56(%rsi), %rax
 
     /* Jendela kritis berakhir di sini: register dan stack tujuan sudah utuh. */
@@ -164,6 +180,15 @@ task_switch_blocked:
 
     movq 72(%rsi), %rdi
     movq 48(%rsi), %rsp
+
+    /* N8.4.3.4.3: titik CR3 yang sama dengan task_switch. */
+    movq 80(%rsi), %rcx
+    movq %cr3, %rdx
+    cmpq %rdx, %rcx
+    je .Lblk_cr3_same
+    movq %rcx, %cr3
+.Lblk_cr3_same:
+
     movq 56(%rsi), %rax
 
     movl $0, task_switch_guard(%rip)
@@ -187,6 +212,20 @@ task_switch_blocked:
     .type task_irq_resume, @function
 task_irq_resume:
     movq %rdi, %rsp
+
+    /*
+     * N8.4.3.4.3: %rsi membawa CR3 target (plan+32). Stack frame target
+     * sudah aktif di rsp, jadi seluruh popq di bawah membaca stack yang
+     * benar. %rsi/%rcx/%rdx akan dipulihkan dari frame beberapa instruksi
+     * kemudian, sehingga pemakaiannya di sini tidak merusak context.
+     */
+    movq %rsi, %rcx
+    movq %cr3, %rdx
+    cmpq %rdx, %rcx
+    je .Lres_cr3_same
+    movq %rcx, %cr3
+.Lres_cr3_same:
+
     incq task_irq_resume_count(%rip)
     movl $0, task_switch_guard(%rip)
     popq %r15
@@ -209,7 +248,8 @@ task_irq_resume:
     .size task_irq_resume, .-task_irq_resume
 
 /*
- * void task_switch_irq_from_coop(wos_task_context_t *from, uint64_t frame_rsp);
+ * void task_switch_irq_from_coop(wos_task_context_t *from, uint64_t frame_rsp,
+ *                                uint64_t cr3);
  *
  * COOP -> IRQ: bootstrap (atau context kooperatif lain) men-dispatch task
  * yang sebelumnya di-preempt. Context `from` disimpan sebagai COOP biasa
@@ -237,6 +277,9 @@ task_switch_irq_from_coop:
     movq $0, 72(%rdi)
 
     movq %rsi, %rdi
+    /* N8.4.3.4.3: root target lewat argumen ketiga (%rdx) -> %rsi, sesuai
+     * kontrak task_irq_resume. Tanpa ini %rsi masih berisi alamat frame. */
+    movq %rdx, %rsi
     jmp task_irq_resume
     .size task_switch_irq_from_coop, .-task_switch_irq_from_coop
 

@@ -3582,6 +3582,53 @@ Tidak ada `mov %cr3` di assembly, tidak ada perubahan titik switch, dan
 `task_irq_resume()` belum berubah. Perpindahan CR3 sesungguhnya adalah
 N8.4.3.4.3.
 
+## N8.4.3.4.3 — Perpindahan CR3 di assembly
+
+CR3 kini benar-benar ditulis pada setiap perpindahan context. Nilainya
+diambil dari `wos_task_context_t.cr3` (offset 80) atau
+`wos_preempt_plan_t.to_cr3` (offset 32) — keduanya alamat fisik root PML4.
+
+### Titik perpindahan
+
+| Jalur | Lokasi | Sumber root |
+|---|---|---|
+| Cooperative `task_switch` | `task_switch.S`, setelah `movq 48(%rsi),%rsp` | `80(%rsi)` |
+| Cooperative `task_switch_blocked` | `task_switch.S`, setelah `movq 48(%rsi),%rsp` | `80(%rsi)` |
+| IRQ → COOP | `irq_stubs.S`, setelah `movq 48(%rsi),%rsp` | `task_preempt_plan+32` |
+| IRQ → IRQ | `task_irq_resume`, setelah `movq %rdi,%rsp` | `%rsi` dari `task_preempt_plan+32` |
+| Bootstrap → task (frame IRQ) | `task_switch_irq_from_coop` | argumen ketiga `%rdx` |
+
+Urutannya selalu sama: **stack target dipasang lebih dulu, CR3 ditulis
+kedua**, lalu instruksi berikutnya. Setelah penulisan, satu-satunya memori
+yang disentuh adalah TCB/plan/guard dan stack target — semuanya di
+`PML4[511]` yang dibagi, jadi tidak ada akses ke mapping privat address
+space lama.
+
+Root yang sama dilewati (`cmp` sebelum tulis) supaya TLB tidak dibuang
+percuma. Tidak ada PCID, PGE, global page, atau fallback untuk CR3 nol.
+
+### Bukti runtime
+
+Demo `-DWOS_DEMO_CR3` membuat dua address space dengan halaman privat di VA
+yang **sama** tetapi isi berbeda; root kernel tidak memiliki VA itu sama
+sekali. Bila CR3 tidak berpindah, task akan fault saat membacanya.
+
+| Metrik | Nilai |
+|---|---|
+| `cr3_demo_ok` | 1 |
+| `cr3_roots_distinct` | 1 (tiga root berbeda) |
+| `cr3_coop_seen` / `cr3_coop_bad` | 6 / 0 |
+| `cr3_pre_seen` / `cr3_pre_bad` | 8540 / 0 |
+| `cr3_preempts` | 6 |
+| `cr3_back_ok` | 1 |
+
+### Batas
+
+Tidak ada lifecycle guard `aspace_destroy`, pengikatan address space oleh
+process, pemetaan user, ring 3, kernel stack per process, PCID/PGE, atau
+FPU/SSE. `task_set_aspace_root()` hanya untuk task READY yang belum pernah
+dijalankan.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |
