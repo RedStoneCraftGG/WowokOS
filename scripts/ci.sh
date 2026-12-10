@@ -92,6 +92,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-paging.log") (page table)"
     || { cat "$CI/test-vmm-root.log"; fail "unit test pemetaan berakar gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-root.log") (vmm root: isolasi, validasi, rollback, unmap)"
 
+"$ROOT/build/test_aspace.exe" > "$CI/test-aspace.log" 2>&1 \
+    || { cat "$CI/test-aspace.log"; fail "unit test address space gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-aspace.log") (aspace: create, isolasi, destroy, rollback, stress)"
+
 "$ROOT/build/test_heap.exe" > "$CI/test-heap.log" 2>&1 \
     || { cat "$CI/test-heap.log"; fail "unit test heap gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-heap.log") (heap)"
@@ -726,6 +730,28 @@ grep -q "vmm_root_demo_pa_ok = 1" "$VRNORM" || fail "walk root kedua tidak menge
 grep -q "vmm_root_demo_tables = 3" "$VRNORM" || fail "jumlah halaman tabel root kedua tidak sesuai"
 grep -q "heap_table_pages = 1" "$VRNORM" || fail "vmm-root: pemetaan heap berubah"
 ok "vmm-root: root kedua dipetakan+ditelusuri, CR3 dan root aktif tidak berubah"
+
+# ---------------------------------------------------------------- #
+# N8.4.3.3: address space kedua dibuat, dipetakan, dan dihancurkan tanpa
+# pernah berpindah CR3. Build terpisah agar boot normal tidak berubah.
+step "aspace: create/destroy tanpa CR3 (demo build)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_ASPACE" bash "$ROOT/build.sh" \
+    > "$CI/build-aspace.log" 2>&1 \
+    || { tail -20 "$CI/build-aspace.log"; fail "build demo aspace gagal"; }
+ASPLOG="$CI/serial-aspace.log"
+ASPNORM="$CI/serial-aspace.norm"
+boot "$ASPLOG"
+asprc=$?
+sed 's/\r$//' "$ASPLOG" > "$ASPNORM"
+[ "$asprc" -eq 33 ] || fail "aspace: exit $asprc, bukan 33"
+grep -q '^BOOTOK$' "$ASPNORM" || fail "aspace: BOOTOK tidak muncul"
+grep -q "aspace_demo_ok = 1" "$ASPNORM" || fail "address space kedua gagal dibuat/dihancurkan"
+grep -q "aspace_demo_private_tables = 4" "$ASPNORM" || fail "jumlah tabel privat tidak sesuai"
+grep -q "aspace_demo_map_tables = 3" "$ASPNORM" || fail "pemetaan privat tidak membuat 3 tabel"
+grep -q "aspace_demo_pmm_ok = 1" "$ASPNORM" || fail "akuntansi PMM tidak kembali ke baseline"
+grep -q "aspace_destroyed = 1" "$ASPNORM" || fail "address space tidak dihancurkan"
+grep -q "aspace_tables_freed = 4" "$ASPNORM" || fail "tabel privat tidak dibebaskan seluruhnya"
+ok "aspace: root kedua dibuat+dipetakan+dihancurkan, PMM kembali ke baseline"
 
 # ---------------------------------------------------------------- #
 # N8.4.2.3: hook exit atomik dilewati -> process tidak pernah EXITING.

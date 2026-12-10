@@ -26,6 +26,7 @@
 #include "wos/kwork.h"
 #include "wos/log.h"
 #include "wos/madt.h"
+#include "wos/aspace.h"
 #include "wos/mem.h"
 #include "wos/paging.h"
 #include "wos/pmm.h"
@@ -749,9 +750,19 @@ static void task_demo_block(void)
     idle_get_stats(&is0);
     g_blk_hlt_before = is0.hlt_count;
 
+    /*
+     * N8.4.3.3: idle_step() dijalankan LEBIH DULU, bukan sebagai syarat loop.
+     * Bila wake ISR kebetulan sudah terjadi sebelum jendela pengukuran dibuka
+     * (bergantung fase tick), versi lama tidak pernah memanggil idle_step()
+     * sama sekali sehingga CPU tidak pernah diberi kesempatan HLT dan
+     * assertion gagal karena alasan yang salah. Urutan ini tidak melemahkan
+     * apa pun: hlt_count tetap harus naik.
+     */
     int spins = 0;
-    while (g_blk_isr_ran == 0 && spins < 20000) {
+    for (;;) {
         (void)idle_step();
+        if (g_blk_isr_ran != 0 || spins >= 20000)
+            break;
         (void)task_dispatch();
         spins++;
     }
@@ -2382,6 +2393,102 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_ok", g_pf_ok);
 }
 
+#ifdef WOS_DEMO_ASPACE
+/* --- N8.4.3.3: bukti runtime address space ---------------------------- */
+
+#define ASPACE_DEMO_VA 0x0000010000000000ULL /* PML4[2] */
+
+static volatile int g_asp_demo_ok;
+static volatile uint64_t g_asp_demo_tables;
+static volatile uint64_t g_asp_demo_freed;
+static volatile int g_asp_demo_pmm_ok;
+
+static void aspace_demo(void)
+{
+    pmm_t *pmm = (pmm_t *)mem_pmm();
+    int ok = 1;
+    g_asp_demo_ok = 0;
+    g_asp_demo_pmm_ok = 0;
+
+    uint64_t kr = aspace_kernel_root();
+    uint64_t cr3_before = vmm_active_root();
+    uint64_t free_before = pmm->free_pages;
+
+    aspace_t a;
+    ok = ok && aspace_create(&a) == 1;
+    if (ok) {
+        ok = ok && a.root_phys != kr;
+        ok = ok && (a.root_phys & 0xFFFULL) == 0;
+
+        const uint64_t *kl4 = (const uint64_t *)(uintptr_t)kr;
+        const uint64_t *al4 = (const uint64_t *)(uintptr_t)a.root_phys;
+        ok = ok && al4[0] == kl4[0];
+        ok = ok && al4[511] == kl4[511];
+        ok = ok && (al4[1] & PTE_P) == 0;
+        for (uint32_t i = 2; i < 511; i++)
+            if ((al4[i] & PTE_P) != 0)
+                ok = 0;
+        ok = ok && (al4[0] & PTE_US) == 0;
+        ok = ok && (al4[511] & PTE_US) == 0;
+    }
+
+    /* Petakan satu halaman privat ke root kedua, tanpa berpindah CR3. */
+    uint64_t data = 0;
+    uint64_t tables = 0;
+    if (ok) {
+        data = pmm_alloc(pmm);
+        ok = ok && data != 0;
+    }
+    if (ok) {
+        volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)data;
+        for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+            z[i] = 0;
+        ok = ok && vmm_map_phys_into(pmm, a.root_phys, ASPACE_DEMO_VA, data,
+                                     WOS_PAGE_SIZE, PTE_P | PTE_RW | PTE_NX,
+                                     0, &tables) == 1;
+        g_asp_demo_tables = tables;
+
+        uint64_t pa = 0;
+        ok = ok && vmm_walk_root(a.root_phys, ASPACE_DEMO_VA, &pa, 0) == 1;
+        ok = ok && pa == data;
+        uint64_t dummy = 0;
+        ok = ok && vmm_walk_root(kr, ASPACE_DEMO_VA, &dummy, 0) == 0;
+    }
+
+    /* Root aktif tidak boleh berubah. */
+    ok = ok && vmm_active_root() == cr3_before;
+
+    uint32_t priv = ok ? aspace_private_tables(a.root_phys) : 0;
+
+    if (ok) {
+        ok = ok && aspace_destroy(&a) == 1;
+        ok = ok && a.valid == 0;
+        g_asp_demo_freed = priv;
+    }
+    if (data != 0)
+        (void)pmm_free(pmm, data, 1);
+
+    /* Akuntansi PMM kembali ke baseline. */
+    g_asp_demo_pmm_ok = (pmm->free_pages == free_before) ? 1 : 0;
+    ok = ok && g_asp_demo_pmm_ok;
+    g_asp_demo_ok = ok;
+}
+
+static void aspace_demo_dump(void)
+{
+    aspace_stats_t st;
+    aspace_get_stats(&st);
+    kprintf_kv("aspace_demo_ok", (uint64_t)g_asp_demo_ok);
+    kprintf_kv("aspace_demo_private_tables", g_asp_demo_freed);
+    kprintf_kv("aspace_demo_map_tables", g_asp_demo_tables);
+    kprintf_kv("aspace_demo_pmm_ok", (uint64_t)g_asp_demo_pmm_ok);
+    kprintf_kv("aspace_created", st.created);
+    kprintf_kv("aspace_destroyed", st.destroyed);
+    kprintf_kv("aspace_tables_freed", st.tables_freed);
+    kprintf_kv("aspace_rejected", st.rejected);
+}
+#endif /* WOS_DEMO_ASPACE */
+
 #ifdef WOS_DEMO_VMM_ROOT
 /* --- N8.4.3.2: bukti runtime pemetaan berakar ------------------------- */
 
@@ -3130,6 +3237,8 @@ void kernel_main(const wos_bootinfo_t *bi)
         kpanic("page table baru tidak valid sebelum CR3 switch");
     klog(WOS_LOG_INFO, "page table kernel tervalidasi; memindahkan CR3");
     vmm_switch(&g_vmm);
+    /* N8.4.3.3: catat root kernel (CR3 saat ini) untuk address space. */
+    aspace_init((pmm_t *)mem_pmm());
     if (!vmm_post_check(&g_vmm, bi))
         kpanic("akses gagal setelah CR3 switch");
     if (!vmm_read_check())
@@ -3333,6 +3442,11 @@ void kernel_main(const wos_bootinfo_t *bi)
      * tambahan sebelum demo task menggeser fase tick timer dan membuat
      * jendela HLT pada demo BLOCKED menjadi tidak deterministik. */
     /* DIAG: demo dimatikan sementara. */
+
+#ifdef WOS_DEMO_ASPACE
+    aspace_demo();
+    aspace_demo_dump();
+#endif
 
 #ifdef WOS_DEMO_VMM_ROOT
     /* N8.4.3.2: root kedua dibangun dan ditelusuri tanpa berpindah CR3.

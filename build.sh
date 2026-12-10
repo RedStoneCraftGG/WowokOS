@@ -68,7 +68,7 @@ for f in ${WOS_EXTRA_KERNEL_CFLAGS:-}; do
     esac
 done
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task process sync ipc input_ipc syscall"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task process aspace sync ipc input_ipc syscall"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -169,6 +169,13 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_vmm_root.c" \
           "$ROOT/kernel/src/paging.c"
     echo "   ld  test_vmm_root.exe"
+
+    echo "== unit test host (address space) =="
+    "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_aspace.exe" \
+          "$ROOT/tests/test_aspace.c" \
+          "$ROOT/kernel/src/aspace.c" \
+          "$ROOT/kernel/src/paging.c"
+    echo "   ld  test_aspace.exe"
 
     echo "== unit test host (model task) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task.exe" \

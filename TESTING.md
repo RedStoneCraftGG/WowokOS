@@ -2810,10 +2810,11 @@ hardware fisik, VMware, atau SMP.
 | Suite | Assertion |
 |---|---|
 | `test_process.exe` | 689 |
+| `test_aspace.exe` | **725** |
 | `test_syscall.exe` | 272 |
-| `test_vmm_root.exe` | **93** |
+| `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **29 suite / 12029 assertion, 0 gagal** |
+| **Total** | **30 suite / 12754 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3227,6 +3228,50 @@ Demo ini dibangun terpisah (`-DWOS_DEMO_VMM_ROOT`). Boot normal tidak
 memuatnya agar waktu boot tetap identik dengan baseline: sesi keyboard QMP
 mengirim tombol dengan jeda tetap, sehingga tambahan pekerjaan saat boot
 dapat membuat tombol terantre sebelum shell siap.
+
+## N8.4.3.3 — Address space create/destroy (CLOSED)
+
+### Cakupan `test_aspace.c` (725 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Pembuatan | root baru selaras, bukan root kernel, `PML4[0]`/`PML4[511]` identik, `PML4[1]` kosong, 509 entri privat kosong, tanpa `PTE_US` |
+| Banyak address space | 3 root berbeda, entri bersama sama |
+| Kegagalan alokasi | `create` = 0, objek di-reset, tidak ada halaman bocor |
+| Isolasi | petakan ke A; B dan root kernel identik (`memcmp`), walk masing-masing benar |
+| Penghancuran | root+3 tabel kembali ke arena, halaman data tetap terpakai, subtree bersama tetap terpakai |
+| Penolakan | root kernel, root aktif, penghancuran ganda, objek nol/tidak selaras, klaim `permanent` palsu |
+| Malformed | entri tidak selaras dan `PML4[1]` terisi -> destroy = 0 tanpa membebaskan apa pun |
+| Banyak tabel | 7 halaman tabel privat dibebaskan, 4 halaman data tetap |
+| Stress | 32 siklus create+map+destroy, hitungan halaman kembali ke baseline |
+| Kontrol negatif | membebaskan halaman data manual menurunkan hitungan (assertion tidak hampa); subtree bersama tetap hidup dan masih dipakai root lain |
+
+### Batas bukti host
+
+Host tidak memiliki CR3/TLB: alokator dan root kernel disuntikkan lewat
+`aspace_test_init`, dan "alamat fisik" adalah alamat arena statis. Perilaku
+perangkat keras dan akuntansi PMM nyata dibuktikan di QEMU.
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Address space kedua | `aspace_demo_ok=1` |
+| Tabel privat | `aspace_demo_private_tables=4`, `aspace_demo_map_tables=3` |
+| Akuntansi PMM | `aspace_demo_pmm_ok=1` (kembali ke baseline) |
+| Siklus | `aspace_created=1`, `aspace_destroyed=1`, `aspace_tables_freed=4`, `aspace_rejected=0` |
+| Boot | `BOOTOK`, exit 33 |
+
+Demo dibangun terpisah (`-DWOS_DEMO_ASPACE`) agar boot normal tetap identik
+dengan baseline.
+
+### Perbaikan flake
+
+Jendela pengukuran HLT pada demo `BLOCKED` diubah: `idle_step()` dijalankan
+lebih dulu, bukan sebagai syarat loop. Sebelumnya, bila wake ISR kebetulan
+sudah terjadi sebelum jendela dibuka, `idle_step()` tidak pernah dipanggil
+dan CPU tidak pernah diberi kesempatan HLT. Assertion tidak dilemahkan:
+`hlt_count` tetap harus naik.
 
 ## Temuan yang ditunda (status N7.7.6)
 

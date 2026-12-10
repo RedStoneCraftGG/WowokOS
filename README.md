@@ -3463,6 +3463,67 @@ dan pembebasan halaman PMM serta tiga baris output) dapat membuat tombol
 terantre sebelum shell siap, dan hitungan event task input melenceng dari
 rentang 19..21. Memisahkan demo menjaga boot normal identik dengan baseline.
 
+## N8.4.3.3 — Address space: create/destroy
+
+### Model kepemilikan
+
+| Objek | Pemilik |
+|---|---|
+| Halaman root PML4 | address space itu sendiri |
+| `PML4[0]` (identity 0..8 GiB + LAPIC/IOAPIC MMIO) | address space **kernel** |
+| `PML4[511]` (image kernel + heap + framebuffer) | address space **kernel** |
+| `PML4[2..510]` dan tabel di bawahnya | address space itu sendiri |
+| Halaman data fisik di leaf PTE | **tidak ada** — hanya referensi |
+
+Kepemilikan dinyatakan eksplisit, tidak disimpulkan dari isi entri page
+table. Subtree bersama dibagikan dengan **menyalin nilai entri**, bukan deep
+copy, sehingga tabel di bawahnya tidak pernah dimiliki address space privat.
+
+### API
+
+| Fungsi | Arti |
+|---|---|
+| `aspace_init(pmm_t *)` | catat root kernel dari CR3, siapkan alokator halaman tabel |
+| `aspace_kernel_root()` / `aspace_kernel()` | root dan deskriptor address space kernel |
+| `aspace_create(aspace_t *out)` | alokasi PML4, salin `PML4[0]`/`PML4[511]` |
+| `aspace_destroy(aspace_t *a)` | bebaskan tabel privat lalu root |
+| `aspace_is_valid()` / `aspace_private_tables()` | pemeriksaan dan diagnostik |
+
+`aspace_t` menyimpan `root_phys`, `valid`, dan `permanent`. Root kernel
+bertanda `permanent` dan tidak pernah dapat dihancurkan.
+
+### Pembuatan transaksional
+
+PML4 baru dialokasikan, dinolkan seluruhnya, lalu `PML4[0]` dan `PML4[511]`
+disalin dari root kernel. `PML4[1]` tetap kosong dan `PML4[2..510]` mulai
+kosong. Objek hanya ditandai valid setelah seluruh verifikasi lulus
+(selaras, bukan root kernel, entri bersama identik dan tanpa `PTE_US`,
+`PML4[1]` kosong). Bila gagal, halaman root dikembalikan ke PMM dan `*out`
+di-reset ke keadaan tidak valid.
+
+### Penghancuran
+
+Dua fase. **Fase 1** memvalidasi seluruh subtree privat tanpa membebaskan
+apa pun: `PML4[1]` harus kosong, entri PML4 tidak boleh `PS`, dan setiap
+alamat tabel harus nol-atau-selaras. Bila ada struktur tidak sah,
+penghancuran ditolak dan **tidak satu halaman pun** dibebaskan. **Fase 2**
+membebaskan PT, PD, PDPT, lalu root.
+
+Yang **tidak** pernah dibebaskan: subtree bersama (`PML4[0]`, `PML4[511]`)
+dan halaman data yang dirujuk leaf PTE. `PS` di level PDPT/PD diperlakukan
+sebagai leaf, bukan tabel, sehingga halaman besar tidak pernah dianggap
+halaman tabel.
+
+Penghancuran ditolak untuk: address space kernel, root yang sedang aktif
+(diperiksa di dalam `IF=0`), objek tidak valid, penghancuran ganda, dan
+objek yang mengklaim `permanent` dengan root selain root kernel.
+
+### Batas
+
+Tidak ada CR3 di context task, integrasi scheduler, pemetaan user, atau
+kepemilikan halaman data. `aspace_create` hanya mengalokasikan satu halaman
+root; tabel privat baru muncul saat pemetaan (N8.4.3.2).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |
