@@ -3396,6 +3396,73 @@ switching, pemisahan mapping user/kernel, user stack, kernel stack per
 process, TSS/GDT/IDT, ring 3, SYSRET, ELF loader, syscall pointer, cleanup
 IPC/sync otomatis, FPU/SSE, SMP, thread ganda, parent/child dan `waitpid`.
 
+## N8.4.3.2 — Primitif pemetaan berakar
+
+### Parameter root
+
+`root_phys` adalah **alamat fisik PML4** yang selaras 4096 — bukan pointer
+sembarang. Halaman tabel diakses lewat identity map `PML4[0]`, jadi pemanggil
+wajib memberikan alamat fisik. Kontrak ini divalidasi, bukan diasumsikan:
+root 0 atau tidak selaras ditolak.
+
+### API
+
+| Fungsi | Arti |
+|---|---|
+| `vmm_active_root()` | alamat fisik PML4 aktif (dibaca dari CR3) |
+| `paging_map4k_into(root, va, pa, flags, alloc, *tables)` | petakan satu halaman 4 KiB ke root tertentu |
+| `paging_unmap4k_into(root, va)` | hapus satu pemetaan |
+| `paging_walk_root(root, va, *pa, *flags)` | telusuri root tertentu |
+| `vmm_map_phys_into(pmm, root, va, pa, bytes, flags, *pages, *tables)` | rentang fisik eksplisit |
+| `vmm_map_range_into(pmm, root, va, bytes, *pages, *tables)` | seperti `vmm_map_range` tetapi ke root tertentu |
+| `vmm_unmap_into(root, va, pages)` | hapus rentang |
+| `vmm_walk_root(root, va, *pa, *flags)` | pembungkus `paging_walk_root` |
+
+`vmm_map_range()` sekarang hanya pembungkus yang menargetkan root aktif,
+sehingga perilaku boot tidak berubah.
+
+### TLB
+
+Tidak satu pun fungsi di atas menulis CR3. Invalidasi hanya dilakukan bila
+root yang disentuh **adalah** root aktif (`vmm_active_root()`); root lain
+tidak punya terjemahan di TLB perangkat keras ini. Tidak ada PCID, PGE, atau
+shootdown lintas CPU.
+
+### Alokasi halaman tabel
+
+`paging_alloc_t` memberi `alloc`/`release`. Level PML4/PDPT/PD dibuat bila
+belum ada. Bila alokasi gagal, seluruh halaman tabel yang dibuat oleh
+pemanggilan itu dilepas kembali dan entri induknya dikosongkan — tidak ada
+subtree setengah jadi. Halaman baru selalu dapat diakses lewat identity map,
+karena `PML4[0]` tidak pernah dilepas.
+
+### Unmap
+
+`paging_unmap4k_into` hanya mengosongkan entri leaf. Halaman data **dan**
+halaman tabel tidak dibebaskan: struktur page table saja tidak membuktikan
+kepemilikan, dan subtree bersama (`PML4[0]`, `PML4[511]`) tidak boleh
+disentuh. Reklamasi halaman adalah tugas `aspace_destroy` (N8.4.3.3).
+
+### Validasi
+
+Root nol/tidak selaras, `va`/`pa` tidak selaras, `va` tidak kanonik, flags
+tanpa `P`, flags dengan `PTE_US`, alokator tidak lengkap, dan konflik
+pemetaan semuanya ditolak. `PTE_US` ditolak eksplisit — belum ada pemetaan
+user di milestone ini.
+
+### Batas
+
+Belum ada `aspace_create`/`aspace_destroy`, cloning PML4, CR3 di context
+task, pemetaan user, atau pemindahan MMIO. `PML4[0]` tetap ada dan
+supervisor-only di setiap root.
+
+Demo runtime berada di balik `WOS_DEMO_VMM_ROOT` dan tidak dimuat pada boot
+normal. Alasannya bukan API melainkan ketergantungan waktu sesi keyboard QMP:
+skrip mengirim tombol dengan jeda tetap, sehingga tambahan pekerjaan (alokasi
+dan pembebasan halaman PMM serta tiga baris output) dapat membuat tombol
+terantre sebelum shell siap, dan hitungan event task input melenceng dari
+rentang 19..21. Memisahkan demo menjaga boot normal identik dengan baseline.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

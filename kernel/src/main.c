@@ -27,6 +27,8 @@
 #include "wos/log.h"
 #include "wos/madt.h"
 #include "wos/mem.h"
+#include "wos/paging.h"
+#include "wos/pmm.h"
 #include "wos/vmm.h"
 #include "wos/panic.h"
 #include "wos/ps2.h"
@@ -2380,6 +2382,85 @@ static void task_demo_preempt(void)
     kprintf_kv("pf_ok", g_pf_ok);
 }
 
+#ifdef WOS_DEMO_VMM_ROOT
+/* --- N8.4.3.2: bukti runtime pemetaan berakar ------------------------- */
+
+/*
+ * VA contoh di PML4[2] (wilayah yang disediakan untuk user space nanti).
+ * Tidak dipakai pemetaan lain, jadi root aktif tidak boleh memilikinya.
+ */
+#define VMM_DEMO_VA 0x0000010000000000ULL
+
+static volatile int g_vmm_demo_ok;
+static volatile uint64_t g_vmm_demo_pa;
+static volatile uint64_t g_vmm_demo_tables;
+
+static void vmm_demo_root(void)
+{
+    pmm_t *pmm = (pmm_t *)mem_pmm();
+    int ok = 1;
+    g_vmm_demo_ok = 0;
+    g_vmm_demo_pa = 0;
+    g_vmm_demo_tables = 0;
+
+    uint64_t root = pmm_alloc(pmm);
+    uint64_t data = pmm_alloc(pmm);
+    if (root == 0 || data == 0)
+        return;
+
+    volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)root;
+    for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+        z[i] = 0;
+    z = (volatile uint8_t *)(uintptr_t)data;
+    for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
+        z[i] = 0;
+    ((uint64_t *)(uintptr_t)data)[0] = 0x524F4F5444454D4FULL; /* "ROOTDEMO" */
+
+    uint64_t cr3_before = vmm_active_root();
+    uint64_t *al4 = (uint64_t *)(uintptr_t)cr3_before;
+    uint64_t active_entry_before = al4[PML4_INDEX(VMM_DEMO_VA)];
+
+    uint64_t tables = 0;
+    ok = ok && vmm_map_phys_into(pmm, root, VMM_DEMO_VA, data, WOS_PAGE_SIZE,
+                                 PTE_P | PTE_RW | PTE_NX, 0, &tables) == 1;
+    g_vmm_demo_tables = tables;
+    ok = ok && tables == 3; /* PDPT + PD + PT */
+
+    uint64_t pa = 0;
+    uint64_t fl = 0;
+    ok = ok && vmm_walk_root(root, VMM_DEMO_VA, &pa, &fl) == 1;
+    ok = ok && pa == data;
+    ok = ok && (fl & PTE_RW) != 0;
+    ok = ok && (fl & PTE_US) == 0;
+    ok = ok && (fl & PTE_P) != 0;
+    g_vmm_demo_pa = pa;
+
+    /* Root aktif tidak boleh tersentuh: CR3 sama, entri PML4[2] sama, dan VA
+     * itu tetap tidak terpetakan pada root aktif. */
+    ok = ok && vmm_active_root() == cr3_before;
+    ok = ok && al4[PML4_INDEX(VMM_DEMO_VA)] == active_entry_before;
+    uint64_t dummy = 0;
+    ok = ok && vmm_walk_root(cr3_before, VMM_DEMO_VA, &dummy, 0) == 0;
+
+    /* Reklamasi: root ini murni milik demo, jadi seluruh tabel di bawahnya
+     * boleh dibebaskan (paging_collect_tables menyertakan PML4-nya). */
+    uint64_t tbl[8];
+    uint64_t n = paging_collect_tables((const uint64_t *)(uintptr_t)root, tbl, 8);
+    for (uint64_t i = 0; i < n; i++)
+        (void)pmm_free(pmm, tbl[i], 1);
+    (void)pmm_free(pmm, data, 1);
+
+    g_vmm_demo_ok = ok;
+}
+
+static void vmm_demo_root_dump(void)
+{
+    kprintf_kv("vmm_root_demo_ok", (uint64_t)g_vmm_demo_ok);
+    kprintf_kv("vmm_root_demo_pa_ok", (g_vmm_demo_pa != 0) ? 1 : 0);
+    kprintf_kv("vmm_root_demo_tables", g_vmm_demo_tables);
+}
+#endif /* WOS_DEMO_VMM_ROOT */
+
 /* --- N8.4.2.2: bukti runtime process model ----------------------------- */
 
 static volatile int g_proc_ok;
@@ -3071,6 +3152,8 @@ void kernel_main(const wos_bootinfo_t *bi)
     kprintf_kv("heap_table_pages", heap_tables);
     kheap_dump();
 
+    /* DIAGNOSTIC: demo dimatikan sementara. */
+
     /* --- N7.5b review: audit tipe cache dari IA32_PAT ---
      * Memastikan PCD=1 PWT=1 PAT=0 memang UC, dan bahwa pemetaan lain tidak
      * berubah tipe cache tanpa sengaja. Tidak mengubah konfigurasi apa pun. */
@@ -3244,6 +3327,25 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N8.3.2: syscall dari bootstrap dan dari task yang di-preempt. */
     syscall_demo();
     syscall_dump();
+
+    /* N8.4.3.2: root kedua dibangun dan ditelusuri tanpa berpindah CR3.
+     * Sengaja dijalankan setelah seluruh demo scheduler/IPC: pekerjaan
+     * tambahan sebelum demo task menggeser fase tick timer dan membuat
+     * jendela HLT pada demo BLOCKED menjadi tidak deterministik. */
+    /* DIAG: demo dimatikan sementara. */
+
+#ifdef WOS_DEMO_VMM_ROOT
+    /* N8.4.3.2: root kedua dibangun dan ditelusuri tanpa berpindah CR3.
+     *
+     * Hanya pada build demo khusus. Boot normal sengaja tidak memuatnya:
+     * pekerjaan tambahan (alokasi/bebas halaman PMM + tiga baris output)
+     * menggeser waktu boot, dan sesi keyboard QMP mengirim tombol dengan
+     * jeda tetap sehingga tombol dapat terantre sebelum shell siap. Itu
+     * membuat hitungan event task input melenceng dari rentang 19..21.
+     * Memisahkan demo menjaga boot normal identik dengan baseline. */
+    vmm_demo_root();
+    vmm_demo_root_dump();
+#endif
 
 #ifdef WOS_FAULT_IRQ_CONFLICT
     /*

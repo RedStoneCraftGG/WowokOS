@@ -72,6 +72,33 @@ int vmm_read_check(void);
 int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
                   uint64_t *tables_out);
 
+/*
+ * --- Pemetaan berakar (N8.4.3.2) ---
+ *
+ * `root_phys` adalah ALAMAT FISIK PML4 (selaras 4096). Halaman tabel
+ * diakses lewat identity map PML4[0]; parameter ini bukan pointer sembarang.
+ *
+ * Tidak satu pun fungsi di bawah menulis CR3. Invalidasi TLB hanya
+ * dilakukan bila root yang disentuh adalah root AKTIF; root lain tidak
+ * memiliki terjemahan di TLB perangkat keras ini.
+ */
+uint64_t vmm_active_root(void);
+
+/* Memetakan rentang fisik eksplisit (flags ditentukan pemanggil). */
+int vmm_map_phys_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t pa,
+                      uint64_t bytes, uint64_t flags, uint64_t *pages_out,
+                      uint64_t *tables_out);
+
+/* Seperti vmm_map_range(), tetapi menargetkan root tertentu. */
+int vmm_map_range_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t bytes,
+                       uint64_t *pages_out, uint64_t *tables_out);
+
+/* Menghapus pemetaan; tidak membebaskan halaman data maupun tabel. */
+uint64_t vmm_unmap_into(uint64_t root_phys, uint64_t va, uint64_t pages);
+
+int vmm_walk_root(uint64_t root_phys, uint64_t va, uint64_t *pa_out,
+                  uint64_t *flags_out);
+
 typedef struct {
     uint64_t pages;       /* halaman 4 KiB yang dipetakan/disesuaikan */
     uint64_t split_pages; /* halaman 2 MiB yang dipecah menjadi 4 KiB */

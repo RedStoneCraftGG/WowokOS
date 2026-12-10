@@ -387,74 +387,145 @@ int vmm_read_check(void)
     return 1;
 }
 
-int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
-                  uint64_t *tables_out)
-{
-    if (bytes == 0)
-        return 0;
+/* --- N8.4.3.2: pemetaan berakar -------------------------------------- */
 
+uint64_t vmm_active_root(void)
+{
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    uint64_t *l4 = (uint64_t *)(uintptr_t)(cr3 & PTE_ADDR_MASK);
+    return cr3 & PTE_ADDR_MASK;
+}
 
+static uint64_t vmm_tbl_alloc(void *ctx)
+{
+    return pmm_alloc((pmm_t *)ctx);
+}
+
+static void vmm_tbl_release(void *ctx, uint64_t page)
+{
+    (void)pmm_free((pmm_t *)ctx, page, 1);
+}
+
+int vmm_map_phys_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t pa,
+                      uint64_t bytes, uint64_t flags, uint64_t *pages_out,
+                      uint64_t *tables_out)
+{
+    if (pages_out != 0)
+        *pages_out = 0;
+    if (tables_out != 0)
+        *tables_out = 0;
+    if (pmm == 0 || bytes == 0 || (bytes & 0xFFFULL) != 0)
+        return 0;
+    if (va + bytes < va || pa + bytes < pa)
+        return 0; /* overflow */
+
+    paging_alloc_t al = {vmm_tbl_alloc, vmm_tbl_release, pmm};
+    uint64_t pages = 0;
+    uint64_t tables = 0;
+
+    for (uint64_t off = 0; off < bytes; off += WOS_PAGE_SIZE) {
+        uint64_t t = 0;
+        if (!paging_map4k_into(root_phys, va + off, pa + off, flags, &al, &t)) {
+            /* Berhenti pada kegagalan pertama. Halaman yang sudah terpetakan
+             * dibiarkan, sama seperti perilaku vmm_map_range() sebelumnya;
+             * subtree halaman yang gagal sudah di-rollback oleh
+             * paging_map4k_into(). */
+            if (pages_out != 0)
+                *pages_out = pages;
+            if (tables_out != 0)
+                *tables_out = tables;
+            return 0;
+        }
+        pages++;
+        tables += t;
+    }
+
+    if (pages_out != 0)
+        *pages_out = pages;
+    if (tables_out != 0)
+        *tables_out = tables;
+
+    /* Hanya root aktif yang punya terjemahan di TLB perangkat keras ini. */
+    if (root_phys == vmm_active_root()) {
+        uint64_t self = vmm_active_root();
+        __asm__ volatile("movq %0, %%cr3" ::"r"(self) : "memory");
+    }
+    return 1;
+}
+
+int vmm_map_range_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t bytes,
+                       uint64_t *pages_out, uint64_t *tables_out)
+{
+    if (pages_out != 0)
+        *pages_out = 0;
+    if (tables_out != 0)
+        *tables_out = 0;
+    if (pmm == 0 || bytes == 0)
+        return 0;
+
+    paging_alloc_t al = {vmm_tbl_alloc, vmm_tbl_release, pmm};
     uint64_t pages = 0;
     uint64_t tables = 0;
     uint64_t start = va & ~0xFFFULL;
     uint64_t end = va + bytes;
 
     for (uint64_t a = start; a < end; a += WOS_PAGE_SIZE) {
-        uint64_t e = l4[PML4_INDEX(a)];
-        if ((e & PTE_P) == 0)
-            return 0;
-        uint64_t *pdpt = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
-        e = pdpt[PDPT_INDEX(a)];
-        if ((e & PTE_P) == 0 || (e & PTE_PS))
-            return 0;
-        uint64_t *pd = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
-
-        uint64_t pi = PD_INDEX(a);
-        uint64_t pe = pd[pi];
-        uint64_t *pt;
-
-        if ((pe & PTE_P) == 0) {
-            uint64_t t = pmm_alloc(pmm);
-            if (t == 0)
-                return 0;
-            volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)t;
-            for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
-                z[i] = 0;
-            pt = (uint64_t *)(uintptr_t)t;
-            pt_set(pd, pi, t | PTE_P | PTE_RW);
-            tables++;
-        } else {
-            if (pe & PTE_PS)
-                return 0; /* jangan menimpa halaman besar yang sudah ada */
-            pt = (uint64_t *)(uintptr_t)(pe & PTE_ADDR_MASK);
-        }
-
-        uint64_t idx = PT_INDEX(a);
-        if (pt[idx] & PTE_P)
-            return 0; /* sudah dipetakan: menolak menimpa */
-
         uint64_t pa = pmm_alloc(pmm);
         if (pa == 0)
             return 0;
+
         volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)pa;
         for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
             z[i] = 0;
-        pt_set(pt, idx, pa | PTE_P | PTE_RW | PTE_NX);
+
+        uint64_t t = 0;
+        if (!paging_map4k_into(root_phys, a, pa, PTE_P | PTE_RW | PTE_NX, &al, &t)) {
+            pmm_free(pmm, pa, 1);
+            return 0;
+        }
         pages++;
+        tables += t;
     }
 
-    /* Tidak ada entri lama, tetapi flush tetap dilakukan agar aman. */
-    uint64_t self = cr3;
-    __asm__ volatile("movq %0, %%cr3" ::"r"(self) : "memory");
-
-    if (pages_out)
+    if (pages_out != 0)
         *pages_out = pages;
-    if (tables_out)
+    if (tables_out != 0)
         *tables_out = tables;
+
+    if (root_phys == vmm_active_root()) {
+        uint64_t self = vmm_active_root();
+        __asm__ volatile("movq %0, %%cr3" ::"r"(self) : "memory");
+    }
     return 1;
+}
+
+uint64_t vmm_unmap_into(uint64_t root_phys, uint64_t va, uint64_t pages)
+{
+    uint64_t done = 0;
+    for (uint64_t i = 0; i < pages; i++) {
+        if (!paging_unmap4k_into(root_phys, va + i * WOS_PAGE_SIZE))
+            break;
+        done++;
+    }
+    if (done != 0 && root_phys == vmm_active_root()) {
+        uint64_t self = vmm_active_root();
+        __asm__ volatile("movq %0, %%cr3" ::"r"(self) : "memory");
+    }
+    return done;
+}
+
+int vmm_walk_root(uint64_t root_phys, uint64_t va, uint64_t *pa_out,
+                  uint64_t *flags_out)
+{
+    return paging_walk_root(root_phys, va, pa_out, flags_out);
+}
+
+int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
+                  uint64_t *tables_out)
+{
+    /* Wrapper kompatibel: selalu menargetkan root aktif, sehingga flush TLB
+     * tetap dilakukan seperti sebelumnya. */
+    return vmm_map_range_into(pmm, vmm_active_root(), va, bytes, pages_out, tables_out);
 }
 
 uint64_t vmm_pat_read(void)

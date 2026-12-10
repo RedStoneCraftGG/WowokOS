@@ -88,6 +88,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-pmm.log") (PMM)"
     || { cat "$CI/test-paging.log"; fail "unit test page table gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-paging.log") (page table)"
 
+"$ROOT/build/test_vmm_root.exe" > "$CI/test-vmm-root.log" 2>&1 \
+    || { cat "$CI/test-vmm-root.log"; fail "unit test pemetaan berakar gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-root.log") (vmm root: isolasi, validasi, rollback, unmap)"
+
 "$ROOT/build/test_heap.exe" > "$CI/test-heap.log" 2>&1 \
     || { cat "$CI/test-heap.log"; fail "unit test heap gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-heap.log") (heap)"
@@ -701,6 +705,27 @@ for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE \
     grep -qF "$sig" "$PLOG" || fail "process-fault $pf: gagal karena alasan yang salah"
 done
 ok "process-fault: 9 varian gagal pada assertion yang tepat (sensitif)"
+
+# ---------------------------------------------------------------- #
+# N8.4.3.2: root kedua dibangun dan ditelusuri tanpa berpindah CR3.
+# Demo ini dipisah ke build sendiri supaya boot normal tetap identik
+# dengan baseline (lihat catatan di main.c).
+step "vmm: root kedua tanpa CR3 (demo build)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_VMM_ROOT" bash "$ROOT/build.sh" \
+    > "$CI/build-vmmroot.log" 2>&1 \
+    || { tail -20 "$CI/build-vmmroot.log"; fail "build demo vmm-root gagal"; }
+VRLOG="$CI/serial-vmmroot.log"
+VRNORM="$CI/serial-vmmroot.norm"
+boot "$VRLOG"
+vrrc=$?
+sed 's/\r$//' "$VRLOG" > "$VRNORM"
+[ "$vrrc" -eq 33 ] || fail "vmm-root: exit $vrrc, bukan 33"
+grep -q '^BOOTOK$' "$VRNORM" || fail "vmm-root: BOOTOK tidak muncul"
+grep -q "vmm_root_demo_ok = 1" "$VRNORM" || fail "root kedua tidak dapat dipetakan/ditelusuri tanpa CR3"
+grep -q "vmm_root_demo_pa_ok = 1" "$VRNORM" || fail "walk root kedua tidak mengembalikan alamat fisik yang benar"
+grep -q "vmm_root_demo_tables = 3" "$VRNORM" || fail "jumlah halaman tabel root kedua tidak sesuai"
+grep -q "heap_table_pages = 1" "$VRNORM" || fail "vmm-root: pemetaan heap berubah"
+ok "vmm-root: root kedua dipetakan+ditelusuri, CR3 dan root aktif tidak berubah"
 
 # ---------------------------------------------------------------- #
 # N8.4.2.3: hook exit atomik dilewati -> process tidak pernah EXITING.

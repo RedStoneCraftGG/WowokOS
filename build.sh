@@ -164,6 +164,12 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/paging.c"
     echo "   ld  test_paging.exe"
 
+    echo "== unit test host (pemetaan berakar) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_vmm_root.exe" \
+          "$ROOT/tests/test_vmm_root.c" \
+          "$ROOT/kernel/src/paging.c"
+    echo "   ld  test_vmm_root.exe"
+
     echo "== unit test host (model task) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_task.exe" \
           "$ROOT/tests/test_task.c" \

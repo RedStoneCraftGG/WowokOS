@@ -2809,10 +2809,11 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_process.exe` | **689** |
+| `test_process.exe` | 689 |
 | `test_syscall.exe` | 272 |
+| `test_vmm_root.exe` | **93** |
 | 26 suite lain (N1–N8.2) | 10975 |
-| **Total** | **28 suite / 11936 assertion, 0 gagal** |
+| **Total** | **29 suite / 12029 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3186,6 +3187,46 @@ Host membuktikan counter, snapshot, dan invarian memakai simulasi
 `task_exit()` yang sesungguhnya. `I11` (teardown hanya dari snapshot) tidak
 dapat diperiksa runtime karena snapshot adalah variabel stack; ia dijaga
 oleh kontrol negatif, bukan oleh assertion runtime.
+
+## N8.4.3.2 — Pemetaan berakar (CLOSED)
+
+### Cakupan `test_vmm_root.c` (93 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Petakan ke root asing | sukses, 3 halaman tabel dibuat, walk mengembalikan PA+flags benar |
+| Root lain tidak tersentuh | snapshot `memcmp` root ketiga identik setelah pemetaan |
+| Sensitivitas | memetakan ke root itu MEMANG mengubahnya -> assertion tidak hampa |
+| Isolasi dua root | VA milik A tidak terlihat di B dan sebaliknya |
+| Root tidak sah | 0 dan tidak selaras ditolak |
+| Ketidakselarasan | `va+8`, `pa+8` ditolak |
+| VA tidak kanonik | `0x0000800000000000` ditolak, `0xFFFF800000000000` diterima |
+| Flags | tanpa `P` ditolak, `PTE_US` ditolak |
+| Konflik | pemetaan kedua pada VA sama ditolak tanpa menimpa |
+| Rollback alokasi | gagal di level 1/2/3 -> entri PML4[2] kosong, tidak ada halaman bocor |
+| Unmap | entri hilang, tidak ada halaman dibebaskan, unmap kedua = 0 |
+| Banyak halaman | halaman kedua/ketiga tidak mengalokasikan tabel baru |
+
+### Batas bukti host
+
+Host tidak memiliki CR3 maupun TLB: "root aktif" disimulasikan sebagai root
+ketiga yang harus tetap identik, dan "alamat fisik" adalah alamat di arena
+statis (simulasi identity map). Perilaku perangkat keras dibuktikan di QEMU.
+
+### Bukti QEMU + OVMF
+
+| Skenario | Hasil |
+|---|---|
+| Root kedua dibangun | `vmm_root_demo_ok=1` |
+| Walk root kedua | `vmm_root_demo_pa_ok=1` |
+| Halaman tabel | `vmm_root_demo_tables=3` |
+| CR3 & root aktif | tidak berubah (diperiksa di dalam demo) |
+| Boot | `BOOTOK`, exit 33, `heap_table_pages=1` tidak berubah |
+
+Demo ini dibangun terpisah (`-DWOS_DEMO_VMM_ROOT`). Boot normal tidak
+memuatnya agar waktu boot tetap identik dengan baseline: sesi keyboard QMP
+mengirim tombol dengan jeda tetap, sehingga tambahan pekerjaan saat boot
+dapat membuat tombol terantre sebelum shell siap.
 
 ## Temuan yang ditunda (status N7.7.6)
 

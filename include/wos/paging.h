@@ -73,6 +73,55 @@ int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt);
  * UC bergantung pada IA32_PAT dan diverifikasi di vmm_map_mmio() lewat
  * pat_mmio_is_uc(), bukan diasumsikan.
  */
+/*
+ * --- Pemetaan berakar (N8.4.3.2) ---
+ *
+ * `root_phys` adalah ALAMAT FISIK PML4 yang selaras 4096. Halaman tabel
+ * diakses lewat identity map (PML4[0]), jadi parameter ini bukan pointer
+ * sembarang: pemanggil harus memberikan alamat fisik, bukan alamat virtual.
+ * Kontrak ini divalidasi (bukan diasumsikan): root 0 atau tidak selaras
+ * ditolak.
+ *
+ * Fungsi di bawah TIDAK PERNAH menulis CR3, tidak melakukan flush, dan tidak
+ * menyentuh root lain. Pemanggil yang memetakan ke root AKTIF bertanggung
+ * jawab melakukan invalidasi TLB.
+ */
+typedef struct {
+    uint64_t (*alloc)(void *ctx);            /* halaman fisik baru; 0 = gagal */
+    void (*release)(void *ctx, uint64_t page); /* kembalikan halaman tabel */
+    void *ctx;
+} paging_alloc_t;
+
+/*
+ * Memetakan satu halaman 4 KiB va -> pa dengan flags pada root tertentu.
+ * Level PML4/PDPT/PD dibuat bila belum ada. Entri yang sudah ada TIDAK
+ * ditimpa: konflik mengembalikan 0.
+ *
+ * Bila gagal, seluruh halaman tabel yang dibuat oleh pemanggilan ini
+ * dilepas kembali lewat release() dan entri induknya dikosongkan, sehingga
+ * tidak ada subtree setengah jadi yang tertinggal.
+ * *tables_out (boleh NULL) menerima jumlah halaman tabel yang dibuat.
+ */
+int paging_map4k_into(uint64_t root_phys, uint64_t va, uint64_t pa, uint64_t flags,
+                      const paging_alloc_t *alloc, uint64_t *tables_out);
+
+/*
+ * Menghapus satu pemetaan 4 KiB dari root tertentu. Tidak membebaskan
+ * halaman data maupun halaman tabel: kepemilikan tidak dapat dibuktikan dari
+ * struktur page table saja. 1 = entri dihapus, 0 = tidak ada/ tidak didukung.
+ */
+int paging_unmap4k_into(uint64_t root_phys, uint64_t va);
+
+/* 1 bila va kanonik untuk long mode 48-bit. */
+int paging_va_canonical(uint64_t va);
+
+/*
+ * Menelusuri root tertentu. 1 = terpetakan (4 KiB), 0 = tidak.
+ * *pa_out menerima alamat fisik, *flags_out atribut entri (termasuk NX).
+ */
+int paging_walk_root(uint64_t root_phys, uint64_t va, uint64_t *pa_out,
+                     uint64_t *flags_out);
+
 uint64_t paging_mmio_flags(int nx);
 
 /* 1 bila entri leaf yang sudah ada menunjuk halaman fisik yang berbeda. */
