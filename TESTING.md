@@ -3387,6 +3387,18 @@ Host memakai pemindai referensi palsu; pemindai nyata
 (`task_root_in_use`/`process_root_in_use`) diuji di suite masing-masing dan
 di QEMU. Belum ada pengikatan address space oleh process.
 
+## N8.4.3.4 — CR3 switching & guard (CLOSED)
+
+| Sub | Commit | Bukti utama |
+|---|---|---|
+| .4.2 | `a333f5c` | host: offset/size context & plan, root kernel di semua context |
+| .4.3 | `acd2ba7` | QEMU: `cr3_demo_ok=1`, `cr3_preempts=6`, `cr3_coop_seen=6`, `cr3_back_ok=1` |
+| .4.4 | `aa9cb79` | host: registry 801 assertion; QEMU: `cr3_guard_blocked=1`, `cr3_guard_ok=1`, `cr3_pmm_ok=1` |
+
+**Final:** 30 suite / 12 906 assertion / 0 gagal; CI 106 ok, exit 0.
+Seluruh bukti runtime berasal dari QEMU + OVMF; tidak ada validasi perangkat
+keras atau VMware.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

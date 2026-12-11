@@ -3489,8 +3489,11 @@ copy, sehingga tabel di bawahnya tidak pernah dimiliki address space privat.
 | `aspace_destroy(aspace_t *a)` | bebaskan tabel privat lalu root |
 | `aspace_is_valid()` / `aspace_private_tables()` | pemeriksaan dan diagnostik |
 
-`aspace_t` menyimpan `root_phys`, `valid`, dan `permanent`. Root kernel
-bertanda `permanent` dan tidak pernah dapat dihancurkan.
+Sejak N8.4.3.4.4, `aspace_t` hanya memuat `{slot, gen}`: alamat root tinggal
+di registry dan tidak pernah diekspos lewat handle. Root diperoleh dengan
+`aspace_root_of()`, yang mensyaratkan state `LIVE`. Address space kernel
+memakai slot khusus `WOS_ASPACE_SLOT_KERNEL` dan tidak pernah dapat
+dihancurkan. Lihat bagian N8.4.3.4.4 untuk state machine lengkapnya.
 
 ### Pembuatan transaksional
 
@@ -3689,6 +3692,34 @@ berhasil (`cr3_guard_ok=1`) dan PMM kembali ke baseline (`cr3_pmm_ok=1`).
 
 Belum ada pengikatan address space oleh process (hanya handoff teardown),
 pemetaan user, ring 3, kernel stack per process, PCID/PGE, atau FPU/SSE.
+
+## N8.4.3.4 — CR3 switching & lifecycle guard (CLOSED)
+
+| Sub-milestone | Commit | Isi |
+|---|---|---|
+| N8.4.3.4.1 | audit (tanpa commit) | peta jalur switch dan kontrak integrasi CR3 |
+| N8.4.3.4.2 | `a333f5c` | `ctx.cr3`@80, `plan.to_cr3`@32, root kernel untuk bootstrap |
+| N8.4.3.4.3 | `acd2ba7` | `mov %cr3` pada empat titik switch |
+| N8.4.3.4.4 | `aa9cb79` | registry FREE/LIVE/RETIRED + lifecycle guard |
+
+**Final state:** 30 suite host / 12 906 assertion / 0 gagal; full CI 106 ok,
+exit 0. Boot QEMU: `BOOTOK`, `task_invariants=0`,
+`task_switch_violations=0`, `proc_teardown_unsupported=0`,
+`task_root_ok=1`, `blk_hlt_ok=1`, `pf_ok=1`, `sys_ok=1`, `proc_ok=1`.
+
+**Bukti runtime:** `cr3_demo_ok=1` (tiga root berbeda, cooperative +
+preemption timer), `cr3_guard_blocked=1`, `cr3_guard_ok=1`, `cr3_pmm_ok=1`.
+Seluruh bukti runtime berasal dari QEMU + OVMF; tidak ada validasi perangkat
+keras atau VMware.
+
+**Ditunda ke milestone berikutnya:** pengikatan address space oleh process
+(hanya handoff teardown yang ada), ring 3 dan pemetaan user, kernel stack per
+process/TSS, FPU/SSE context switching, SMP, PCID, PGE, dan NMI/MCE yang
+belum termasuk kontrak switching.
+
+**Kontrak pemanggil:** alamat root hasil `aspace_root_of()` tidak boleh
+disimpan melewati transisi handle ke `RETIRED`; pemetaan dengan alamat root
+basi adalah pelanggaran kontrak, bukan sesuatu yang dapat dicegah API.
 
 ## Temuan yang ditunda (status N7.7.6)
 
