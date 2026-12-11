@@ -182,6 +182,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_task.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task.exe"
 
@@ -190,6 +191,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_task_guard.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_guard.exe"
 
@@ -198,6 +200,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_kwork_task.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_kwork_task.exe"
 
@@ -206,6 +209,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_task_input.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_task_input.exe"
 
@@ -216,6 +220,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/ipc.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_input_ipc.exe"
 
@@ -225,6 +230,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/ipc.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_ipc.exe"
 
@@ -234,6 +240,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_sync.exe"
 
@@ -244,6 +251,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_integration.exe"
 
@@ -254,6 +262,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_lifecycle.exe"
 
@@ -263,6 +272,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_preempt.exe"
 
@@ -276,6 +286,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_process.exe" \
           "$ROOT/tests/test_process.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/sync.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/kwork.c"
@@ -289,6 +300,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
               -o "$BUILD/test_process_fault_$pf.exe" \
               "$ROOT/tests/test_process.c" \
               "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
               "$ROOT/kernel/src/sync.c" \
               "$ROOT/kernel/src/task.c" \
               "$ROOT/kernel/src/kwork.c" \
@@ -301,6 +313,7 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
           "$ROOT/tests/test_waitq.c" \
           "$ROOT/kernel/src/task.c" \
           "$ROOT/kernel/src/process.c" \
+          "$ROOT/kernel/src/aspace.c" \
           "$ROOT/kernel/src/kwork.c"
     echo "   ld  test_waitq.exe"
 

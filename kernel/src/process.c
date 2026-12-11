@@ -13,6 +13,7 @@
  *   - process_teardown() berjalan SETELAH interrupt dipulihkan dan hanya
  *     membaca snapshot proc_teardown_t.
  */
+#include "wos/aspace.h"
 #include "wos/process.h"
 #include "wos/string.h"
 
@@ -224,6 +225,8 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
     rec->pid = 0;
     rec->aspace_pml4 = 0;
     rec->kstack_va = 0;
+    rec->aspace_slot = WOS_ASPACE_SLOT_NONE;
+    rec->aspace_gen = 0;
 
     if (slot >= (uint32_t)WOS_TASK_MAX)
         return;
@@ -261,6 +264,27 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
     rec->aspace_pml4 = p->aspace_pml4;
     rec->kstack_va = p->kstack_va;
 
+    /*
+     * N8.4.3.4.4: pindahkan kepemilikan registry secara ATOMIK dengan
+     * pengosongan record process. Fungsi ini sudah dipanggil dengan IF=0 dan
+     * TCB sudah di-memset oleh pemanggil, sehingga pada titik ini tidak ada
+     * task yang mereferensikan root. Setelah klaim, slot RETIRED: handle
+     * eksternal tidak dapat menyelesaikannya lagi dan aspace_destroy()
+     * menolaknya, jadi record inilah satu-satunya otoritas pembebasan.
+     */
+    if (rec->aspace_pml4 != 0) {
+        aspace_t h;
+        if (aspace_claim_teardown(rec->aspace_pml4, &h)) {
+            rec->aspace_slot = h.slot;
+            rec->aspace_gen = h.gen;
+        } else {
+            /* Tidak ada slot LIVE untuk root ini: bukan milik registry.
+             * Jangan menebak; biarkan process_teardown menghitungnya. */
+            rec->aspace_slot = WOS_ASPACE_SLOT_NONE;
+            rec->aspace_gen = 0;
+        }
+    }
+
     p->flags = 0;
     p->aspace_pml4 = 0;
     p->kstack_va = 0;
@@ -269,6 +293,9 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
      * tidak didukung teardown, sehingga hitungan unsupported harus naik. */
     rec->aspace_pml4 = 0x1000ull;
     rec->flags = WOS_PROC_FLAG_AS_OWNED;
+    /* Slot/gen palsu: aspace_free_retired() harus menolak dan menghitung. */
+    rec->aspace_slot = 1;
+    rec->aspace_gen = 0xDEADBEEFu;
 #endif
 #ifdef WOS_FAULT_PROC_CLEAR_STATUS
     /* Kontrol negatif N8.4.2.3: status akhir dihapus saat transisi DEAD. */
@@ -305,13 +332,43 @@ void process_teardown(const proc_teardown_t *rec)
      * kebocoran diam-diam tidak lolos: CI meng-assert hitungan ini 0.
      * N8.4.3/N8.4.5 wajib mengganti cabang ini dengan pembebasan nyata.
      */
-    if (rec->aspace_pml4 != 0 || rec->kstack_va != 0 ||
+    int unsupported = 0;
+
+    if (rec->aspace_slot != WOS_ASPACE_SLOT_NONE) {
+        aspace_t h;
+        h.slot = rec->aspace_slot;
+        h.gen = rec->aspace_gen;
+        /* Satu-satunya jalur pembebasan address space. Bila pemeriksaan
+         * pra-bebas gagal, aspace_free_retired() tidak membebaskan apa pun
+         * dan slot dibiarkan RETIRED - leak yang tercatat, bukan pembebasan
+         * spekulatif. */
+        if (!aspace_free_retired(&h))
+            unsupported = 1;
+    } else if (rec->aspace_pml4 != 0) {
+        unsupported = 1; /* root tanpa slot registry: tidak boleh ditebak */
+    }
+
+    if (unsupported || rec->kstack_va != 0 ||
         (rec->flags & (WOS_PROC_FLAG_AS_OWNED | WOS_PROC_FLAG_KSTACK_OWNED)) != 0) {
         g_pst.teardown_unsupported = proc_sat_inc(g_pst.teardown_unsupported);
     }
 }
 
 /* --- akses baca --- */
+
+int process_root_in_use(uint64_t root_phys)
+{
+    if (root_phys == 0)
+        return 0;
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++) {
+        const wos_process_t *p = &g_proc[i];
+        if (p->state != WOS_PROC_ACTIVE && p->state != WOS_PROC_EXITING)
+            continue;
+        if (p->aspace_pml4 == root_phys)
+            return 1;
+    }
+    return 0;
+}
 
 const wos_process_t *process_peek(uint32_t slot)
 {

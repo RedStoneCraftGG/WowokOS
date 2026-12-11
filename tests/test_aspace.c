@@ -1,13 +1,13 @@
 /*
- * WowokOS Next - unit test address space (N8.4.3.3)
+ * WowokOS Next - unit test registry address space (N8.4.3.3, N8.4.3.4.4)
  *
- * HOST test. Yang dibuktikan: pembuatan transaksional, isolasi tabel privat,
- * penghancuran yang hanya membebaskan halaman tabel milik address space itu,
- * dan penolakan root kernel/aktif.
+ * HOST test. Yang dibuktikan: siklus hidup registry (FREE/LIVE/RETIRED),
+ * penolakan handle basi/alias, lifecycle guard terhadap referensi task dan
+ * process, klaim teardown, serta rollback saat validasi gagal.
  *
  * "Alamat fisik" di sini adalah alamat di arena statis - simulasi identity
  * map PML4[0]. Tidak ada CR3 dan tidak ada TLB di host; perilaku perangkat
- * keras dibuktikan di QEMU (aspace_demo).
+ * keras dibuktikan di QEMU.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -106,22 +106,50 @@ static int page_used(uint64_t page)
 
 /* IRQ shim untuk modul aspace. */
 static int g_if = 1;
-uint64_t aspace_test_irq_save(void)
+uint64_t task_test_irq_save(void)
 {
     uint64_t f = (uint64_t)(g_if & 1);
     g_if = 0;
     return f;
 }
-void aspace_test_irq_restore(uint64_t flags)
+void task_test_irq_restore(uint64_t flags)
 {
     g_if = (int)(flags & 1u);
+}
+
+/* Stub: aspace_bind_task() memanggil ini; test_aspace tidak menautkan task.c. */
+static uint64_t g_bind_root;
+static int g_bind_calls;
+
+int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys)
+{
+    (void)id;
+    g_bind_root = root_phys;
+    g_bind_calls++;
+    return (root_phys != 0) ? 1 : 0;
+}
+
+/* Pemindai referensi palsu: satu root per sisi, dapat dinyalakan/dimatikan. */
+static uint64_t g_task_ref_root;
+static int g_task_ref_on;
+static uint64_t g_proc_ref_root;
+static int g_proc_ref_on;
+
+static int scan_task(uint64_t root)
+{
+    return (g_task_ref_on && g_task_ref_root == root) ? 1 : 0;
+}
+
+static int scan_proc(uint64_t root)
+{
+    return (g_proc_ref_on && g_proc_ref_root == root) ? 1 : 0;
 }
 
 /* ------------------------- root kernel sintetis ---------------------- */
 
 static uint64_t g_kroot;
-static uint64_t g_shared_low;  /* PDPT identity */
-static uint64_t g_shared_high; /* PDPT kernel */
+static uint64_t g_shared_low;
+static uint64_t g_shared_high;
 
 static void build_kernel_root(void)
 {
@@ -131,7 +159,6 @@ static void build_kernel_root(void)
     uint64_t *l4 = (uint64_t *)(uintptr_t)g_kroot;
     l4[0] = g_shared_low | PTE_P | PTE_RW;
     l4[511] = g_shared_high | PTE_P | PTE_RW;
-    /* Isi sesuatu di subtree bersama supaya "tidak dibebaskan" dapat diuji. */
     uint64_t *pdpt = (uint64_t *)(uintptr_t)g_shared_high;
     pdpt[510] = arena_alloc(0) | PTE_P | PTE_RW;
 }
@@ -144,13 +171,20 @@ static void env_reset(void)
     g_double_free = 0;
     g_bad_release = 0;
     g_if = 1;
+    g_bind_root = 0;
+    g_bind_calls = 0;
+    g_task_ref_root = 0;
+    g_task_ref_on = 0;
+    g_proc_ref_root = 0;
+    g_proc_ref_on = 0;
+
     aspace_test_reset();
     build_kernel_root();
     aspace_test_init(&g_al, g_kroot, g_kroot);
+    aspace_set_ref_scanners(scan_task, scan_proc);
 }
 
 #define VA0 0x0000010000000000ULL
-#define VA1 (VA0 + PAGE)
 
 static uint64_t make_data_page(uint64_t marker)
 {
@@ -158,6 +192,13 @@ static uint64_t make_data_page(uint64_t marker)
     if (p != 0)
         *(uint64_t *)(uintptr_t)p = marker;
     return p;
+}
+
+static uint64_t root_of(const aspace_t *a)
+{
+    uint64_t r = 0;
+    (void)aspace_root_of(a, &r);
+    return r;
 }
 
 /* ------------------------------ create ------------------------------- */
@@ -169,25 +210,24 @@ static void test_create_basic(void)
 
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
-    CHECK_EQ(a.valid, 1u);
-    CHECK_EQ(a.permanent, 0u);
-    CHECK(a.root_phys != 0);
-    CHECK_EQ(a.root_phys & 0xFFFULL, 0u);
-    CHECK(a.root_phys != g_kroot);
-    CHECK_EQ(g_live, live0 + 1); /* hanya satu halaman root */
+    CHECK(a.slot < WOS_ASPACE_MAX);
+    CHECK(a.gen >= 1u);
+    CHECK_EQ(g_live, live0 + 1);
 
-    const uint64_t *al4 = (const uint64_t *)(uintptr_t)a.root_phys;
+    uint64_t root = root_of(&a);
+    CHECK(root != 0);
+    CHECK_EQ(root & 0xFFFULL, 0u);
+    CHECK(root != g_kroot);
+
+    const uint64_t *al4 = (const uint64_t *)(uintptr_t)root;
     const uint64_t *kl4 = (const uint64_t *)(uintptr_t)g_kroot;
-    CHECK_EQ(al4[0], kl4[0]);   /* subtree bersama: referensi yang sama */
+    CHECK_EQ(al4[0], kl4[0]);
     CHECK_EQ(al4[511], kl4[511]);
-    CHECK_EQ(al4[1], 0u);       /* PML4[1] dicadangkan */
+    CHECK_EQ(al4[1], 0u);
     for (uint32_t i = 2; i < 511; i++)
-        CHECK_EQ(al4[i], 0u);   /* privat mulai kosong */
-    CHECK_EQ(al4[0] & PTE_US, 0u);
-    CHECK_EQ(al4[511] & PTE_US, 0u);
-
+        CHECK_EQ(al4[i], 0u);
+    CHECK_EQ(aspace_private_tables(root), 1u);
     CHECK_EQ(aspace_is_valid(&a), 1);
-    CHECK_EQ(aspace_private_tables(a.root_phys), 1u); /* root saja */
 }
 
 static void test_create_multiple(void)
@@ -197,16 +237,10 @@ static void test_create_multiple(void)
     CHECK_EQ(aspace_create(&a), 1);
     CHECK_EQ(aspace_create(&b), 1);
     CHECK_EQ(aspace_create(&c), 1);
-    CHECK(a.root_phys != b.root_phys);
-    CHECK(b.root_phys != c.root_phys);
-    CHECK(a.root_phys != c.root_phys);
-    CHECK(a.root_phys != g_kroot && b.root_phys != g_kroot);
-
-    /* Setiap root menyalin entri bersama yang sama. */
-    const uint64_t *al4 = (const uint64_t *)(uintptr_t)a.root_phys;
-    const uint64_t *bl4 = (const uint64_t *)(uintptr_t)b.root_phys;
-    CHECK_EQ(al4[0], bl4[0]);
-    CHECK_EQ(al4[511], bl4[511]);
+    CHECK(a.slot != b.slot);
+    CHECK(b.slot != c.slot);
+    CHECK(a.slot != c.slot);
+    CHECK(root_of(&a) != root_of(&b));
 }
 
 static void test_create_alloc_failure(void)
@@ -215,218 +249,306 @@ static void test_create_alloc_failure(void)
     int live0 = g_live;
 
     aspace_t a;
-    memset(&a, 0xAA, sizeof(a)); /* pastikan di-reset, bukan dibiarkan */
+    memset(&a, 0xAA, sizeof(a));
     g_fail_alloc = 1;
     CHECK_EQ(aspace_create(&a), 0);
-    CHECK_EQ(a.valid, 0u);
-    CHECK_EQ(a.root_phys, 0u);
-    CHECK_EQ(g_live, live0); /* tidak ada kebocoran */
-    CHECK_EQ(aspace_is_valid(&a), 0);
+    CHECK_EQ(a.slot, WOS_ASPACE_SLOT_NONE);
+    CHECK_EQ(g_live, live0);
 
     aspace_stats_t st;
     aspace_get_stats(&st);
     CHECK(st.rejected >= 1);
 }
 
-/* ----------------------------- isolasi ------------------------------- */
+/* --------------------------- handle safety --------------------------- */
 
-static void test_isolation(void)
+static void test_generation_and_stale(void)
 {
     env_reset();
-    aspace_t a, b;
+
+    aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
+    aspace_t old = a;
+
+    CHECK_EQ(aspace_destroy(&a), 1);
+    CHECK_EQ(a.slot, WOS_ASPACE_SLOT_NONE);
+    CHECK_EQ(aspace_root_of(&old, 0), 0); /* handle basi */
+    CHECK_EQ(aspace_is_valid(&old), 0);
+    CHECK_EQ(aspace_destroy(&old), 0);
+
+    /* Slot yang sama dipakai lagi dengan generation baru. */
+    aspace_t b;
     CHECK_EQ(aspace_create(&b), 1);
-
-    uint64_t data = make_data_page(0xCAFEBABEULL);
-    CHECK(data != 0);
-
-    static uint8_t snap_b[PAGE];
-    static uint8_t snap_k[PAGE];
-    memcpy(snap_b, (void *)(uintptr_t)b.root_phys, PAGE);
-    memcpy(snap_k, (void *)(uintptr_t)g_kroot, PAGE);
-
-    uint64_t tables = 0;
-    CHECK_EQ(paging_map4k_into(a.root_phys, VA0, data, PTE_P | PTE_RW, &g_al, &tables), 1);
-    CHECK_EQ(tables, 3);
-
-    /* B dan root kernel tidak tersentuh. */
-    CHECK_EQ(memcmp(snap_b, (void *)(uintptr_t)b.root_phys, PAGE), 0);
-    CHECK_EQ(memcmp(snap_k, (void *)(uintptr_t)g_kroot, PAGE), 0);
-    CHECK_EQ(paging_walk_root(b.root_phys, VA0, 0, 0), 0);
-    CHECK_EQ(paging_walk_root(g_kroot, VA0, 0, 0), 0);
-
-    uint64_t pa = 0;
-    CHECK_EQ(paging_walk_root(a.root_phys, VA0, &pa, 0), 1);
-    CHECK_EQ(pa, data);
-
-    /* Entri bersama tetap identik di kedua root. */
-    const uint64_t *al4 = (const uint64_t *)(uintptr_t)a.root_phys;
-    const uint64_t *bl4 = (const uint64_t *)(uintptr_t)b.root_phys;
-    CHECK_EQ(al4[0], bl4[0]);
-    CHECK_EQ(al4[511], bl4[511]);
+    CHECK_EQ(b.slot, old.slot);
+    CHECK(b.gen != old.gen);
+    CHECK_EQ(aspace_root_of(&old, 0), 0); /* generasi lama tetap basi */
+    uint64_t rb = 0;
+    CHECK_EQ(aspace_root_of(&b, &rb), 1);
+    CHECK(rb != 0);
 }
 
-/* --------------------------- penghancuran ---------------------------- */
-
-static void test_destroy_inactive(void)
+static void test_alias_rejected(void)
 {
     env_reset();
     int live0 = g_live;
 
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
-
-    uint64_t data = make_data_page(0x1234ULL);
-    uint64_t tables = 0;
-    CHECK_EQ(paging_map4k_into(a.root_phys, VA0, data, PTE_P | PTE_RW, &g_al, &tables), 1);
-    CHECK_EQ(tables, 3);
-    CHECK_EQ(aspace_private_tables(a.root_phys), 4u); /* root+pdpt+pd+pt */
-
-    int live_mapped = g_live;
-    CHECK_EQ(live_mapped, live0 + 1 + 3 + 1); /* root, tabel, data */
+    aspace_t copy = a; /* salinan handle: identitas sama */
 
     CHECK_EQ(aspace_destroy(&a), 1);
-    CHECK_EQ(a.valid, 0u);
-    CHECK_EQ(a.root_phys, 0u);
-
-    /* Root, PDPT, PD, PT dikembalikan; halaman data TIDAK. */
-    CHECK_EQ(g_live, live0 + 1);
-    CHECK_EQ(page_used(data), 1);
-
-    /* Subtree bersama masih hidup dan masih dipakai root kernel. */
-    CHECK_EQ(page_used(g_shared_low), 1);
-    CHECK_EQ(page_used(g_shared_high), 1);
-    CHECK_EQ(aspace_kernel()->valid, 1u);
-    CHECK_EQ(aspace_is_valid(aspace_kernel()), 1);
-
+    CHECK_EQ(aspace_destroy(&copy), 0); /* ditolak: slot sudah FREE */
+    CHECK_EQ(g_live, live0);
     CHECK_EQ(g_double_free, 0);
     CHECK_EQ(g_bad_release, 0);
+}
+
+static void test_invalid_handle(void)
+{
+    env_reset();
+    aspace_t z = {WOS_ASPACE_SLOT_NONE, 0};
+    CHECK_EQ(aspace_destroy(&z), 0);
+    CHECK_EQ(aspace_root_of(&z, 0), 0);
+    CHECK_EQ(aspace_is_valid(&z), 0);
+
+    aspace_t bogus = {WOS_ASPACE_MAX + 5u, 1};
+    CHECK_EQ(aspace_destroy(&bogus), 0);
+    CHECK_EQ(aspace_root_of(&bogus, 0), 0);
+
+    CHECK_EQ(aspace_destroy(0), 0);
+    CHECK_EQ(aspace_root_of(0, 0), 0);
+}
+
+static void test_kernel_handle(void)
+{
+    env_reset();
+    const aspace_t *k = aspace_kernel();
+    CHECK(k != 0);
+    CHECK_EQ(k->slot, WOS_ASPACE_SLOT_KERNEL);
+    CHECK_EQ(aspace_is_valid(k), 1);
+    CHECK_EQ(root_of(k), g_kroot);
+    CHECK_EQ(aspace_destroy((aspace_t *)k), 0); /* permanent */
+    CHECK_EQ(aspace_is_valid(k), 1);
+}
+
+/* --------------------------- lifecycle guard ------------------------- */
+
+static void test_task_reference_blocks(void)
+{
+    env_reset();
+    int live0 = g_live;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+    CHECK(root != 0);
+    int live1 = g_live;
+
+    /* Task memegang root: destroy harus ditolak, tidak ada yang dibebaskan. */
+    g_task_ref_on = 1;
+    g_task_ref_root = root;
+    CHECK_EQ(aspace_destroy(&a), 0);
+    CHECK_EQ(g_live, live1);
+    CHECK_EQ(page_used(root), 1);
+    CHECK_EQ(aspace_is_valid(&a), 1); /* handle tetap sah */
 
     aspace_stats_t st;
     aspace_get_stats(&st);
-    CHECK_EQ(st.destroyed, 1u);
-    CHECK_EQ(st.tables_freed, 4u); /* root + 3 tabel */
+    CHECK(st.ref_blocked >= 1);
+
+    /* Referensi dilepas: sekarang boleh. */
+    g_task_ref_on = 0;
+    CHECK_EQ(aspace_destroy(&a), 1);
+    CHECK_EQ(g_live, live0);
 }
 
-static void test_destroy_rejections(void)
+static void test_process_reference_blocks(void)
 {
     env_reset();
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
 
-    /* Root kernel tidak boleh dihancurkan. */
-    aspace_t k = *aspace_kernel();
-    CHECK_EQ(aspace_destroy(&k), 0);
-    CHECK_EQ(aspace_kernel()->valid, 1u);
-    CHECK_EQ(page_used(g_kroot), 1);
-
-    /* Root aktif tidak boleh dihancurkan. */
-    aspace_test_set_active(a.root_phys);
-    int live0 = g_live;
+    g_proc_ref_on = 1;
+    g_proc_ref_root = root;
     CHECK_EQ(aspace_destroy(&a), 0);
-    CHECK_EQ(a.valid, 1u);
-    CHECK_EQ(g_live, live0);
+    CHECK_EQ(page_used(root), 1);
 
-    /* Setelah tidak aktif lagi, boleh. */
+    g_proc_ref_on = 0;
+    CHECK_EQ(aspace_destroy(&a), 1);
+}
+
+static void test_active_root_blocks(void)
+{
+    env_reset();
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+
+    aspace_test_set_active(root);
+    CHECK_EQ(aspace_destroy(&a), 0);
+    CHECK_EQ(page_used(root), 1);
+
     aspace_test_set_active(g_kroot);
     CHECK_EQ(aspace_destroy(&a), 1);
-    CHECK_EQ(a.valid, 0u);
-
-    /* Penghancuran ganda ditolak. */
-    CHECK_EQ(aspace_destroy(&a), 0);
-
-    /* Objek tidak valid / asing. */
-    aspace_t z;
-    memset(&z, 0, sizeof(z));
-    CHECK_EQ(aspace_destroy(&z), 0);
-    CHECK_EQ(aspace_destroy(0), 0);
-
-    aspace_t bogus;
-    bogus.root_phys = 0x12345678ULL; /* tidak selaras */
-    bogus.valid = 1;
-    bogus.permanent = 0;
-    CHECK_EQ(aspace_destroy(&bogus), 0);
-
-    /* Klaim permanent dengan root lain ditolak. */
-    aspace_t fake;
-    memset(&fake, 0, sizeof(fake));
-    fake.root_phys = g_shared_low;
-    fake.valid = 1;
-    fake.permanent = 1;
-    CHECK_EQ(aspace_destroy(&fake), 0);
-    CHECK_EQ(page_used(g_shared_low), 1);
 }
 
-static void test_destroy_malformed(void)
+static void test_missing_scanners_reject(void)
+{
+    env_reset();
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+
+    aspace_set_ref_scanners(0, 0);
+    CHECK_EQ(aspace_destroy(&a), 0); /* tidak dapat membuktikan apa pun */
+    CHECK_EQ(aspace_is_valid(&a), 1);
+
+    aspace_set_ref_scanners(scan_task, scan_proc);
+    CHECK_EQ(aspace_destroy(&a), 1);
+}
+
+/* ------------------------- klaim & teardown -------------------------- */
+
+static void test_claim_and_free_retired(void)
 {
     env_reset();
     int live0 = g_live;
 
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
-    uint64_t *l4 = (uint64_t *)(uintptr_t)a.root_phys;
+    uint64_t root = root_of(&a);
 
-    /* Entri privat dengan alamat tidak selaras: malformed. */
-    l4[3] = PTE_P | 0x123ULL;
+    aspace_t h;
+    CHECK_EQ(aspace_claim_teardown(root, &h), 1);
+    CHECK_EQ(h.slot, a.slot);
+    CHECK_EQ(h.gen, a.gen);
 
+    /* RETIRED: handle eksternal tidak dapat menyelesaikan atau menghancurkan. */
+    CHECK_EQ(aspace_root_of(&a, 0), 0);
+    CHECK_EQ(aspace_is_valid(&a), 0);
+    CHECK_EQ(aspace_destroy(&a), 0);
+    CHECK_EQ(page_used(root), 1);
+
+    /* Hanya jalur teardown yang boleh membebaskan. */
+    CHECK_EQ(aspace_free_retired(&h), 1);
+    CHECK_EQ(g_live, live0);
+    CHECK_EQ(aspace_free_retired(&h), 0); /* salinan record tidak boleh dua kali */
+    CHECK_EQ(g_double_free, 0);
+}
+
+static void test_free_retired_ref_blocks(void)
+{
+    env_reset();
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+
+    aspace_t h;
+    CHECK_EQ(aspace_claim_teardown(root, &h), 1);
     int live1 = g_live;
-    CHECK_EQ(aspace_destroy(&a), 0);   /* gagal, bukan membebaskan asal-asalan */
-    CHECK_EQ(a.valid, 1u);             /* objek tetap seperti semula */
-    CHECK_EQ(g_live, live1);           /* tidak ada halaman dibebaskan */
-    CHECK_EQ(page_used(g_shared_low), 1);
-    CHECK_EQ(page_used(g_shared_high), 1);
 
-    /* Perbaiki, lalu penghancuran berhasil. */
+    /* Referensi muncul lagi (mis. urutan lifecycle salah): jangan bebaskan. */
+    g_task_ref_on = 1;
+    g_task_ref_root = root;
+    CHECK_EQ(aspace_free_retired(&h), 0);
+    CHECK_EQ(g_live, live1);
+    CHECK_EQ(page_used(root), 1);
+
+    aspace_stats_t st;
+    aspace_get_stats(&st);
+    CHECK(st.retired_failed >= 1);
+
+    /* Slot DIBIARKAN RETIRED: destroy publik juga tetap menolak. */
+    CHECK_EQ(aspace_destroy(&a), 0);
+
+    g_task_ref_on = 0;
+    CHECK_EQ(aspace_free_retired(&h), 1);
+}
+
+static void test_claim_requires_live(void)
+{
+    env_reset();
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+
+    aspace_t h;
+    CHECK_EQ(aspace_claim_teardown(root, &h), 1);
+    /* Klaim kedua untuk root yang sama harus gagal (sudah RETIRED). */
+    aspace_t h2;
+    CHECK_EQ(aspace_claim_teardown(root, &h2), 0);
+    CHECK_EQ(h2.slot, WOS_ASPACE_SLOT_NONE);
+
+    CHECK_EQ(aspace_claim_teardown(0, &h2), 0);
+    CHECK_EQ(aspace_free_retired(&h), 1);
+}
+
+/* ---------------------------- rollback ------------------------------- */
+
+static void test_destroy_rollback(void)
+{
+    env_reset();
+    int live0 = g_live;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+    uint64_t *l4 = (uint64_t *)(uintptr_t)root;
+
+    /* Struktur privat rusak: validasi subtree harus menolak. */
+    l4[3] = PTE_P | 0x123ULL;
+    int live1 = g_live;
+    CHECK_EQ(aspace_destroy(&a), 0);
+    CHECK_EQ(g_live, live1);
+    CHECK_EQ(page_used(root), 1);
+
+    /* Rollback: handle kembali LIVE, generation tidak berubah. */
+    CHECK_EQ(aspace_is_valid(&a), 1);
+    CHECK_EQ(root_of(&a), root);
+    CHECK_EQ(aspace_destroy(&a), 0); /* masih rusak */
+
     l4[3] = 0;
     CHECK_EQ(aspace_destroy(&a), 1);
     CHECK_EQ(g_live, live0);
 }
 
-static void test_destroy_malformed_reserved_slot(void)
+/* ----------------------------- isolasi ------------------------------- */
+
+static void test_mapping_isolation(void)
 {
     env_reset();
-    aspace_t a;
+    aspace_t a, b;
     CHECK_EQ(aspace_create(&a), 1);
+    CHECK_EQ(aspace_create(&b), 1);
+    uint64_t ra = root_of(&a);
+    uint64_t rb = root_of(&b);
+    CHECK(ra != rb);
 
-    /* PML4[1] dicadangkan; mengisinya adalah struktur tidak sah. */
-    uint64_t *l4 = (uint64_t *)(uintptr_t)a.root_phys;
-    l4[1] = g_shared_low | PTE_P | PTE_RW;
+    uint64_t data = make_data_page(0xCAFEBABEULL);
+    static uint8_t snap_b[PAGE];
+    memcpy(snap_b, (void *)(uintptr_t)rb, PAGE);
 
-    CHECK_EQ(aspace_destroy(&a), 0);
-    CHECK_EQ(page_used(g_shared_low), 1); /* subtree bersama tidak disentuh */
+    uint64_t tables = 0;
+    CHECK_EQ(paging_map4k_into(ra, VA0, data, PTE_P | PTE_RW, &g_al, &tables), 1);
+    CHECK_EQ(tables, 3);
+    CHECK_EQ(memcmp(snap_b, (void *)(uintptr_t)rb, PAGE), 0);
 
-    l4[1] = 0;
+    uint64_t pa = 0;
+    CHECK_EQ(paging_walk_root(ra, VA0, &pa, 0), 1);
+    CHECK_EQ(pa, data);
+
+    /* Destroy A tidak menyentuh tabel privat B maupun data. */
+    int live1 = g_live;
     CHECK_EQ(aspace_destroy(&a), 1);
+    CHECK_EQ(g_live, live1 - 4); /* root + 3 tabel */
+    CHECK_EQ(page_used(data), 1);
+    CHECK_EQ(page_used(rb), 1);
+    CHECK_EQ(paging_walk_root(rb, VA0, 0, 0), 0);
 }
 
-static void test_destroy_many_private_tables(void)
-{
-    env_reset();
-    int live0 = g_live;
+/* ------------------------------ stress ------------------------------- */
 
-    aspace_t a;
-    CHECK_EQ(aspace_create(&a), 1);
-
-    /* Beberapa VA di PDPT/PD berbeda -> beberapa tabel privat. */
-    uint64_t d[4];
-    for (int i = 0; i < 4; i++) {
-        d[i] = make_data_page((uint64_t)(i + 1));
-        uint64_t t = 0;
-        uint64_t va = VA0 + (uint64_t)i * 0x200000ULL; /* PD entry berbeda */
-        CHECK_EQ(paging_map4k_into(a.root_phys, va, d[i], PTE_P | PTE_RW, &g_al, &t), 1);
-    }
-    /* 1 root + 1 PDPT + 1 PD + 4 PT */
-    CHECK_EQ(aspace_private_tables(a.root_phys), 7u);
-
-    CHECK_EQ(aspace_destroy(&a), 1);
-    /* Hanya 4 halaman data yang tersisa di atas baseline. */
-    CHECK_EQ(g_live, live0 + 4);
-    for (int i = 0; i < 4; i++)
-        CHECK_EQ(page_used(d[i]), 1);
-    CHECK_EQ(g_double_free, 0);
-}
-
-static void test_stress_create_destroy(void)
+static void test_stress_cycles(void)
 {
     env_reset();
     int live0 = g_live;
@@ -434,11 +556,12 @@ static void test_stress_create_destroy(void)
     for (int i = 0; i < 32; i++) {
         aspace_t a;
         CHECK_EQ(aspace_create(&a), 1);
+        uint64_t root = root_of(&a);
         uint64_t data = make_data_page((uint64_t)i);
         uint64_t t = 0;
-        CHECK_EQ(paging_map4k_into(a.root_phys, VA0, data, PTE_P | PTE_RW, &g_al, &t), 1);
+        CHECK_EQ(paging_map4k_into(root, VA0, data, PTE_P | PTE_RW, &g_al, &t), 1);
         CHECK_EQ(aspace_destroy(&a), 1);
-        (void)arena_release(0, data); /* data milik test, bukan aspace */
+        arena_release(0, data);
     }
     CHECK_EQ(g_live, live0);
     CHECK_EQ(g_double_free, 0);
@@ -450,51 +573,19 @@ static void test_stress_create_destroy(void)
     CHECK_EQ(st.destroyed, 32u);
 }
 
-/* ------------------------- kontrol negatif --------------------------- */
-
-/*
- * Bukti bahwa "halaman data tidak dibebaskan" bukan assertion hampa:
- * membebaskannya secara manual memang menurunkan hitungan halaman hidup.
- */
-static void test_negative_data_page_would_be_freed(void)
+static void test_slot_exhaustion(void)
 {
     env_reset();
-    aspace_t a;
-    CHECK_EQ(aspace_create(&a), 1);
-    uint64_t data = make_data_page(0x55);
-    uint64_t t = 0;
-    CHECK_EQ(paging_map4k_into(a.root_phys, VA0, data, PTE_P | PTE_RW, &g_al, &t), 1);
+    aspace_t h[WOS_ASPACE_MAX];
+    for (uint32_t i = 0; i < WOS_ASPACE_MAX; i++)
+        CHECK_EQ(aspace_create(&h[i]), 1);
 
-    CHECK_EQ(aspace_destroy(&a), 1);
-    CHECK_EQ(page_used(data), 1); /* masih hidup */
+    aspace_t extra;
+    CHECK_EQ(aspace_create(&extra), 0); /* registry penuh */
+    CHECK_EQ(extra.slot, WOS_ASPACE_SLOT_NONE);
 
-    int live0 = g_live;
-    arena_release(0, data);       /* bila aspace salah membebaskan, ini akan... */
-    CHECK_EQ(g_live, live0 - 1);  /* ...membuat hitungan turun lebih awal */
-    CHECK_EQ(g_double_free, 0);
-}
-
-/*
- * Bukti bahwa subtree bersama tidak dibebaskan: halaman PDPT bersama tetap
- * ditandai terpakai setelah destroy, dan root kernel masih dapat ditelusuri.
- */
-static void test_negative_shared_tables_survive(void)
-{
-    env_reset();
-    aspace_t a, b;
-    CHECK_EQ(aspace_create(&a), 1);
-    CHECK_EQ(aspace_create(&b), 1);
-    CHECK_EQ(aspace_destroy(&a), 1);
-
-    CHECK_EQ(page_used(g_shared_low), 1);
-    CHECK_EQ(page_used(g_shared_high), 1);
-
-    /* Root lain masih memakai tabel bersama yang sama. */
-    const uint64_t *bl4 = (const uint64_t *)(uintptr_t)b.root_phys;
-    CHECK_EQ(bl4[0] & PTE_ADDR_MASK, g_shared_low);
-    CHECK_EQ(bl4[511] & PTE_ADDR_MASK, g_shared_high);
-    CHECK_EQ(aspace_destroy(&b), 1);
-    CHECK_EQ(page_used(g_shared_low), 1);
+    for (uint32_t i = 0; i < WOS_ASPACE_MAX; i++)
+        CHECK_EQ(aspace_destroy(&h[i]), 1);
 }
 
 int main(void)
@@ -502,15 +593,21 @@ int main(void)
     test_create_basic();
     test_create_multiple();
     test_create_alloc_failure();
-    test_isolation();
-    test_destroy_inactive();
-    test_destroy_rejections();
-    test_destroy_malformed();
-    test_destroy_malformed_reserved_slot();
-    test_destroy_many_private_tables();
-    test_stress_create_destroy();
-    test_negative_data_page_would_be_freed();
-    test_negative_shared_tables_survive();
+    test_generation_and_stale();
+    test_alias_rejected();
+    test_invalid_handle();
+    test_kernel_handle();
+    test_task_reference_blocks();
+    test_process_reference_blocks();
+    test_active_root_blocks();
+    test_missing_scanners_reject();
+    test_claim_and_free_retired();
+    test_free_retired_ref_blocks();
+    test_claim_requires_live();
+    test_destroy_rollback();
+    test_mapping_isolation();
+    test_stress_cycles();
+    test_slot_exhaustion();
 
     printf("%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

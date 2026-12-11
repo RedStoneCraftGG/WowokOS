@@ -2418,6 +2418,9 @@ static volatile uint64_t g_cr3_pre_bad;
 static volatile uint64_t g_cr3_preempts;
 static volatile int g_cr3_back_ok;
 static volatile int g_cr3_demo_ok;
+static volatile int g_cr3_guard_blocked;
+static volatile int g_cr3_guard_ok;
+static volatile int g_cr3_pmm_ok;
 
 static uint64_t cr3_read(void)
 {
@@ -2464,6 +2467,8 @@ static void cr3_pre_body(uint64_t root, uint64_t marker)
     }
 }
 
+static void cr3_exit_task(void *ctx) { (void)ctx; }
+
 static void cr3_pre_a(void *ctx) { (void)ctx; cr3_pre_body(g_cr3_ra, CR3_MARK_A); }
 static void cr3_pre_b(void *ctx) { (void)ctx; cr3_pre_body(g_cr3_rb, CR3_MARK_B); }
 
@@ -2488,14 +2493,19 @@ static void cr3_demo(void)
     g_cr3_pre_seen = 0;
     g_cr3_pre_bad = 0;
     g_cr3_preempts = 0;
+    g_cr3_guard_blocked = 0;
+    g_cr3_guard_ok = 0;
+    g_cr3_pmm_ok = 0;
 
     g_cr3_kroot = vmm_active_root();
 
     aspace_t aa, ab;
     if (!aspace_create(&aa) || !aspace_create(&ab))
         return;
-    g_cr3_ra = aa.root_phys;
-    g_cr3_rb = ab.root_phys;
+    ok = ok && aspace_root_of(&aa, &g_cr3_ra) == 1;
+    ok = ok && aspace_root_of(&ab, &g_cr3_rb) == 1;
+    if (!ok)
+        return;
     ok = ok && g_cr3_ra != g_cr3_kroot;
     ok = ok && g_cr3_rb != g_cr3_kroot;
     ok = ok && g_cr3_ra != g_cr3_rb;
@@ -2518,8 +2528,8 @@ static void cr3_demo(void)
     wos_task_id_t a = task_create("cr3-a", cr3_coop_a, 0, WOS_TASK_STACK_DEFAULT);
     wos_task_id_t b = task_create("cr3-b", cr3_coop_b, 0, WOS_TASK_STACK_DEFAULT);
     ok = ok && a != 0 && b != 0;
-    ok = ok && task_set_aspace_root(a, g_cr3_ra) == 1;
-    ok = ok && task_set_aspace_root(b, g_cr3_rb) == 1;
+    ok = ok && aspace_bind_task(a, &aa) == 1;
+    ok = ok && aspace_bind_task(b, &ab) == 1;
 
     pf_drain(PF_LOOP_GUARD);
     (void)task_reap();
@@ -2538,8 +2548,8 @@ static void cr3_demo(void)
     a = task_create("cr3-pa", cr3_pre_a, 0, WOS_TASK_STACK_MIN);
     b = task_create("cr3-pb", cr3_pre_b, 0, WOS_TASK_STACK_MIN);
     ok = ok && a != 0 && b != 0;
-    ok = ok && task_set_aspace_root(a, g_cr3_ra) == 1;
-    ok = ok && task_set_aspace_root(b, g_cr3_rb) == 1;
+    ok = ok && aspace_bind_task(a, &aa) == 1;
+    ok = ok && aspace_bind_task(b, &ab) == 1;
 
     task_preempt_enable();
     pf_drain(PF_LOOP_GUARD);
@@ -2560,6 +2570,31 @@ static void cr3_demo(void)
     (void)pmm_free(pmm, da, 1);
     (void)pmm_free(pmm, db, 1);
 
+    /* --- Fase 3: lifecycle guard -------------------------------------- */
+    aspace_t gc;
+    uint64_t free_before = pmm->free_pages;
+    ok = ok && aspace_create(&gc) == 1;
+    wos_task_id_t g = task_create("cr3-g", cr3_exit_task, 0, WOS_TASK_STACK_MIN);
+    ok = ok && g != 0;
+    ok = ok && aspace_bind_task(g, &gc) == 1;
+
+    /* Task READY masih memegang root: destroy harus DITOLAK. */
+    int blocked = (aspace_destroy(&gc) == 0) ? 1 : 0;
+    g_cr3_guard_blocked = blocked;
+    ok = ok && blocked;
+    ok = ok && aspace_is_valid(&gc);
+
+    /* Jalankan sampai exit lalu reap: referensi TCB hilang. */
+    pf_drain(PF_LOOP_GUARD);
+    (void)task_reap();
+
+    /* Sekarang boleh dihancurkan, dan akuntansi PMM kembali ke baseline. */
+    int freed_ok = (aspace_destroy(&gc) == 1) ? 1 : 0;
+    g_cr3_guard_ok = freed_ok;
+    ok = ok && freed_ok;
+    g_cr3_pmm_ok = (pmm->free_pages == free_before) ? 1 : 0;
+    ok = ok && g_cr3_pmm_ok;
+
     ok = ok && task_check_invariants() == 0;
     g_cr3_demo_ok = ok;
 }
@@ -2574,6 +2609,9 @@ static void cr3_demo_dump(void)
     kprintf_kv("cr3_pre_bad", g_cr3_pre_bad);
     kprintf_kv("cr3_preempts", g_cr3_preempts);
     kprintf_kv("cr3_back_ok", (uint64_t)g_cr3_back_ok);
+    kprintf_kv("cr3_guard_blocked", (uint64_t)g_cr3_guard_blocked);
+    kprintf_kv("cr3_guard_ok", (uint64_t)g_cr3_guard_ok);
+    kprintf_kv("cr3_pmm_ok", (uint64_t)g_cr3_pmm_ok);
 }
 #endif /* WOS_DEMO_CR3 */
 
@@ -2599,13 +2637,15 @@ static void aspace_demo(void)
     uint64_t free_before = pmm->free_pages;
 
     aspace_t a;
+    uint64_t a_root = 0;
     ok = ok && aspace_create(&a) == 1;
+    ok = ok && aspace_root_of(&a, &a_root) == 1;
     if (ok) {
-        ok = ok && a.root_phys != kr;
-        ok = ok && (a.root_phys & 0xFFFULL) == 0;
+        ok = ok && a_root != kr;
+        ok = ok && (a_root & 0xFFFULL) == 0;
 
         const uint64_t *kl4 = (const uint64_t *)(uintptr_t)kr;
-        const uint64_t *al4 = (const uint64_t *)(uintptr_t)a.root_phys;
+        const uint64_t *al4 = (const uint64_t *)(uintptr_t)a_root;
         ok = ok && al4[0] == kl4[0];
         ok = ok && al4[511] == kl4[511];
         ok = ok && (al4[1] & PTE_P) == 0;
@@ -2627,13 +2667,13 @@ static void aspace_demo(void)
         volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)data;
         for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
             z[i] = 0;
-        ok = ok && vmm_map_phys_into(pmm, a.root_phys, ASPACE_DEMO_VA, data,
+        ok = ok && vmm_map_phys_into(pmm, a_root, ASPACE_DEMO_VA, data,
                                      WOS_PAGE_SIZE, PTE_P | PTE_RW | PTE_NX,
                                      0, &tables) == 1;
         g_asp_demo_tables = tables;
 
         uint64_t pa = 0;
-        ok = ok && vmm_walk_root(a.root_phys, ASPACE_DEMO_VA, &pa, 0) == 1;
+        ok = ok && vmm_walk_root(a_root, ASPACE_DEMO_VA, &pa, 0) == 1;
         ok = ok && pa == data;
         uint64_t dummy = 0;
         ok = ok && vmm_walk_root(kr, ASPACE_DEMO_VA, &dummy, 0) == 0;
@@ -2642,11 +2682,11 @@ static void aspace_demo(void)
     /* Root aktif tidak boleh berubah. */
     ok = ok && vmm_active_root() == cr3_before;
 
-    uint32_t priv = ok ? aspace_private_tables(a.root_phys) : 0;
+    uint32_t priv = ok ? aspace_private_tables(a_root) : 0;
 
     if (ok) {
         ok = ok && aspace_destroy(&a) == 1;
-        ok = ok && a.valid == 0;
+        ok = ok && a.slot == WOS_ASPACE_SLOT_NONE;
         g_asp_demo_freed = priv;
     }
     if (data != 0)
@@ -3428,6 +3468,9 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* N8.4.3.4.2: serahkan root kernel ke scheduler. Sumber otoritatifnya
      * tetap aspace_kernel_root(); task tidak pernah menebak nilainya. */
     task_set_kernel_root(aspace_kernel_root());
+    /* N8.4.3.4.4: registry butuh pemindai referensi untuk membuktikan bahwa
+     * sebuah root tidak dipakai task/process sebelum dibebaskan. */
+    aspace_set_ref_scanners(task_root_in_use, process_root_in_use);
     if (!vmm_post_check(&g_vmm, bi))
         kpanic("akses gagal setelah CR3 switch");
     if (!vmm_read_check())

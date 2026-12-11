@@ -775,6 +775,9 @@ grep -q "cr3_coop_bad = 0" "$C3NORM" || fail "switch cooperative memakai root ya
 grep -q "cr3_coop_seen = 6" "$C3NORM" || fail "jumlah observasi cooperative tidak sesuai"
 grep -q "cr3_pre_bad = 0" "$C3NORM" || fail "preemption memakai root yang salah"
 grep -q "cr3_back_ok = 1" "$C3NORM" || fail "kembali ke bootstrap tidak memakai root kernel"
+grep -q "cr3_guard_blocked = 1" "$C3NORM" || fail "destroy tidak ditolak saat task masih memegang root"
+grep -q "cr3_guard_ok = 1" "$C3NORM" || fail "destroy tidak berhasil setelah referensi task hilang"
+grep -q "cr3_pmm_ok = 1" "$C3NORM" || fail "akuntansi PMM tidak kembali ke baseline setelah guard"
 n_pf=$(sed -n 's/^  cr3_preempts = \([0-9]*\)$/\1/p' "$C3NORM" | tail -1)
 [ -n "$n_pf" ] && [ "$n_pf" -gt 0 ] || fail "tidak ada preemption nyata pada demo CR3"
 n_ps=$(sed -n 's/^  cr3_pre_seen = \([0-9]*\)$/\1/p' "$C3NORM" | tail -1)

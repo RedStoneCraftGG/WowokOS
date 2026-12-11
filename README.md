@@ -3629,6 +3629,67 @@ process, pemetaan user, ring 3, kernel stack per process, PCID/PGE, atau
 FPU/SSE. `task_set_aspace_root()` hanya untuk task READY yang belum pernah
 dijalankan.
 
+## N8.4.3.4.4 — Registry dan lifecycle guard address space
+
+### Registry
+
+| State | Bindable | Destroyable | Arti |
+|---|---|---|---|
+| `FREE` | tidak | tidak | slot kosong, generation naik saat masuk |
+| `LIVE` | **ya** | **ya** | dimiliki, satu handle sah |
+| `RETIRED` | tidak | tidak | diklaim; tepat satu otoritas pembebasan |
+
+`aspace_t` hanya memuat `{slot, gen}` — **tidak ada alamat fisik di handle**.
+Root hanya dapat diperoleh lewat `aspace_root_of()`, yang mensyaratkan
+`state == LIVE` dan generation cocok. Ini yang membuat primitif pemetaan
+berbasis alamat fisik tidak dapat dipakai untuk memodifikasi address space
+yang sedang dihancurkan.
+
+### API
+
+| Fungsi | Arti |
+|---|---|
+| `aspace_create` | alokasi slot + root, `FREE → LIVE` |
+| `aspace_root_of` | satu-satunya produsen root non-aktif |
+| `aspace_bind_task` | ikat task READY ke address space (handle divalidasi) |
+| `aspace_destroy` | `LIVE → RETIRED` (klaim) → validasi → bebas → `FREE` |
+| `aspace_claim_teardown` | `LIVE → RETIRED` untuk teardown process |
+| `aspace_free_retired` | hanya jalur teardown; memeriksa ulang sebelum bebas |
+| `aspace_set_ref_scanners` | mendaftarkan pemindai referensi task/process |
+
+### Urutan destroy
+
+1. `IF=0`: resolusi handle, tolak kernel/aktif/referensi, klaim `→ RETIRED`.
+2. `IF=1`: validasi subtree (aman karena klaim memberi akses eksklusif).
+3. Bebaskan tabel privat + root, lalu `FREE` dan generation naik.
+
+Bila validasi gagal: tidak ada yang dibebaskan dan slot kembali `LIVE`
+**tanpa** mengubah generation.
+
+### Teardown process
+
+`process_mark_dead_locked()` memindahkan kepemilikan `LIVE → RETIRED` di dalam
+critical section yang sama dengan pengosongan record process, dan menyimpan
+handle ke `proc_teardown_t`. Setelah itu handle eksternal tidak dapat
+menyelesaikan root, dan `aspace_destroy()` menolaknya — record teardown
+adalah satu-satunya otoritas.
+
+`aspace_free_retired()` memeriksa ulang: generation, state `RETIRED`, bukan
+CR3 aktif, tidak ada TCB non-`UNUSED` yang memakai root, dan tidak ada record
+process yang memakainya. Bila salah satu gagal, **tidak ada yang dibebaskan**
+dan slot dibiarkan `RETIRED` (leak tercatat, bukan pembebasan spekulatif).
+
+### Bukti runtime
+
+Demo `-DWOS_DEMO_CR3` fase 3: task READY memegang root → `aspace_destroy`
+ditolak (`cr3_guard_blocked=1`); setelah task keluar dan direap → destroy
+berhasil (`cr3_guard_ok=1`) dan PMM kembali ke baseline (`cr3_pmm_ok=1`).
+
+### Batas
+
+Belum ada pengikatan address space oleh process (hanya handoff teardown),
+pemetaan user, ring 3, kernel stack per process, PCID/PGE, atau FPU/SSE.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

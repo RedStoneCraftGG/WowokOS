@@ -2809,13 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_aspace.exe` | 725 |
+| `test_aspace.exe` | **801** |
 | `test_process.exe` | 689 |
 | `test_preempt.exe` | **378** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 12830 assertion, 0 gagal** |
+| **Total** | **30 suite / 12906 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3348,6 +3348,44 @@ ada di address space task tersebut.
 
 Tidak ada lifecycle guard `aspace_destroy`, pengikatan oleh process, user
 mapping, ring 3, PCID/PGE, atau FPU/SSE.
+
+## N8.4.3.4.4 — Registry & lifecycle guard (CLOSED)
+
+### Cakupan host (`test_aspace.c`, 725 -> 801 assertion)
+
+| Area | Bukti host |
+|---|---|
+| Siklus registry | create `FREE→LIVE`, destroy `→FREE`, generation naik, slot dipakai ulang |
+| Handle basi | generation lama ditolak setelah slot dipakai ulang |
+| Alias | salinan handle ditolak pada destroy kedua, tidak ada double free |
+| Handle tidak sah | slot `NONE`, di luar jangkauan, dan NULL ditolak |
+| Kernel | handle kernel valid, `root_of` = root kernel, destroy ditolak |
+| Referensi task | destroy ditolak selama root dipegang, berhasil setelah dilepas |
+| Referensi process | idem untuk sisi process |
+| CR3 aktif | destroy ditolak, berhasil setelah tidak aktif |
+| Tanpa pemindai | destroy ditolak (tidak dapat membuktikan apa pun) |
+| Klaim teardown | `LIVE→RETIRED`, handle eksternal ditolak, hanya `free_retired` yang membebaskan |
+| Salinan record | `free_retired` kedua ditolak |
+| Pra-bebas gagal | tidak membebaskan, slot dibiarkan `RETIRED`, dihitung |
+| Rollback | subtree rusak → destroy 0, handle kembali `LIVE`, generation tetap |
+| Isolasi | destroy A tidak menyentuh tabel privat B maupun halaman data |
+| Stress | 32 siklus, arena kembali ke baseline |
+| Registry penuh | create ke-34 ditolak |
+
+### Bukti QEMU (`-DWOS_DEMO_CR3` fase 3)
+
+| Metrik | Nilai |
+|---|---|
+| `cr3_guard_blocked` | 1 (destroy ditolak saat task memegang root) |
+| `cr3_guard_ok` | 1 (destroy berhasil setelah reap) |
+| `cr3_pmm_ok` | 1 (PMM kembali ke baseline) |
+| Demo lain | `cr3_demo_ok=1`, `cr3_preempts=6`, `cr3_back_ok=1` |
+
+### Batas
+
+Host memakai pemindai referensi palsu; pemindai nyata
+(`task_root_in_use`/`process_root_in_use`) diuji di suite masing-masing dan
+di QEMU. Belum ada pengikatan address space oleh process.
 
 ## Temuan yang ditunda (status N7.7.6)
 

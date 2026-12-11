@@ -426,6 +426,13 @@ void task_set_kernel_root(uint64_t root_phys);
  * Pemilik address space (process) tetap di luar cakupan milestone ini.
  */
 int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys);
+
+/*
+ * N8.4.3.4.4: 1 bila ada TCB non-UNUSED yang context-nya memakai root ini.
+ * Mencakup READY, RUNNING, BLOCKED, dan TERMINATED (selama belum direap).
+ * Dipakai lifecycle guard address space.
+ */
+int task_root_in_use(uint64_t root_phys);
 uint64_t task_kernel_root(void);
 
 /*

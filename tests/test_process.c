@@ -160,7 +160,8 @@ static void test_info_layout(void)
     CHECK_EQ(offsetof(wos_process_info_t, flags), 16);
     CHECK_EQ(offsetof(wos_process_info_t, aspace_pml4), 24);
     CHECK_EQ(offsetof(wos_process_info_t, kstack_va), 32);
-    CHECK_EQ(sizeof(proc_teardown_t), 32);
+    /* N8.4.3.4.4: +8 byte handle registry (slot + gen). */
+    CHECK_EQ(sizeof(proc_teardown_t), 40);
 }
 
 /* ----------------------------- creation ------------------------------ */

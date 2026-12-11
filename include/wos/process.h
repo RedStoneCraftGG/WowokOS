@@ -73,6 +73,14 @@ typedef struct {
     wos_task_id_t pid; /* PID lama, hanya untuk diagnostik/assert */
     uint64_t aspace_pml4;
     uint64_t kstack_va;
+    /*
+     * N8.4.3.4.4: handle registry address space. Kepemilikan dipindahkan
+     * LIVE -> RETIRED di dalam critical section process_mark_dead_locked(),
+     * jadi record inilah satu-satunya otoritas pembebasan sampai
+     * process_teardown() selesai.
+     */
+    uint32_t aspace_slot;
+    uint32_t aspace_gen;
 } proc_teardown_t;
 
 /*
@@ -172,6 +180,9 @@ void process_teardown(const proc_teardown_t *rec);
 
 /* Akses baca untuk invariant checker; pemanggil harus memegang IF=0. */
 const wos_process_t *process_peek(uint32_t slot);
+
+/* 1 bila ada record process ACTIVE/EXITING yang memakai root ini. IF=0. */
+int process_root_in_use(uint64_t root_phys);
 
 void process_get_stats(wos_process_stats_t *out);
 

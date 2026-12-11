@@ -389,6 +389,25 @@ uint64_t task_kernel_root(void)
     return g_kernel_root;
 }
 
+int task_root_in_use(uint64_t root_phys)
+{
+    if (root_phys == 0)
+        return 0;
+    uint64_t flags = TASK_SAVE();
+    int used = 0;
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        const task_slot_t *t = &g_tasks[i];
+        if (t->state == WOS_TASK_UNUSED)
+            continue;
+        if (t->ctx.cr3 == root_phys) {
+            used = 1;
+            break;
+        }
+    }
+    TASK_RESTORE(flags);
+    return used;
+}
+
 int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys)
 {
     if (root_phys == 0 || (root_phys & 0xFFFULL) != 0)
@@ -1109,8 +1128,8 @@ int task_reap(void)
     uint8_t *to_free[WOS_TASK_MAX];
     int nfree = 0;
     /* N8.4.2.2: snapshot kepemilikan process per slot yang di-reap.
-     * sizeof(proc_teardown_t) == 32 -> 32*32 = 1024 B, ditambah to_free
-     * 256 B; total ~1.3 KiB pada bootstrap stack 16 KiB. */
+     * sizeof(proc_teardown_t) == 40 -> 32*40 = 1280 B, ditambah to_free
+     * 256 B; total ~1.5 KiB pada bootstrap stack 16 KiB. */
     proc_teardown_t to_teardown[WOS_TASK_MAX];
     int ntd = 0;
 
