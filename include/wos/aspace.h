@@ -116,6 +116,13 @@ int aspace_claim_teardown(uint64_t root_phys, aspace_t *out);
  */
 int aspace_free_retired(const aspace_t *a);
 
+/*
+ * N8.4.3.5.2: snapshot satu slot registry untuk invariant checker.
+ * Hanya-baca, tidak mengubah metadata. 1 = slot valid dan terisi.
+ */
+int aspace_peek(uint32_t slot, uint64_t *root, uint32_t *gen,
+                uint8_t *state, wos_task_id_t *owner_pid);
+
 /* Jumlah halaman tabel privat (root + PDPT + PD + PT) di bawah root ini. */
 uint32_t aspace_private_tables(uint64_t root_phys);
 
@@ -137,6 +144,9 @@ void aspace_test_init(const paging_alloc_t *al, uint64_t kernel_root,
                       uint64_t active_root);
 void aspace_test_set_active(uint64_t active_root);
 void aspace_test_reset(void);
+/* Menulis metadata slot langsung; hanya untuk kontrol negatif invariant. */
+int aspace_test_set_slot(uint32_t slot, uint64_t root, uint32_t gen,
+                         uint8_t state, wos_task_id_t owner_pid);
 #endif
 
 #endif /* WOS_ASPACE_H */

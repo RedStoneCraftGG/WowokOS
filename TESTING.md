@@ -2809,13 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_aspace.exe` | **801** |
-| `test_process.exe` | 689 |
+| `test_aspace.exe` | **813** |
+| `test_process.exe` | **720** |
 | `test_preempt.exe` | **378** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 12906 assertion, 0 gagal** |
+| **Total** | **30 suite / 12949 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3398,6 +3398,31 @@ di QEMU. Belum ada pengikatan address space oleh process.
 **Final:** 30 suite / 12 906 assertion / 0 gagal; CI 106 ok, exit 0.
 Seluruh bukti runtime berasal dari QEMU + OVMF; tidak ada validasi perangkat
 keras atau VMware.
+
+## N8.4.3.5.2 — Metadata kepemilikan (CLOSED)
+
+| Area | Bukti host |
+|---|---|
+| Slot baru | `owner_pid == 0`, `state == LIVE`, generation sesuai handle |
+| Slot FREE | `root == 0` dan `owner == 0` setelah destroy |
+| Handle kernel | tidak pernah menjadi slot registry |
+| Baseline tanpa binding | `task_check_invariants() == 0` |
+| O8 owner | slot `FREE` dengan owner ≠ 0 ditolak |
+| O8 root | slot `FREE` dengan root ≠ 0 ditolak |
+| O4 owner | owner registry ≠ pid record ditolak |
+| O4 generation | generation record ≠ registry ditolak |
+| O3 | `RETIRED` yang masih direferensikan record ditolak |
+| O5 | root cache ≠ registry ditolak |
+| O7 | root kernel dengan owner process ditolak |
+| O2 | `LIVE` tanpa owner yang direferensikan record ditolak |
+| O6 | process `DEAD` yang menyimpan handle ditolak |
+
+### Batas bukti
+
+Tidak ada test positif untuk "binding yang benar", karena pada tahap ini
+setiap `aspace_pml4 != 0` pada process ACTIVE memang pelanggaran I10
+(N8.4.2 belum mengalokasikan resource). Test positif baru sah setelah
+binding diimplementasikan di N8.4.3.5.4.
 
 ## Temuan yang ditunda (status N7.7.6)
 

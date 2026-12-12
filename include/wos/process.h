@@ -42,7 +42,15 @@ typedef struct {
     wos_process_state_t state;
     int32_t exit_status;
     uint32_t flags;
-    uint64_t aspace_pml4; /* N8.4.3 */
+    /*
+     * N8.4.3.5.2: handle registry sebagai referensi kepemilikan.
+     * WOS_ASPACE_SLOT_NONE berarti process tidak memiliki address space -
+     * keadaan yang sah, bukan error. Belum ada jalur yang mengisi nilai
+     * non-NONE pada tahap ini; binding adalah N8.4.3.5.4.
+     */
+    uint32_t aspace_slot;
+    uint32_t aspace_gen;
+    uint64_t aspace_pml4; /* root cache; bukan otoritas (lihat aspace.h) */
     uint64_t kstack_va;   /* N8.4.5 */
 } wos_process_t;
 
@@ -192,6 +200,10 @@ uint32_t process_test_teardown_calls(void);
 /* Menulis exit_status record tanpa transisi state; dipakai untuk membuktikan
  * bahwa status sementara pada ACTIVE tidak dilaporkan sebagai status final. */
 void process_test_set_status(wos_task_id_t pid, int32_t status);
+/* N8.4.3.5.2: menulis metadata address space sebuah record; hanya untuk
+ * kontrol negatif invariant. Tidak dipakai jalur produksi. */
+int process_test_set_aspace(uint32_t slot, uint32_t aspace_slot,
+                            uint32_t aspace_gen, uint64_t root);
 #endif
 
 #endif /* WOS_PROCESS_H */

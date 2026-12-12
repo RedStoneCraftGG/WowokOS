@@ -12,6 +12,7 @@
  */
 #include <stddef.h>
 
+#include "wos/aspace.h"
 #include "wos/task.h"
 
 #include "wos/kwork.h"
@@ -817,6 +818,21 @@ static int inv_audit_queue(const wos_waitq_t *wq)
     return 0;
 }
 
+/* N8.4.3.5.2: jumlah record process yang menunjuk {slot, gen}. IF=0. */
+static int count_aspace_refs(uint32_t slot, uint32_t gen)
+{
+    int n = 0;
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        const wos_process_t *p = process_peek((uint32_t)i);
+        if (p == 0 || p->state == WOS_PROC_NONE)
+            continue;
+        if (p->aspace_slot != slot || p->aspace_gen != gen)
+            continue;
+        n++;
+    }
+    return n;
+}
+
 int task_check_invariants(void)
 {
     /* Batasan (F3): yang diperiksa adalah entri yang terdaftar di rantai dan
@@ -999,6 +1015,59 @@ int task_check_invariants(void)
             err = 27; /* I9: kepemilikan sudah dipindahkan ke snapshot */
             break;
         }
+        /*
+         * N8.4.3.5.2: invarian kepemilikan address space (O4, O5, O6).
+         * Diperiksa SEBELUM I10 di bawah supaya pelanggaran ownership
+         * dilaporkan sebagai pelanggaran ownership, bukan sebagai
+         * "resource tak terduga".
+         */
+        if (p->state != WOS_PROC_NONE) {
+            /* Record kosong (NONE) tidak memiliki apa pun; field handle-nya
+             * tidak bermakna dan sengaja tidak diperiksa. */
+            int have_as = (p->aspace_slot != WOS_ASPACE_SLOT_NONE);
+
+            /* O6: process DEAD tidak memiliki handle maupun root cache. */
+            if (p->state == WOS_PROC_DEAD && (have_as || p->aspace_pml4 != 0)) {
+                err = 33;
+                break;
+            }
+            if (have_as) {
+                uint64_t a_root = 0;
+                uint32_t a_gen = 0;
+                uint8_t a_state = 0;
+                wos_task_id_t a_owner = 0;
+                if (!aspace_peek(p->aspace_slot, &a_root, &a_gen, &a_state,
+                                 &a_owner)) {
+                    err = 34; /* O4: slot registry tidak ada */
+                    break;
+                }
+                if (a_gen != p->aspace_gen) {
+                    err = 34; /* O4: generation basi */
+                    break;
+                }
+                if (a_state != WOS_ASPACE_LIVE) {
+                    err = 35; /* O3/O4: RETIRED/FREE tidak boleh direferensikan */
+                    break;
+                }
+                if (a_owner != p->pid) {
+                    err = 36; /* O4: owner registry bukan pemilik record ini */
+                    break;
+                }
+                if (a_root == aspace_kernel_root()) {
+                    err = 39; /* O7: root kernel tidak boleh dimiliki process */
+                    break;
+                }
+                if (p->aspace_pml4 != a_root) {
+                    err = 37; /* O5: root cache != registry */
+                    break;
+                }
+                if (t->state != WOS_TASK_UNUSED && t->ctx.cr3 != a_root) {
+                    err = 37; /* O5: TCB ctx.cr3 != registry */
+                    break;
+                }
+            }
+        }
+
         if (p->state == WOS_PROC_ACTIVE &&
             (p->aspace_pml4 != 0 || p->kstack_va != 0 || p->flags != 0)) {
             err = 28; /* I10: N8.4.2 belum mengalokasikan resource apa pun */
@@ -1015,6 +1084,63 @@ int task_check_invariants(void)
             ((p->flags & WOS_PROC_FLAG_KSTACK_OWNED) != 0) != (p->kstack_va != 0)) {
             err = 31; /* flag kepemilikan tidak cocok dengan resource */
             break;
+        }
+    }
+
+    /*
+     * N8.4.3.5.2: sisi registry (O1, O2, O3, O7, O8). Arah sebaliknya dari
+     * loop di atas: setiap slot yang terisi harus punya tepat satu pemilik
+     * yang sesuai dengan statusnya.
+     */
+    for (uint32_t s_i = 0; s_i < WOS_ASPACE_MAX && err == 0; s_i++) {
+        uint64_t a_root = 0;
+        uint32_t a_gen = 0;
+        uint8_t a_state = 0;
+        wos_task_id_t a_owner = 0;
+
+        if (!aspace_peek(s_i, &a_root, &a_gen, &a_state, &a_owner))
+            continue; /* slot kosong: tidak ada metadata untuk diperiksa */
+
+        if (a_state == WOS_ASPACE_FREE) {
+            if (a_owner != 0 || a_root != 0)
+                err = 38; /* O8: slot FREE wajib bersih */
+            continue;
+        }
+
+        if (a_owner != 0 && a_root == aspace_kernel_root()) {
+            err = 39; /* O7 */
+            break;
+        }
+
+        if (a_state == WOS_ASPACE_RETIRED) {
+            if (count_aspace_refs(s_i, a_gen) != 0)
+                err = 41; /* O3: RETIRED tidak boleh direferensikan process */
+            continue;
+        }
+
+        if (a_state == WOS_ASPACE_LIVE) {
+            int refs = count_aspace_refs(s_i, a_gen);
+            if (a_owner == 0) {
+                if (refs != 0)
+                    err = 40; /* O2: LIVE tanpa owner tidak boleh dipakai */
+            } else {
+                /* O1: tepat satu record, dan record itu milik owner. */
+                if (refs != 1)
+                    err = 42;
+                else {
+                    const wos_process_t *owner_rec = 0;
+                    for (int i = 0; i < WOS_TASK_MAX; i++) {
+                        const wos_process_t *q = process_peek((uint32_t)i);
+                        if (q != 0 && q->state != WOS_PROC_NONE &&
+                            q->aspace_slot == s_i && q->aspace_gen == a_gen) {
+                            owner_rec = q;
+                            break;
+                        }
+                    }
+                    if (owner_rec == 0 || owner_rec->pid != a_owner)
+                        err = 42;
+                }
+            }
         }
     }
 

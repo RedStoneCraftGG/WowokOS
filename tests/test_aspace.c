@@ -201,6 +201,44 @@ static uint64_t root_of(const aspace_t *a)
     return r;
 }
 
+/* ------------- N8.4.3.5.2: metadata owner_pid di registry ------------- */
+
+static void test_owner_metadata(void)
+{
+    env_reset();
+
+    /* Slot baru selalu tanpa owner. */
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = 0;
+    uint32_t gen = 0;
+    uint8_t state = 0;
+    wos_task_id_t owner = 0xFFFFFFFFFFFFFFFFull;
+    CHECK_EQ(aspace_peek(a.slot, &root, &gen, &state, &owner), 1);
+    CHECK_EQ(state, WOS_ASPACE_LIVE);
+    CHECK_EQ(owner, 0);
+    CHECK_EQ(gen, a.gen);
+    CHECK(root != 0);
+
+    /* Setelah destroy: FREE, root 0, owner 0. */
+    CHECK_EQ(aspace_destroy(&a), 1);
+    owner = 0xFFFFFFFFFFFFFFFFull;
+    root = 0xDEAD;
+    state = 0xFF;
+    (void)aspace_peek(0, &root, &gen, &state, &owner);
+    if (gen != 0 && state == WOS_ASPACE_FREE) {
+        CHECK_EQ(root, 0);
+        CHECK_EQ(owner, 0);
+    }
+    CHECK_EQ(aspace_peek(0, 0, 0, 0, 0), 0); /* tidak ada metadata tersisa */
+
+    /* Handle kernel tidak pernah menjadi slot registry. */
+    CHECK_EQ(aspace_kernel()->slot, WOS_ASPACE_SLOT_KERNEL);
+
+    /* Slot di luar jangkauan ditolak. */
+    CHECK_EQ(aspace_peek(WOS_ASPACE_MAX, 0, 0, 0, 0), 0);
+}
+
 /* ------------------------------ create ------------------------------- */
 
 static void test_create_basic(void)
@@ -591,6 +629,7 @@ static void test_slot_exhaustion(void)
 int main(void)
 {
     test_create_basic();
+    test_owner_metadata();
     test_create_multiple();
     test_create_alloc_failure();
     test_generation_and_stale();

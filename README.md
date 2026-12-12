@@ -3721,6 +3721,38 @@ belum termasuk kontrak switching.
 disimpan melewati transisi handle ke `RETIRED`; pemetaan dengan alamat root
 basi adalah pelanggaran kontrak, bukan sesuatu yang dapat dicegah API.
 
+## N8.4.3.5.2 — Metadata kepemilikan address space
+
+Registry slot kini menyimpan `owner_pid` bertipe `wos_task_id_t` (64 bit:
+`generation << 8 | slot`). Nol berarti **belum dimiliki process**; nilai
+non-nol berarti dimiliki tepat satu process. Slot `FREE` wajib memiliki
+`root == 0` dan `owner_pid == 0`.
+
+Process metadata menyimpan handle `{aspace_slot, aspace_gen}` di samping
+`aspace_pml4` yang berstatus **cache root**, bukan otoritas. `WOS_ASPACE_SLOT_NONE`
+berarti process tidak memiliki address space — keadaan yang sah.
+
+**Pada tahap ini belum ada yang menulis `owner_pid` non-nol.** Binding
+(`process_bind_aspace`), transfer teardown, dan reclamation adalah
+N8.4.3.5.3–.5.5. Seluruh jalur produksi tetap berjalan dengan setiap process
+tanpa address space.
+
+### Invariant yang diperiksa
+
+| ID | Isi |
+|---|---|
+| O1 | `LIVE ∧ owner ≠ 0` ⟹ tepat satu record ACTIVE/EXITING dengan `pid == owner` memegang `{slot, gen}` |
+| O2 | `LIVE ∧ owner == 0` ⟹ tidak ada record yang menunjuk slot itu |
+| O3 | `RETIRED` ⟹ tidak ada record yang menunjuk slot itu |
+| O4 | record memegang `{slot, gen}` ⟹ registry `LIVE`, generation cocok, `owner == pid` |
+| O5 | record memiliki AS ⟹ `p->aspace_pml4 == registry.root == t->ctx.cr3` |
+| O6 | `DEAD` ⟹ slot `NONE` dan root cache 0 |
+| O7 | `owner ≠ 0` ⟹ root bukan kernel root |
+| O8 | `FREE` ⟹ `owner == 0` dan `root == 0` |
+
+Diperiksa oleh `task_check_invariants()` (kode error 33–42), fail-closed:
+tidak ada metadata yang diubah saat pelanggaran terdeteksi.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

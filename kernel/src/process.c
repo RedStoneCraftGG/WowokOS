@@ -71,6 +71,8 @@ int process_create(wos_task_id_t id)
     p->state = WOS_PROC_ACTIVE;
     p->exit_status = 0;
     p->flags = 0;
+    p->aspace_slot = WOS_ASPACE_SLOT_NONE;
+    p->aspace_gen = 0;
     p->aspace_pml4 = 0;
     p->kstack_va = 0;
 #ifdef WOS_FAULT_PROC_BAD_FLAGS
@@ -286,6 +288,8 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
     }
 
     p->flags = 0;
+    p->aspace_slot = WOS_ASPACE_SLOT_NONE;
+    p->aspace_gen = 0;
     p->aspace_pml4 = 0;
     p->kstack_va = 0;
 #ifdef WOS_FAULT_PROC_BAD_TEARDOWN
@@ -425,8 +429,11 @@ void process_get_stats(wos_process_stats_t *out)
 void process_test_reset(void)
 {
     uint64_t flags = PROC_SAVE();
-    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++)
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++) {
         g_proc[i] = (wos_process_t){0};
+        /* N8.4.3.5.2: nol bukan sentinel "tanpa address space"; NONE-lah. */
+        g_proc[i].aspace_slot = WOS_ASPACE_SLOT_NONE;
+    }
     g_pst = (wos_process_stats_t){0};
     g_teardown_calls = 0;
     PROC_RESTORE(flags);
@@ -435,6 +442,19 @@ void process_test_reset(void)
 uint32_t process_test_teardown_calls(void)
 {
     return g_teardown_calls;
+}
+
+int process_test_set_aspace(uint32_t slot, uint32_t aspace_slot,
+                            uint32_t aspace_gen, uint64_t root)
+{
+    if (slot >= (uint32_t)WOS_TASK_MAX)
+        return 0;
+    uint64_t flags = PROC_SAVE();
+    g_proc[slot].aspace_slot = aspace_slot;
+    g_proc[slot].aspace_gen = aspace_gen;
+    g_proc[slot].aspace_pml4 = root;
+    PROC_RESTORE(flags);
+    return 1;
 }
 
 void process_test_set_status(wos_task_id_t pid, int32_t status)

@@ -36,6 +36,14 @@ typedef struct {
     uint32_t gen;
     uint8_t state;
     uint8_t exhausted; /* generation habis: slot tidak dipakai lagi */
+    /*
+     * N8.4.3.5.2: identitas pemilik. 0 = belum dimiliki process.
+     * Tipe PID penuh (64 bit: generation << 8 | slot) supaya slot yang
+     * dipakai ulang tidak dapat memiliki owner dari inkarnasi sebelumnya.
+     * Belum ada jalur yang menulis nilai non-zero pada tahap ini; binding
+     * adalah N8.4.3.5.4.
+     */
+    wos_task_id_t owner_pid;
 } aslot_t;
 
 static aslot_t g_slots[WOS_ASPACE_MAX];
@@ -362,6 +370,7 @@ int aspace_create(aspace_t *out)
         s->gen = 1;
     s->root = page;
     s->state = WOS_ASPACE_LIVE;
+    s->owner_pid = 0;
     out->slot = (uint32_t)idx;
     out->gen = s->gen;
     g_stats.created++;
@@ -403,6 +412,7 @@ static void release_slot(uint32_t idx, uint64_t root, uint64_t freed)
     if (s->state == WOS_ASPACE_RETIRED && s->root == root) {
         s->state = WOS_ASPACE_FREE;
         s->root = 0;
+        s->owner_pid = 0; /* O8: slot FREE tidak boleh menyimpan owner */
         bump_gen(s);
         g_stats.tables_freed += freed;
         g_stats.destroyed++;
@@ -515,6 +525,30 @@ int aspace_free_retired(const aspace_t *a)
     return 1;
 }
 
+int aspace_peek(uint32_t slot, uint64_t *root, uint32_t *gen,
+                uint8_t *state, wos_task_id_t *owner_pid)
+{
+    if (slot >= WOS_ASPACE_MAX)
+        return 0;
+    uint64_t flags = ASP_SAVE();
+    const aslot_t *s = &g_slots[slot];
+    /* Slot dianggap "berisi" bila ada metadata yang perlu diperiksa.
+     * owner_pid ikut dihitung supaya slot FREE yang tercemar owner tetap
+     * terlihat oleh invariant checker (O8). */
+    int filled = (s->state != WOS_ASPACE_FREE || s->root != 0 ||
+                  s->owner_pid != 0) ? 1 : 0;
+    if (root != 0)
+        *root = s->root;
+    if (gen != 0)
+        *gen = s->gen;
+    if (state != 0)
+        *state = s->state;
+    if (owner_pid != 0)
+        *owner_pid = s->owner_pid;
+    ASP_RESTORE(flags);
+    return filled;
+}
+
 uint32_t aspace_private_tables(uint64_t root_phys)
 {
     if (!root_ok(root_phys))
@@ -571,6 +605,20 @@ void aspace_test_init(const paging_alloc_t *al, uint64_t kernel_root,
 void aspace_test_set_active(uint64_t active_root_v)
 {
     g_active_override = active_root_v;
+}
+
+int aspace_test_set_slot(uint32_t slot, uint64_t root, uint32_t gen,
+                         uint8_t state, wos_task_id_t owner_pid)
+{
+    if (slot >= WOS_ASPACE_MAX)
+        return 0;
+    uint64_t flags = ASP_SAVE();
+    g_slots[slot].root = root;
+    g_slots[slot].gen = gen;
+    g_slots[slot].state = state;
+    g_slots[slot].owner_pid = owner_pid;
+    ASP_RESTORE(flags);
+    return 1;
 }
 
 void aspace_test_reset(void)

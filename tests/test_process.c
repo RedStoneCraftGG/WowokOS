@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "wos/kwork.h"
+#include "wos/aspace.h"
 #include "wos/process.h"
 #include "wos/task.h"
 
@@ -973,6 +974,108 @@ static void test_snapshot_masks_pending_status(void)
 
 /* ------------------------------- main -------------------------------- */
 
+/* ------------- N8.4.3.5.2: invariant kepemilikan address space -------- */
+
+static uint64_t asp_stub_alloc(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static void asp_stub_release(void *ctx, uint64_t page)
+{
+    (void)ctx;
+    (void)page;
+}
+
+static const paging_alloc_t asp_stub = {asp_stub_alloc, asp_stub_release, 0};
+
+#define ASP_KTEST_ROOT 0x0000000010000000ULL
+#define ASP_T_ROOT 0x0000000020000000ULL
+#define ASP_T_ROOT2 0x0000000030000000ULL
+
+/* Registry kosong + root kernel sintetis; tidak ada slot yang dialokasikan. */
+static void asp_env(void)
+{
+    aspace_test_init(&asp_stub, ASP_KTEST_ROOT, ASP_KTEST_ROOT);
+}
+
+static void test_aspace_ownership_invariants(void)
+{
+    printf("[P31 invariant kepemilikan address space]\n");
+
+    /* --- baseline: tanpa binding, invariant harus lulus --- */
+    env_reset();
+    asp_env();
+    wos_task_id_t a = task_create("own-a", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(a != 0);
+    uint32_t slot = (uint32_t)(a & 0xFFu);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* --- O8: slot FREE tidak boleh menyimpan owner --- */
+    asp_env();
+    CHECK_EQ(aspace_test_set_slot(0, 0, 1, WOS_ASPACE_FREE, a), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O8: slot FREE tidak boleh menyimpan root --- */
+    asp_env();
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_FREE, 0), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O4: owner registry bukan pemilik record --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a + 1u), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O4: generation record tidak cocok dengan registry --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 2, WOS_ASPACE_LIVE, a), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O3: RETIRED tidak boleh direferensikan process --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_RETIRED, a), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O5: root cache process berbeda dari registry --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT2), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O7: root kernel tidak boleh dimiliki process --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_KTEST_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_KTEST_ROOT, 1, WOS_ASPACE_LIVE, a), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O2: LIVE tanpa owner tidak boleh direferensikan process --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, 0), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* --- O6: process DEAD tidak boleh menyimpan handle --- */
+    env_reset();
+    asp_env();
+    a = task_create("own-d", entry_noop, 0, WOS_TASK_STACK_MIN);
+    slot = (uint32_t)(a & 0xFFu);
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(a), 1);
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(process_peek(slot)->state, WOS_PROC_DEAD);
+    CHECK_EQ(process_peek(slot)->aspace_slot, WOS_ASPACE_SLOT_NONE);
+    CHECK_EQ(task_check_invariants(), 0);
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, 0), 1);
+    CHECK(task_check_invariants() != 0);
+
+    /* Kembalikan modul aspace ke keadaan tidak siap agar suite lain bersih. */
+    aspace_test_reset();
+}
+
 int main(void)
 {
     /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
@@ -998,6 +1101,7 @@ int main(void)
     test_negative_stale_pid();
     test_negative_missing_hook_detected();
     test_exit_status_values();
+    test_aspace_ownership_invariants();
     test_active_status_not_final();
     test_state_transitions();
     test_duplicate_release();
