@@ -3753,6 +3753,13 @@ tanpa address space.
 Diperiksa oleh `task_check_invariants()` (kode error 33–42), fail-closed:
 tidak ada metadata yang diubah saat pelanggaran terdeteksi.
 
+Urutan pemeriksaan penting: **pass registry berjalan lebih dulu**, baru pass
+per-record. Bila per-record lebih dulu, pelanggaran yang sama sudah
+dilaporkan sebagai O4 dan cabang O1/O2/O3 tidak pernah dieksekusi. Pass
+registry memutuskan semua fakta lintas-tabel (O1/O2/O3/O7/O8); pass
+per-record hanya memutuskan apakah handle sebuah record menunjuk sesuatu
+yang nyata dan apakah cache-nya cocok (O4/O5/O6).
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

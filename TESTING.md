@@ -2810,12 +2810,12 @@ hardware fisik, VMware, atau SMP.
 | Suite | Assertion |
 |---|---|
 | `test_aspace.exe` | **813** |
-| `test_process.exe` | **720** |
+| `test_process.exe` | **726** |
 | `test_preempt.exe` | **378** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 12949 assertion, 0 gagal** |
+| **Total** | **30 suite / 12955 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3401,21 +3401,41 @@ keras atau VMware.
 
 ## N8.4.3.5.2 — Metadata kepemilikan (CLOSED)
 
-| Area | Bukti host |
+Setiap test mematok **kode error** yang diharapkan, bukan sekadar `!= 0`,
+sehingga membuktikan cabang yang dimaksud benar-benar dieksekusi.
+
+| Area | Kode | Bukti host |
+|---|---|---|
+| Slot baru | — | `owner_pid == 0`, `state == LIVE`, generation sesuai handle |
+| Slot FREE | — | `root == 0` dan `owner == 0` setelah destroy |
+| Handle kernel | — | tidak pernah menjadi slot registry |
+| Baseline tanpa binding | 0 | `task_check_invariants() == 0` |
+| O8 owner | 38 | slot `FREE` dengan owner ≠ 0 |
+| O8 root | 38 | slot `FREE` dengan root ≠ 0 |
+| O7 | 39 | root kernel dengan owner process |
+| O2 | 40 | `LIVE` tanpa owner yang direferensikan record |
+| O3 | 41 | `RETIRED` yang masih direferensikan record |
+| O1 tanpa referensi | 42 | owner tercatat, tidak ada record yang memegang |
+| O1 owner salah | 42 | record memegang slot, owner registry lain |
+| O4 slot hilang | 34 | handle menunjuk slot registry yang tidak ada |
+| O4 generation | 34 | generation record basi pada slot `RETIRED` |
+| O5 | 37 | root cache process ≠ registry |
+| O6 | 33 | process `DEAD` yang menyimpan handle |
+
+### Negative control
+
+Pemeriksaan dihapus sementara, suite dijalankan ulang, lalu source
+dipulihkan:
+
+| Dihapus | Hasil |
 |---|---|
-| Slot baru | `owner_pid == 0`, `state == LIVE`, generation sesuai handle |
-| Slot FREE | `root == 0` dan `owner == 0` setelah destroy |
-| Handle kernel | tidak pernah menjadi slot registry |
-| Baseline tanpa binding | `task_check_invariants() == 0` |
-| O8 owner | slot `FREE` dengan owner ≠ 0 ditolak |
-| O8 root | slot `FREE` dengan root ≠ 0 ditolak |
-| O4 owner | owner registry ≠ pid record ditolak |
-| O4 generation | generation record ≠ registry ditolak |
-| O3 | `RETIRED` yang masih direferensikan record ditolak |
-| O5 | root cache ≠ registry ditolak |
-| O7 | root kernel dengan owner process ditolak |
-| O2 | `LIVE` tanpa owner yang direferensikan record ditolak |
-| O6 | process `DEAD` yang menyimpan handle ditolak |
+| `return 40` (O2) | `test_process` gagal: `== 40` mendapat 37 |
+| `return 41` (O3) | `test_process` gagal: `== 41` mendapat 37 |
+| pemeriksaan O1 | `test_process` gagal: 2 assertion `== 42` |
+
+O1 semula dipecah dua kondisi (`refs != 1` dan `pid != owner`); menghapus
+salah satunya tidak membuat test gagal karena cabang lain menutupinya.
+Keduanya digabung menjadi satu kondisi supaya benar-benar load-bearing.
 
 ### Batas bukti
 

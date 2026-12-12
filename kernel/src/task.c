@@ -833,6 +833,76 @@ static int count_aspace_refs(uint32_t slot, uint32_t gen)
     return n;
 }
 
+/* Record pemegang {slot, gen}; 0 bila tidak ada. IF=0. */
+static const wos_process_t *aspace_ref_record(uint32_t slot, uint32_t gen)
+{
+    for (int i = 0; i < WOS_TASK_MAX; i++) {
+        const wos_process_t *p = process_peek((uint32_t)i);
+        if (p == 0 || p->state == WOS_PROC_NONE)
+            continue;
+        if (p->aspace_slot == slot && p->aspace_gen == gen)
+            return p;
+    }
+    return 0;
+}
+
+/*
+ * N8.4.3.5.2.2: audit sisi registry, dijalankan SEBELUM pemeriksaan
+ * per-record. Urutan ini yang membuat O1/O2/O3 benar-benar terjangkau:
+ * bila pass per-record berjalan lebih dulu, pelanggaran yang sama sudah
+ * dilaporkan sebagai O4 dan cabang O1/O2/O3 tidak pernah dieksekusi.
+ *
+ * Registry adalah otoritas: untuk setiap slot terisi, himpunan record yang
+ * menunjuknya harus konsisten dengan (state, owner_pid).
+ * Mengembalikan 0 bila konsisten, atau kode error invariant.
+ */
+static int inv_audit_aspace_ownership(void)
+{
+    for (uint32_t s = 0; s < WOS_ASPACE_MAX; s++) {
+        uint64_t root = 0;
+        uint32_t gen = 0;
+        uint8_t state = 0;
+        wos_task_id_t owner = 0;
+
+        if (!aspace_peek(s, &root, &gen, &state, &owner))
+            continue; /* slot kosong: tidak ada metadata untuk diperiksa */
+
+        if (state == WOS_ASPACE_FREE) {
+            if (root != 0 || owner != 0)
+                return 38; /* O8: slot FREE wajib bersih */
+            continue;
+        }
+        if (owner != 0 && root == aspace_kernel_root())
+            return 39; /* O7: root kernel tidak boleh dimiliki process */
+
+        int refs = count_aspace_refs(s, gen);
+
+        if (state == WOS_ASPACE_RETIRED) {
+            if (refs != 0)
+                return 41; /* O3: RETIRED tidak boleh direferensikan */
+            continue;
+        }
+
+        /* state == LIVE */
+        if (owner == 0) {
+            if (refs != 0)
+                return 40; /* O2: LIVE tanpa owner tidak boleh dipakai */
+            continue;
+        }
+
+        /*
+         * O1: tepat satu record, dan record itu memang milik owner.
+         * Digabung dalam satu kondisi supaya pemeriksaan ini benar-benar
+         * load-bearing: bila dipecah dua, menghapus salah satunya tidak
+         * membuat test gagal karena cabang lain menutupinya.
+         */
+        const wos_process_t *rec = (refs == 1) ? aspace_ref_record(s, gen) : 0;
+        if (rec == 0 || rec->pid != owner)
+            return 42;
+    }
+    return 0;
+}
+
 int task_check_invariants(void)
 {
     /* Batasan (F3): yang diperiksa adalah entri yang terdaftar di rantai dan
@@ -845,7 +915,12 @@ int task_check_invariants(void)
     int err = 0;
     uint32_t mask = 0;
 
-    if (g_rq_count > WOS_TASK_MAX) {
+    /* N8.4.3.5.2.2: registry lebih dulu, dalam snapshot IF=0 yang sama. */
+    err = inv_audit_aspace_ownership();
+
+    if (err != 0) {
+        /* sudah ada pelanggaran ownership: lewati pemeriksaan lain */
+    } else if (g_rq_count > WOS_TASK_MAX) {
         err = 1;
     } else if (g_rq_count == 0 && g_rq_head != g_rq_tail) {
         err = 2;
@@ -1045,14 +1120,14 @@ int task_check_invariants(void)
                     err = 34; /* O4: generation basi */
                     break;
                 }
-                if (a_state != WOS_ASPACE_LIVE) {
-                    err = 35; /* O3/O4: RETIRED/FREE tidak boleh direferensikan */
-                    break;
-                }
-                if (a_owner != p->pid) {
-                    err = 36; /* O4: owner registry bukan pemilik record ini */
-                    break;
-                }
+                /*
+                 * N8.4.3.5.2.2: konsistensi state dan owner sebuah slot
+                 * diperiksa oleh inv_audit_aspace_ownership() yang berjalan
+                 * lebih dulu (O1/O2/O3). Pemeriksaan di sini hanya yang
+                 * tidak dapat diputuskan registry sendiri: apakah handle
+                 * record menunjuk sesuatu yang nyata dan apakah cache-nya
+                 * cocok.
+                 */
                 if (a_root == aspace_kernel_root()) {
                     err = 39; /* O7: root kernel tidak boleh dimiliki process */
                     break;
@@ -1084,63 +1159,6 @@ int task_check_invariants(void)
             ((p->flags & WOS_PROC_FLAG_KSTACK_OWNED) != 0) != (p->kstack_va != 0)) {
             err = 31; /* flag kepemilikan tidak cocok dengan resource */
             break;
-        }
-    }
-
-    /*
-     * N8.4.3.5.2: sisi registry (O1, O2, O3, O7, O8). Arah sebaliknya dari
-     * loop di atas: setiap slot yang terisi harus punya tepat satu pemilik
-     * yang sesuai dengan statusnya.
-     */
-    for (uint32_t s_i = 0; s_i < WOS_ASPACE_MAX && err == 0; s_i++) {
-        uint64_t a_root = 0;
-        uint32_t a_gen = 0;
-        uint8_t a_state = 0;
-        wos_task_id_t a_owner = 0;
-
-        if (!aspace_peek(s_i, &a_root, &a_gen, &a_state, &a_owner))
-            continue; /* slot kosong: tidak ada metadata untuk diperiksa */
-
-        if (a_state == WOS_ASPACE_FREE) {
-            if (a_owner != 0 || a_root != 0)
-                err = 38; /* O8: slot FREE wajib bersih */
-            continue;
-        }
-
-        if (a_owner != 0 && a_root == aspace_kernel_root()) {
-            err = 39; /* O7 */
-            break;
-        }
-
-        if (a_state == WOS_ASPACE_RETIRED) {
-            if (count_aspace_refs(s_i, a_gen) != 0)
-                err = 41; /* O3: RETIRED tidak boleh direferensikan process */
-            continue;
-        }
-
-        if (a_state == WOS_ASPACE_LIVE) {
-            int refs = count_aspace_refs(s_i, a_gen);
-            if (a_owner == 0) {
-                if (refs != 0)
-                    err = 40; /* O2: LIVE tanpa owner tidak boleh dipakai */
-            } else {
-                /* O1: tepat satu record, dan record itu milik owner. */
-                if (refs != 1)
-                    err = 42;
-                else {
-                    const wos_process_t *owner_rec = 0;
-                    for (int i = 0; i < WOS_TASK_MAX; i++) {
-                        const wos_process_t *q = process_peek((uint32_t)i);
-                        if (q != 0 && q->state != WOS_PROC_NONE &&
-                            q->aspace_slot == s_i && q->aspace_gen == a_gen) {
-                            owner_rec = q;
-                            break;
-                        }
-                    }
-                    if (owner_rec == 0 || owner_rec->pid != a_owner)
-                        err = 42;
-                }
-            }
         }
     }
 

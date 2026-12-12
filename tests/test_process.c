@@ -1004,6 +1004,13 @@ static void test_aspace_ownership_invariants(void)
 {
     printf("[P31 invariant kepemilikan address space]\n");
 
+    /*
+     * N8.4.3.5.2.2: setiap assertion mematok KODE ERROR yang diharapkan,
+     * bukan sekadar "!= 0". Dengan begitu test benar-benar membuktikan
+     * cabang yang dimaksud dieksekusi, dan akan gagal bila cabang itu
+     * dihilangkan.
+     */
+
     /* --- baseline: tanpa binding, invariant harus lulus --- */
     env_reset();
     asp_env();
@@ -1012,53 +1019,66 @@ static void test_aspace_ownership_invariants(void)
     uint32_t slot = (uint32_t)(a & 0xFFu);
     CHECK_EQ(task_check_invariants(), 0);
 
-    /* --- O8: slot FREE tidak boleh menyimpan owner --- */
+    /* --- O8 (38): slot FREE tidak boleh menyimpan owner --- */
     asp_env();
     CHECK_EQ(aspace_test_set_slot(0, 0, 1, WOS_ASPACE_FREE, a), 1);
-    CHECK(task_check_invariants() != 0);
+    CHECK_EQ(task_check_invariants(), 38);
 
-    /* --- O8: slot FREE tidak boleh menyimpan root --- */
+    /* --- O8 (38): slot FREE tidak boleh menyimpan root --- */
     asp_env();
     CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_FREE, 0), 1);
-    CHECK(task_check_invariants() != 0);
+    CHECK_EQ(task_check_invariants(), 38);
 
-    /* --- O4: owner registry bukan pemilik record --- */
-    asp_env();
-    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
-    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a + 1u), 1);
-    CHECK(task_check_invariants() != 0);
-
-    /* --- O4: generation record tidak cocok dengan registry --- */
-    asp_env();
-    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
-    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 2, WOS_ASPACE_LIVE, a), 1);
-    CHECK(task_check_invariants() != 0);
-
-    /* --- O3: RETIRED tidak boleh direferensikan process --- */
-    asp_env();
-    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
-    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_RETIRED, a), 1);
-    CHECK(task_check_invariants() != 0);
-
-    /* --- O5: root cache process berbeda dari registry --- */
-    asp_env();
-    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT2), 1);
-    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a), 1);
-    CHECK(task_check_invariants() != 0);
-
-    /* --- O7: root kernel tidak boleh dimiliki process --- */
+    /* --- O7 (39): root kernel tidak boleh dimiliki process --- */
     asp_env();
     CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_KTEST_ROOT), 1);
     CHECK_EQ(aspace_test_set_slot(0, ASP_KTEST_ROOT, 1, WOS_ASPACE_LIVE, a), 1);
-    CHECK(task_check_invariants() != 0);
+    CHECK_EQ(task_check_invariants(), 39);
 
-    /* --- O2: LIVE tanpa owner tidak boleh direferensikan process --- */
+    /* --- O2 (40): LIVE tanpa owner tidak boleh direferensikan record --- */
     asp_env();
     CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
     CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, 0), 1);
-    CHECK(task_check_invariants() != 0);
+    CHECK_EQ(task_check_invariants(), 40);
 
-    /* --- O6: process DEAD tidak boleh menyimpan handle --- */
+    /* --- O3 (41): RETIRED tidak boleh direferensikan record --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_RETIRED, a), 1);
+    CHECK_EQ(task_check_invariants(), 41);
+
+    /* --- O1 (42): owner tercatat tetapi tidak ada record yang memegang --- */
+    asp_env();
+    /* Record harus benar-benar kosong: sisa kasus sebelumnya masih memegang
+     * slot 0, yang akan membuat refs == 1 dan bukan lagi kasus O1 ini. */
+    CHECK_EQ(process_test_set_aspace(slot, WOS_ASPACE_SLOT_NONE, 0, 0), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a), 1);
+    CHECK_EQ(task_check_invariants(), 42);
+
+    /* --- O1 (42): record memegang slot, tetapi owner registry lain --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a + 1u), 1);
+    CHECK_EQ(task_check_invariants(), 42);
+
+    /* --- O4 (34): handle menunjuk slot registry yang tidak ada --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(task_check_invariants(), 34);
+
+    /* --- O4 (34): generation record basi pada slot RETIRED --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 2, WOS_ASPACE_RETIRED, a), 1);
+    CHECK_EQ(task_check_invariants(), 34);
+
+    /* --- O5 (37): root cache process berbeda dari registry --- */
+    asp_env();
+    CHECK_EQ(process_test_set_aspace(slot, 0, 1, ASP_T_ROOT2), 1);
+    CHECK_EQ(aspace_test_set_slot(0, ASP_T_ROOT, 1, WOS_ASPACE_LIVE, a), 1);
+    CHECK_EQ(task_check_invariants(), 37);
+
+    /* --- O6 (33): process DEAD tidak boleh menyimpan handle --- */
     env_reset();
     asp_env();
     a = task_create("own-d", entry_noop, 0, WOS_TASK_STACK_MIN);
@@ -1070,11 +1090,20 @@ static void test_aspace_ownership_invariants(void)
     CHECK_EQ(process_peek(slot)->aspace_slot, WOS_ASPACE_SLOT_NONE);
     CHECK_EQ(task_check_invariants(), 0);
     CHECK_EQ(process_test_set_aspace(slot, 0, 1, 0), 1);
-    CHECK(task_check_invariants() != 0);
+    CHECK_EQ(task_check_invariants(), 33);
+
+    /* --- metadata tidak berubah oleh pemeriksaan --- */
+    CHECK_EQ(process_peek(slot)->aspace_slot, 0u);
+    uint64_t r = 0;
+    uint32_t g = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0;
+    (void)aspace_peek(0, &r, &g, &st, &ow);
 
     /* Kembalikan modul aspace ke keadaan tidak siap agar suite lain bersih. */
     aspace_test_reset();
 }
+
 
 int main(void)
 {
