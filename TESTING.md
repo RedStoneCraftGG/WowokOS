@@ -2809,13 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_aspace.exe` | **813** |
-| `test_process.exe` | **726** |
-| `test_preempt.exe` | **378** |
+| `test_aspace.exe` | **836** |
+| `test_process.exe` | **755** |
+| `test_preempt.exe` | **386** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 12955 assertion, 0 gagal** |
+| **Total** | **30 suite / 13015 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3443,6 +3443,38 @@ Tidak ada test positif untuk "binding yang benar", karena pada tahap ini
 setiap `aspace_pml4 != 0` pada process ACTIVE memang pelanggaran I10
 (N8.4.2 belum mengalokasikan resource). Test positif baru sah setelah
 binding diimplementasikan di N8.4.3.5.4.
+
+## N8.4.3.5.3.2 — Binding milik process (CLOSED)
+
+| Area | Bukti host |
+|---|---|
+| Binding sukses | record `{slot, gen, root}`, `ctx.cr3` == root, invariants 0 |
+| Handle NULL | ditolak |
+| Generation basi / slot luar rentang | ditolak |
+| Slot RETIRED | ditolak |
+| Handle kernel | diterima untuk task unbound, ditolak untuk klaim owner |
+| Task ID tidak sah / bukan READY | ditolak |
+| Root nol | tidak pernah ditulis ke TCB |
+| Task owned dipindah ke AS lain | ditolak (O5) |
+| Owner PID salah | `aspace_release_owner` ditolak |
+| AS owned dihancurkan | `aspace_destroy` ditolak |
+| AS tanpa owner | destroy tetap berjalan |
+| Binding gagal | tidak ada task, owner, atau metadata parsial |
+| Klaim kedua | ditolak (satu AS satu process) |
+
+### Negative control
+
+| Dihapus | Hasil |
+|---|---|
+| owner gate di `aspace_destroy` | `test_aspace` gagal (7 assertion) |
+| guard O5 di setter | `test_process` gagal (2 assertion) |
+| gate klaim `owner_pid == 0` | `test_aspace` 2 gagal, `test_process` 1 gagal |
+
+### Batas bukti
+
+Host hanya membuktikan kebijakan dan metadata. Tidak ada `mov %cr3` di host;
+perpindahan CR3 tetap dibuktikan di QEMU (`cr3_demo`), dan demo tersebut masih
+memakai task unbound sampai migrasi di N8.4.3.5.4.
 
 ## Temuan yang ditunda (status N7.7.6)
 

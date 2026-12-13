@@ -46,7 +46,7 @@
  * Handle. Tidak ada alamat fisik di sini - hanya identitas slot dan
  * generation. Salinan handle tidak pernah memberi akses kedua ke root.
  */
-typedef struct {
+typedef struct wos_aspace_s {
     uint32_t slot;
     uint32_t gen;
 } aspace_t;
@@ -115,6 +115,25 @@ int aspace_claim_teardown(uint64_t root_phys, aspace_t *out);
  * pembebasan spekulatif).
  */
 int aspace_free_retired(const aspace_t *a);
+
+/*
+ * N8.4.3.5.3.2: resolusi handle tanpa menyentuh IF. Pemanggil WAJIB sudah
+ * memegang IF=0; dipakai setter CR3 agar resolusi dan penulisan berada dalam
+ * satu region.
+ */
+int aspace_resolve_locked(const aspace_t *a, uint64_t *root_out);
+
+/*
+ * Mengklaim address space LIVE yang belum dimiliki untuk satu PID.
+ * Menolak: handle tidak sah, generation basi, state bukan LIVE, root kernel,
+ * atau slot yang sudah dimiliki. owner_pid hanya ditulis setelah semua
+ * validasi lulus. IF=0 dipegang sendiri.
+ */
+int aspace_claim_owner(const aspace_t *a, wos_task_id_t owner,
+                       uint64_t *root_out);
+
+/* Melepas klaim; hanya berhasil bila owner_pid sama persis dengan owner. */
+int aspace_release_owner(const aspace_t *a, wos_task_id_t owner);
 
 /*
  * N8.4.3.5.2: snapshot satu slot registry untuk invariant checker.

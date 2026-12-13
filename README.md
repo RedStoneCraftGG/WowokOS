@@ -3760,6 +3760,57 @@ registry memutuskan semua fakta lintas-tabel (O1/O2/O3/O7/O8); pass
 per-record hanya memutuskan apakah handle sebuah record menunjuk sesuatu
 yang nyata dan apakah cache-nya cocok (O4/O5/O6).
 
+## N8.4.3.5.3.2 — Binding address space milik process
+
+Setter CR3 kini menerima **handle**, bukan alamat fisik:
+
+```c
+int task_set_aspace_root(wos_task_id_t id, const struct wos_aspace_s *a);
+```
+
+Resolusi handle dan penulisan `ctx.cr3` berada dalam satu region `IF=0`, jadi
+`aspace_destroy` tidak dapat mengklaim slot di antaranya. Root selalu berasal
+dari registry — tidak ada jalur penugasan CR3 sembarang.
+
+`aspace_bind_task()` menjadi wrapper tipis; critical section, resolusi, dan
+percabangan kernel-handle pindah ke setter.
+
+### API baru
+
+| Fungsi | Arti |
+|---|---|
+| `aspace_resolve_locked(h, &root)` | resolusi handle tanpa menyentuh `IF`; pemanggil wajib memegang `IF=0` |
+| `aspace_claim_owner(h, pid, &root)` | klaim slot `LIVE` yang belum dimiliki untuk satu PID |
+| `aspace_release_owner(h, pid)` | lepas klaim; PID harus sama persis |
+| `process_bind_aspace(slot, h, &root)` | klaim + tulis `{slot, gen, pml4}` di record process |
+| `task_create_bound(...)` | buat task yang langsung memiliki address space |
+
+### Urutan pembuatan
+
+`task_create` dan `task_create_bound` berbagi `task_create_impl`. Binding
+dilakukan setelah `process_create` dan **sebelum** `state = READY`, di dalam
+critical section yang sama. `process_bind_aspace` mengklaim owner lebih dulu;
+kegagalan membatalkan seluruh pembuatan (queue, TCB, stack).
+
+Root hasil klaim ditulis langsung ke `ctx.cr3` — **bukan** lewat
+`task_set_aspace_root()`, yang mensyaratkan `READY` sementara di titik itu
+state masih `UNUSED`.
+
+### Destroy gate
+
+`aspace_destroy` menolak address space yang `owner_pid != 0`. Pemeriksaan
+berada di dalam region `ASP_SAVE` yang sama dengan klaim `LIVE → RETIRED`,
+sehingga tidak ada binding yang dapat menyelip di antaranya. Pemeriksaan ini
+**tidak** ditaruh di `pre_free_ok()`, karena fungsi itu juga dipakai
+`aspace_free_retired()` untuk reclamation milik process.
+
+### Batas tahap
+
+Belum ada: transfer kepemilikan saat exit/reap, reclamation address space
+milik process, dan kewajiban O9b (task unbound memakai root kernel). Demo
+CR3 tetap memakai task unbound; migrasinya menyusul bersama teardown di
+N8.4.3.5.4.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

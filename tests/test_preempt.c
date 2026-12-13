@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "wos/kwork.h"
+#include "wos/aspace.h"
 #include "wos/task.h"
 
 static int g_pass;
@@ -273,10 +274,43 @@ static void test_cr3_plumbing(void)
  * TUJUAN. Instruksi `mov %reg, %cr3` tidak dapat dieksekusi di host; bukti
  * perpindahan sesungguhnya ada di QEMU (cr3_demo).
  */
+static uint64_t asp_stub_alloc(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static void asp_stub_release(void *ctx, uint64_t page)
+{
+    (void)ctx;
+    (void)page;
+}
+
+static const paging_alloc_t asp_stub = {asp_stub_alloc, asp_stub_release, 0};
+
+#define ASP_KTEST_ROOT 0x0000000010000000ULL
+
+/* Fixture: registry kosong dengan root kernel sintetis. */
+static void asp_env(void)
+{
+    aspace_test_init(&asp_stub, ASP_KTEST_ROOT, ASP_KTEST_ROOT);
+}
+
+/* Membuat slot LIVE dengan root/gen tertentu lalu mengembalikan handle-nya. */
+static aspace_t asp_handle(uint32_t slot, uint32_t gen, uint64_t root)
+{
+    aspace_t h;
+    h.slot = slot;
+    h.gen = gen;
+    (void)aspace_test_set_slot(slot, root, gen, WOS_ASPACE_LIVE, 0);
+    return h;
+}
+
 static void test_cr3_binding(void)
 {
     printf("[P30 pengikatan root address space ke task]\n");
     env_reset();
+    asp_env();
 
     uint64_t kroot = task_kernel_root();
     CHECK(kroot != 0);
@@ -285,25 +319,49 @@ static void test_cr3_binding(void)
     wos_task_id_t b = make_task("b");
     CHECK(a != 0 && b != 0);
 
-    /* Root tidak sah ditolak. */
-    CHECK_EQ(task_set_aspace_root(a, 0), 0);
-    CHECK_EQ(task_set_aspace_root(a, 0x1234), 0);
-    CHECK_EQ(task_set_aspace_root(0, 0x20000000ULL), 0);
-
     uint64_t ra = 0x0000000020000000ULL;
     uint64_t rb = 0x0000000030000000ULL;
-    CHECK_EQ(task_set_aspace_root(a, ra), 1);
-    CHECK_EQ(task_set_aspace_root(b, rb), 1);
+    aspace_t ha = asp_handle(0, 1, ra);
+    aspace_t hb = asp_handle(1, 1, rb);
 
+    /* Handle tidak sah ditolak. */
+    CHECK_EQ(task_set_aspace_root(a, 0), 0);
+    CHECK_EQ(task_set_aspace_root(0, &ha), 0);
+
+    /* Generation basi dan slot di luar rentang ditolak. */
+    aspace_t stale = {0, 99};
+    CHECK_EQ(task_set_aspace_root(a, &stale), 0);
+    aspace_t far = {WOS_ASPACE_MAX + 3u, 1};
+    CHECK_EQ(task_set_aspace_root(a, &far), 0);
+
+    /* Slot RETIRED tidak dapat dipakai. */
+    aspace_t retired = {2, 1};
+    (void)aspace_test_set_slot(2, 0x40000000ULL, 1, WOS_ASPACE_RETIRED, 0);
+    CHECK_EQ(task_set_aspace_root(a, &retired), 0);
+
+    /* Root nol tidak pernah ditulis: TCB tetap kernel root. */
     wos_task_info_t ai;
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.context.cr3, kroot);
+
+    /* Handle LIVE yang sah berhasil. */
+    CHECK_EQ(task_set_aspace_root(a, &ha), 1);
+    CHECK_EQ(task_set_aspace_root(b, &hb), 1);
     CHECK_EQ(task_get_info(a, &ai), 1);
     CHECK_EQ(ai.context.cr3, ra);
     CHECK_EQ(task_get_info(b, &ai), 1);
     CHECK_EQ(ai.context.cr3, rb);
 
+    /* Kernel handle: task unbound boleh memakai root kernel. */
+    wos_task_id_t c = make_task("c");
+    CHECK(c != 0);
+    CHECK_EQ(task_set_aspace_root(c, aspace_kernel()), 1);
+    CHECK_EQ(task_get_info(c, &ai), 1);
+    CHECK_EQ(ai.context.cr3, kroot);
+
     /* Task RUNNING tidak boleh diikat ulang. */
     CHECK_EQ(task_dispatch(), 1); /* a RUNNING */
-    CHECK_EQ(task_set_aspace_root(a, kroot), 0);
+    CHECK_EQ(task_set_aspace_root(a, &ha), 0);
     CHECK_EQ(task_get_info(a, &ai), 1);
     CHECK_EQ(ai.context.cr3, ra);
 
@@ -319,9 +377,11 @@ static void test_cr3_binding(void)
 
     /* Layanan bootstrap tetap memakai root kernel, bukan root task. */
     env_reset();
+    asp_env();
+    ha = asp_handle(0, 1, ra); /* registry di-reset: handle dibuat ulang */
     a = make_task("a");
     b = make_task("b");
-    CHECK_EQ(task_set_aspace_root(a, ra), 1);
+    CHECK_EQ(task_set_aspace_root(a, &ha), 1);
     CHECK_EQ(task_dispatch(), 1);
     for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
         task_tick();
@@ -329,6 +389,8 @@ static void test_cr3_binding(void)
     CHECK_EQ(prepare(&pl), 1);
     CHECK_EQ(pl.to_cr3, kroot);
     CHECK(pl.to_cr3 != ra);
+
+    aspace_test_reset();
 }
 
 /* ------------------------------- tests -------------------------------- */

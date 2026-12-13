@@ -360,6 +360,40 @@ void process_teardown(const proc_teardown_t *rec)
 
 /* --- akses baca --- */
 
+/*
+ * N8.4.3.5.3.2: mengikat address space ke record process. Pemanggil wajib
+ * memegang IF=0 (dipanggil dari task_create_impl).
+ *
+ * Urutan: validasi record -> klaim owner di registry -> tulis metadata.
+ * Klaim dilakukan SEBELUM penulisan sehingga kegagalan klaim tidak
+ * meninggalkan metadata parsial; penulisan setelah klaim tidak dapat gagal.
+ */
+int process_bind_aspace(uint32_t proc_slot, const struct wos_aspace_s *a,
+                        uint64_t *root_out)
+{
+    if (a == 0 || proc_slot >= (uint32_t)WOS_TASK_MAX)
+        return 0;
+
+    wos_process_t *p = &g_proc[proc_slot];
+    if (p->state != WOS_PROC_ACTIVE)
+        return 0;
+    /* Satu process, satu address space. */
+    if (p->aspace_slot != WOS_ASPACE_SLOT_NONE)
+        return 0;
+
+    uint64_t root = 0;
+    if (!aspace_claim_owner(a, p->pid, &root))
+        return 0;
+
+    p->aspace_slot = a->slot;
+    p->aspace_gen = a->gen;
+    p->aspace_pml4 = root;
+    p->flags |= WOS_PROC_FLAG_AS_OWNED;
+    if (root_out != 0)
+        *root_out = root;
+    return 1;
+}
+
 int process_root_in_use(uint64_t root_phys)
 {
     if (root_phys == 0)

@@ -409,21 +409,50 @@ int task_root_in_use(uint64_t root_phys)
     return used;
 }
 
-int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys)
+int task_set_aspace_root(wos_task_id_t id, const struct wos_aspace_s *a)
 {
-    if (root_phys == 0 || (root_phys & 0xFFFULL) != 0)
+    if (a == 0)
         return 0;
 
+    /*
+     * N8.4.3.5.3.2: resolusi handle dan penulisan TCB berada dalam SATU
+     * region IF=0, sehingga aspace_destroy tidak dapat mengklaim slot di
+     * antara keduanya. Root selalu berasal dari registry - tidak ada alamat
+     * fisik mentah yang diterima dari pemanggil.
+     */
     uint64_t flags = TASK_SAVE();
+    uint64_t root = 0;
+    if (!aspace_resolve_locked(a, &root) || root == 0) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+
     task_slot_t *t = slot_by_id(id);
     if (t == 0 || t->state != WOS_TASK_READY) {
         TASK_RESTORE(flags);
         return 0;
     }
-    t->ctx.cr3 = root_phys;
+
+    const wos_process_t *p = process_peek((uint32_t)(t - g_tasks));
+    if (p == 0) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+    /* O5: task yang sudah memiliki address space hanya boleh diarahkan ke
+     * root yang sama dengan yang tercatat di record process. */
+    if (p->aspace_slot != WOS_ASPACE_SLOT_NONE && p->aspace_pml4 != root) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
+
+    t->ctx.cr3 = root;
     TASK_RESTORE(flags);
     return 1;
 }
+
+static wos_task_id_t task_create_impl(const char *name, wos_task_entry_t entry,
+                                      void *context, uint32_t stack_size,
+                                      const struct wos_aspace_s *a);
 
 static void build_initial_context(task_slot_t *t, wos_task_entry_t entry, void *context)
 {
@@ -513,6 +542,24 @@ int task_init(void)
 
 wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
                           void *context, uint32_t stack_size)
+{
+    return task_create_impl(name, entry, context, stack_size, 0);
+}
+
+wos_task_id_t task_create_bound(const char *name, wos_task_entry_t entry,
+                                void *context, uint32_t stack_size,
+                                const struct wos_aspace_s *a)
+{
+    if (a == 0) {
+        count_reject(&g_rejected_invalid);
+        return 0;
+    }
+    return task_create_impl(name, entry, context, stack_size, a);
+}
+
+static wos_task_id_t task_create_impl(const char *name, wos_task_entry_t entry,
+                                      void *context, uint32_t stack_size,
+                                      const struct wos_aspace_s *a)
 {
     /* Pembuatan task tidak boleh dari ISR: alokasi heap dan publikasi slot
      * bukan operasi interrupt. */
@@ -635,6 +682,36 @@ wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
         TASK_FREE(alloc);
         count_reject(&g_rejected_no_slot);
         return 0;
+    }
+
+    /*
+     * N8.4.3.5.3.2: binding address space milik process. Dikerjakan setelah
+     * record process ada dan SEBELUM publikasi READY, di dalam critical
+     * section yang sama, sehingga tidak ada pengamat yang melihat process
+     * setengah terikat. process_bind_aspace() mengklaim owner di registry
+     * lebih dulu; kegagalan di sini membatalkan seluruh pembuatan.
+     */
+    if (a != 0) {
+        uint64_t bound_root = 0;
+        /*
+         * process_bind_aspace() memvalidasi handle, mengklaim owner, dan
+         * menulis metadata process. Root yang dikembalikan adalah root
+         * otoritatif dari registry, jadi penulisan TCB di bawah tidak perlu
+         * validasi ulang - dan TIDAK boleh memakai task_set_aspace_root(),
+         * yang mensyaratkan state READY sementara di sini state masih UNUSED.
+         */
+        if (!process_bind_aspace((uint32_t)slot, a, &bound_root)) {
+            /* Klaim belum terjadi: process_bind_aspace menulis metadata
+             * hanya setelah klaim berhasil. Tidak ada yang perlu dilepas. */
+            rq_remove(t->id);
+            memset(t, 0, sizeof(*t));
+            t->generation = generation;
+            TASK_RESTORE(flags);
+            TASK_FREE(alloc);
+            count_reject(&g_rejected_no_slot);
+            return 0;
+        }
+        t->ctx.cr3 = bound_root;
     }
 
     /* Publikasi paling akhir: state berubah dari UNUSED ke READY hanya setelah
@@ -1143,9 +1220,16 @@ int task_check_invariants(void)
             }
         }
 
+        /*
+         * I10 (N8.4.2) diperbarui di N8.4.3.5.3.2: process ACTIVE kini BOLEH
+         * memiliki address space. Yang masih dilarang adalah kernel stack
+         * dan flag kepemilikan lain. Konsistensi address space sendiri
+         * diperiksa O1/O4/O5 di atas.
+         */
         if (p->state == WOS_PROC_ACTIVE &&
-            (p->aspace_pml4 != 0 || p->kstack_va != 0 || p->flags != 0)) {
-            err = 28; /* I10: N8.4.2 belum mengalokasikan resource apa pun */
+            (p->kstack_va != 0 ||
+             (p->flags & ~WOS_PROC_FLAG_AS_OWNED) != 0)) {
+            err = 28;
             break;
         }
         if (p->state != WOS_PROC_NONE && (uint32_t)(p->pid & 0xFFu) != (uint32_t)i) {

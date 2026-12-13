@@ -4,6 +4,12 @@
 #include <stdint.h>
 
 /*
+ * N8.4.3.5.3.2: aspace.h bergantung pada task.h (wos_task_id_t), sehingga
+ * task.h tidak boleh memasukkannya balik. Cukup deklarasi maju tag-nya.
+ */
+struct wos_aspace_s;
+
+/*
  * Model task (N7.6b.1).
  *
  * Milestone ini HANYA menyediakan metadata, stack, canary, dan initial
@@ -252,6 +258,16 @@ void task_switch_guard_observe(void);
  * pernah dialokasikan sebagian: kegagalan mengembalikan slot ke UNUSED dan
  * membebaskan stack.
  */
+/*
+ * N8.4.3.5.3.2: membuat task yang langsung memiliki address space. Binding
+ * dilakukan setelah record process dibuat dan SEBELUM state READY
+ * dipublikasikan, di dalam critical section yang sama. Bila binding gagal,
+ * seluruh pembuatan dibatalkan.
+ */
+wos_task_id_t task_create_bound(const char *name, wos_task_entry_t entry,
+                                void *context, uint32_t stack_size,
+                                const struct wos_aspace_s *a);
+
 wos_task_id_t task_create(const char *name, wos_task_entry_t entry,
                           void *context, uint32_t stack_size);
 
@@ -425,7 +441,17 @@ void task_set_kernel_root(uint64_t root_phys);
  * Root 0 atau tidak selaras ditolak; tidak ada fallback diam-diam.
  * Pemilik address space (process) tetap di luar cakupan milestone ini.
  */
-int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys);
+/*
+ * N8.4.3.5.3.2: menulis cache ctx.cr3 dari handle address space yang sudah
+ * divalidasi. IF=0 dipegang sendiri; resolusi handle dan penulisan TCB
+ * berada dalam satu region.
+ *
+ * Tidak menerima alamat fisik mentah: root selalu berasal dari registry,
+ * sehingga tidak ada jalur penugasan CR3 sembarang. Task yang process-nya
+ * sudah memiliki address space hanya boleh diarahkan ke root yang sama
+ * dengan yang tercatat (O5).
+ */
+int task_set_aspace_root(wos_task_id_t id, const struct wos_aspace_s *a);
 
 /*
  * N8.4.3.4.4: 1 bila ada TCB non-UNUSED yang context-nya memakai root ini.

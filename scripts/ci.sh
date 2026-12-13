@@ -698,7 +698,7 @@ for pf in NO_EXIT_HOOK CLEAR_STATUS CORRUPT_STATUS STALE_PID NO_RELEASE_STATE \
         NO_RELEASE_STATE) sig="WOS_PROC_DEAD" ;;
         BAD_STATE)        sig="0x1d != 0x0" ;;
         DUP_PID)          sig="0x1e != 0x0" ;;
-        BAD_FLAGS)        sig="0x1c != 0x0" ;;
+        BAD_FLAGS)        sig="0x1f != 0x0" ;; # N8.4.3.5.3.2: flag tanpa resource kini ditangkap cek flag (31)
         BAD_TEARDOWN)     sig="st.teardown_unsupported == 0" ;;
         *)                sig="" ;;
     esac

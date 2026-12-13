@@ -1105,6 +1105,106 @@ static void test_aspace_ownership_invariants(void)
 }
 
 
+/* -------- N8.4.3.5.3.2: binding address space milik process --------- */
+
+#define BIND_ROOT 0x0000000020000000ULL
+#define BIND_ROOT2 0x0000000030000000ULL
+
+static aspace_t bind_slot(uint32_t slot, uint32_t gen, uint64_t root)
+{
+    aspace_t h;
+    h.slot = slot;
+    h.gen = gen;
+    (void)aspace_test_set_slot(slot, root, gen, WOS_ASPACE_LIVE, 0);
+    return h;
+}
+
+static void test_process_binding(void)
+{
+    printf("[P32 binding address space milik process]\n");
+
+    /* --- jalur sukses: task lahir sudah memiliki address space --- */
+    env_reset();
+    asp_env();
+    aspace_t h = bind_slot(0, 1, BIND_ROOT);
+    wos_task_id_t a = task_create_bound("bd-a", entry_noop, 0,
+                                        WOS_TASK_STACK_MIN, &h);
+    CHECK(a != 0);
+    uint32_t slot = (uint32_t)(a & 0xFFu);
+    CHECK_EQ(process_peek(slot)->state, WOS_PROC_ACTIVE);
+    CHECK_EQ(process_peek(slot)->aspace_slot, 0u);
+    CHECK_EQ(process_peek(slot)->aspace_gen, 1u);
+    CHECK_EQ(process_peek(slot)->aspace_pml4, BIND_ROOT);
+    CHECK_EQ(process_peek(slot)->flags & WOS_PROC_FLAG_AS_OWNED, WOS_PROC_FLAG_AS_OWNED);
+
+    wos_task_info_t ti;
+    CHECK_EQ(task_get_info(a, &ti), 1);
+    CHECK_EQ(ti.context.cr3, BIND_ROOT);
+    CHECK_EQ(ti.state, WOS_TASK_READY);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* O5: task yang sudah memiliki address space tidak dapat dipindah ke
+     * root lain, walaupun handle tujuan sah dan LIVE. */
+    aspace_t h2 = bind_slot(1, 1, BIND_ROOT2);
+    CHECK_EQ(task_set_aspace_root(a, &h2), 0);
+    CHECK_EQ(task_get_info(a, &ti), 1);
+    CHECK_EQ(ti.context.cr3, BIND_ROOT);
+
+    /* --- address space yang sudah dimiliki tidak dapat diklaim lagi --- */
+    wos_task_id_t b = task_create_bound("bd-b", entry_noop, 0,
+                                        WOS_TASK_STACK_MIN, &h);
+    CHECK_EQ(b, 0);
+    CHECK_EQ(process_peek(slot)->aspace_slot, 0u); /* pemilik lama utuh */
+
+    /* --- handle tidak sah / basi / RETIRED ditolak --- */
+    env_reset();
+    asp_env();
+    h = bind_slot(0, 1, BIND_ROOT);
+    CHECK_EQ(task_create_bound("bd-n", entry_noop, 0, WOS_TASK_STACK_MIN, 0), 0);
+    aspace_t stale = {0, 9};
+    CHECK_EQ(task_create_bound("bd-s", entry_noop, 0, WOS_TASK_STACK_MIN, &stale), 0);
+    aspace_t retired = {1, 1};
+    (void)aspace_test_set_slot(1, BIND_ROOT2, 1, WOS_ASPACE_RETIRED, 0);
+    CHECK_EQ(task_create_bound("bd-r", entry_noop, 0, WOS_TASK_STACK_MIN, &retired), 0);
+    aspace_t far = {WOS_ASPACE_MAX + 1u, 1};
+    CHECK_EQ(task_create_bound("bd-f", entry_noop, 0, WOS_TASK_STACK_MIN, &far), 0);
+
+    /* Tidak ada task yang lahir dari percobaan gagal. */
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0u);
+    /* Handle yang gagal tidak meninggalkan owner. */
+    uint32_t gen = 0;
+    uint8_t state = 0;
+    wos_task_id_t ow = 0xFFFF;
+    (void)aspace_peek(0, 0, &gen, &state, &ow);
+    CHECK_EQ(ow, 0);
+
+    /* --- root kernel tidak boleh dimiliki process (O7) --- */
+    env_reset();
+    asp_env();
+    aspace_t k = bind_slot(0, 1, ASP_KTEST_ROOT);
+    CHECK_EQ(task_create_bound("bd-k", entry_noop, 0, WOS_TASK_STACK_MIN, &k), 0);
+    task_get_stats(&st);
+    CHECK_EQ(st.used, 0u);
+
+    /* --- process_bind_aspace langsung: state dan duplikasi --- */
+    env_reset();
+    asp_env();
+    h = bind_slot(0, 1, BIND_ROOT);
+    uint64_t root = 0;
+    CHECK_EQ(process_bind_aspace(slot, &h, &root), 0); /* belum ada process */
+    a = task_create("bd-plain", entry_noop, 0, WOS_TASK_STACK_MIN);
+    slot = (uint32_t)(a & 0xFFu);
+    CHECK_EQ(process_bind_aspace(slot, &h, &root), 1);
+    CHECK_EQ(root, BIND_ROOT);
+    CHECK_EQ(process_bind_aspace(slot, &h, &root), 0); /* sudah punya */
+    CHECK_EQ(task_set_aspace_root(a, &h), 1); /* lengkapi cache TCB */
+    CHECK_EQ(task_check_invariants(), 0);
+
+    aspace_test_reset();
+}
+
 int main(void)
 {
     /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
@@ -1131,6 +1231,7 @@ int main(void)
     test_negative_missing_hook_detected();
     test_exit_status_values();
     test_aspace_ownership_invariants();
+    test_process_binding();
     test_active_status_not_final();
     test_state_transitions();
     test_duplicate_release();

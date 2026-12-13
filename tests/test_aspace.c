@@ -117,16 +117,19 @@ void task_test_irq_restore(uint64_t flags)
     g_if = (int)(flags & 1u);
 }
 
-/* Stub: aspace_bind_task() memanggil ini; test_aspace tidak menautkan task.c. */
-static uint64_t g_bind_root;
+/* Stub: aspace_bind_task() memanggil ini; test_aspace tidak menautkan task.c.
+ * N8.4.3.5.3.2: setter menerima handle, bukan alamat fisik. */
+static uint32_t g_bind_slot;
 static int g_bind_calls;
 
-int task_set_aspace_root(wos_task_id_t id, uint64_t root_phys)
+int task_set_aspace_root(wos_task_id_t id, const struct wos_aspace_s *a)
 {
     (void)id;
-    g_bind_root = root_phys;
     g_bind_calls++;
-    return (root_phys != 0) ? 1 : 0;
+    if (a == 0)
+        return 0;
+    g_bind_slot = a->slot;
+    return 1;
 }
 
 /* Pemindai referensi palsu: satu root per sisi, dapat dinyalakan/dimatikan. */
@@ -171,7 +174,7 @@ static void env_reset(void)
     g_double_free = 0;
     g_bad_release = 0;
     g_if = 1;
-    g_bind_root = 0;
+    g_bind_slot = 0;
     g_bind_calls = 0;
     g_task_ref_root = 0;
     g_task_ref_on = 0;
@@ -237,6 +240,76 @@ static void test_owner_metadata(void)
 
     /* Slot di luar jangkauan ditolak. */
     CHECK_EQ(aspace_peek(WOS_ASPACE_MAX, 0, 0, 0, 0), 0);
+}
+
+/* ---------- N8.4.3.5.3.2: klaim kepemilikan oleh process ------------- */
+
+static void test_claim_owner(void)
+{
+    env_reset();
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+    wos_task_id_t pid = 0x0000000100000001ULL;
+
+    /* Handle/owner tidak sah. */
+    CHECK_EQ(aspace_claim_owner(0, pid, 0), 0);
+    CHECK_EQ(aspace_claim_owner(&a, 0, 0), 0);
+
+    /* Stale generation dan slot di luar rentang. */
+    aspace_t stale = {a.slot, a.gen + 7u};
+    CHECK_EQ(aspace_claim_owner(&stale, pid, 0), 0);
+    aspace_t far = {WOS_ASPACE_MAX + 2u, 1};
+    CHECK_EQ(aspace_claim_owner(&far, pid, 0), 0);
+
+    /* Klaim pertama berhasil dan mengembalikan root otoritatif. */
+    uint64_t got = 0;
+    CHECK_EQ(aspace_claim_owner(&a, pid, &got), 1);
+    CHECK_EQ(got, root);
+
+    uint32_t gen = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0;
+    CHECK_EQ(aspace_peek(a.slot, 0, &gen, &st, &ow), 1);
+    CHECK_EQ(ow, pid);
+    CHECK_EQ(st, WOS_ASPACE_LIVE);
+
+    /* Klaim kedua (process lain maupun process sama) ditolak. */
+    CHECK_EQ(aspace_claim_owner(&a, pid + 1u, 0), 0);
+    CHECK_EQ(aspace_claim_owner(&a, pid, 0), 0);
+
+    /* Address space yang dimiliki tidak dapat dihancurkan lewat API publik. */
+    CHECK_EQ(aspace_destroy(&a), 0);
+    CHECK_EQ(aspace_is_valid(&a), 1);
+    CHECK_EQ(page_used(root), 1);
+
+    /* Pelepasan dengan PID salah ditolak. */
+    CHECK_EQ(aspace_release_owner(&a, pid + 1u), 0);
+    CHECK_EQ(aspace_release_owner(0, pid), 0);
+
+    /* Pelepasan yang benar mengembalikan slot ke keadaan tanpa owner. */
+    CHECK_EQ(aspace_release_owner(&a, pid), 1);
+    CHECK_EQ(aspace_peek(a.slot, 0, 0, 0, &ow), 1);
+    CHECK_EQ(ow, 0);
+
+    /* Sekarang destroy publik berjalan lagi. */
+    CHECK_EQ(aspace_destroy(&a), 1);
+}
+
+static void test_claim_rejects_kernel_root(void)
+{
+    env_reset();
+    /* Slot LIVE yang root-nya sama dengan root kernel: tidak boleh dimiliki. */
+    aspace_t k = {0, 1};
+    (void)aspace_test_set_slot(0, g_kroot, 1, WOS_ASPACE_LIVE, 0);
+    CHECK_EQ(aspace_claim_owner(&k, 0x0000000100000002ULL, 0), 0);
+
+    uint32_t gen = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0xFFFF;
+    (void)aspace_peek(0, 0, &gen, &st, &ow);
+    CHECK_EQ(ow, 0);
 }
 
 /* ------------------------------ create ------------------------------- */
@@ -629,6 +702,8 @@ static void test_slot_exhaustion(void)
 int main(void)
 {
     test_create_basic();
+    test_claim_owner();
+    test_claim_rejects_kernel_root();
     test_owner_metadata();
     test_create_multiple();
     test_create_alloc_failure();

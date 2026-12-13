@@ -260,7 +260,12 @@ int aspace_is_valid(const aspace_t *a)
     return (idx >= 0) ? 1 : 0;
 }
 
-int aspace_root_of(const aspace_t *a, uint64_t *root_out)
+/*
+ * N8.4.3.5.3.2: resolusi handle TANPA menyentuh IF. Pemanggil wajib sudah
+ * memegang IF=0, sehingga resolusi dan penulisan yang mengikutinya berada
+ * dalam satu region - destroy tidak dapat mengklaim slot di antaranya.
+ */
+int aspace_resolve_locked(const aspace_t *a, uint64_t *root_out)
 {
     if (a == 0 || root_out == 0)
         return 0;
@@ -270,40 +275,82 @@ int aspace_root_of(const aspace_t *a, uint64_t *root_out)
         *root_out = g_kernel_root;
         return 1;
     }
+    int idx = resolve_live(a);
+    if (idx < 0)
+        return 0;
+    *root_out = g_slots[idx].root;
+    return 1;
+}
+
+int aspace_root_of(const aspace_t *a, uint64_t *root_out)
+{
+    uint64_t flags = ASP_SAVE();
+    int ok = aspace_resolve_locked(a, root_out);
+    ASP_RESTORE(flags);
+    return ok;
+}
+
+int aspace_claim_owner(const aspace_t *a, wos_task_id_t owner,
+                       uint64_t *root_out)
+{
+    if (a == 0 || owner == 0) {
+        g_stats.rejected++;
+        return 0;
+    }
     uint64_t flags = ASP_SAVE();
     int idx = resolve_live(a);
-    if (idx >= 0)
-        *root_out = g_slots[idx].root;
+    if (idx < 0) {
+        ASP_RESTORE(flags);
+        g_stats.rejected++;
+        return 0;
+    }
+    uint64_t root = g_slots[idx].root;
+    /* Root kernel tidak boleh dimiliki process (O7). */
+    if (root == 0 || root == g_kernel_root) {
+        ASP_RESTORE(flags);
+        g_stats.rejected++;
+        return 0;
+    }
+    /* Sudah dimiliki: tepat satu pemilik, tidak boleh diambil alih. */
+    if (g_slots[idx].owner_pid != 0) {
+        ASP_RESTORE(flags);
+        g_stats.rejected++;
+        return 0;
+    }
+    g_slots[idx].owner_pid = owner;
+    if (root_out != 0)
+        *root_out = root;
     ASP_RESTORE(flags);
-    return (idx >= 0) ? 1 : 0;
+    return 1;
+}
+
+int aspace_release_owner(const aspace_t *a, wos_task_id_t owner)
+{
+    if (a == 0 || owner == 0)
+        return 0;
+    uint64_t flags = ASP_SAVE();
+    int idx = resolve_live(a);
+    if (idx < 0 || g_slots[idx].owner_pid != owner) {
+        ASP_RESTORE(flags);
+        return 0;
+    }
+    g_slots[idx].owner_pid = 0;
+    ASP_RESTORE(flags);
+    return 1;
 }
 
 int aspace_bind_task(wos_task_id_t id, const aspace_t *a)
 {
+    /*
+     * N8.4.3.5.3.2: wrapper tipis. Resolusi handle, critical section, dan
+     * percabangan kernel-handle kini menjadi tanggung jawab setter, sehingga
+     * tidak ada validasi ganda maupun nested critical section.
+     */
     if (a == 0) {
         g_stats.rejected++;
         return 0;
     }
-    /*
-     * Resolusi handle dan penulisan TCB berada dalam satu region IF=0,
-     * sehingga destroy tidak dapat mengklaim slot di antara keduanya.
-     * task_set_aspace_root() mengambil IF=0 sendiri (bersarang, aman).
-     */
-    uint64_t flags = ASP_SAVE();
-    uint64_t root = 0;
-    int have = 0;
-    if (a->slot == WOS_ASPACE_SLOT_KERNEL) {
-        root = g_kernel_root;
-        have = (root != 0);
-    } else {
-        int idx = resolve_live(a);
-        if (idx >= 0) {
-            root = g_slots[idx].root;
-            have = 1;
-        }
-    }
-    int ok = have ? task_set_aspace_root(id, root) : 0;
-    ASP_RESTORE(flags);
+    int ok = task_set_aspace_root(id, a);
     if (!ok)
         g_stats.rejected++;
     return ok;
@@ -435,6 +482,17 @@ int aspace_destroy(aspace_t *a)
         return 0;
     }
     uint64_t root = g_slots[idx].root;
+    /*
+     * N8.4.3.5.3.2: address space yang dimiliki process tidak boleh
+     * dihancurkan lewat API publik. Diperiksa di dalam region ASP_SAVE yang
+     * sama dengan klaim LIVE -> RETIRED di bawah, sehingga tidak ada binding
+     * yang dapat menyelip di antara pemeriksaan dan klaim.
+     */
+    if (g_slots[idx].owner_pid != 0) {
+        ASP_RESTORE(flags);
+        g_stats.rejected++;
+        return 0;
+    }
     if (!pre_free_ok(root)) {
         if (g_task_ref != 0 && g_proc_ref != 0 && root != 0 &&
             root != active_root() && root != g_kernel_root &&
