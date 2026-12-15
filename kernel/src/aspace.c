@@ -532,26 +532,41 @@ int aspace_destroy(aspace_t *a)
     return 1;
 }
 
-int aspace_claim_teardown(uint64_t root_phys, aspace_t *out)
+int aspace_claim_teardown(uint32_t slot, uint64_t generation,
+                          wos_task_id_t owner_pid, uint64_t expected_root,
+                          aspace_t *out)
 {
-    if (out == 0 || root_phys == 0)
+    if (out == 0 || owner_pid == 0 || expected_root == 0)
         return 0;
     out->slot = WOS_ASPACE_SLOT_NONE;
     out->gen = 0;
-    for (uint32_t i = 0; i < WOS_ASPACE_MAX; i++) {
-        if (g_slots[i].state == WOS_ASPACE_LIVE && g_slots[i].root == root_phys) {
-            g_slots[i].state = WOS_ASPACE_RETIRED;
-            out->slot = i;
-            out->gen = g_slots[i].gen;
-            return 1;
-        }
+    if (slot >= WOS_ASPACE_MAX)
+        return 0;
+
+    uint64_t flags = ASP_SAVE();
+    aslot_t *s = &g_slots[slot];
+    /*
+     * N8.4.3.5.4.2: identitas ditentukan handle, bukan pencarian root.
+     * Semua validasi dan transisi berada dalam satu region IF=0.
+     */
+    if (s->state != WOS_ASPACE_LIVE || s->gen != (uint32_t)generation ||
+        s->root == 0 || s->root != expected_root ||
+        s->owner_pid != owner_pid || s->root == g_kernel_root) {
+        ASP_RESTORE(flags);
+        g_stats.retired_failed++;
+        return 0;
     }
-    return 0;
+    /* LIVE -> RETIRED; owner_pid dipertahankan sebagai metadata diagnostik. */
+    s->state = WOS_ASPACE_RETIRED;
+    out->slot = slot;
+    out->gen = s->gen;
+    ASP_RESTORE(flags);
+    return 1;
 }
 
-int aspace_free_retired(const aspace_t *a)
+int aspace_free_retired(const aspace_t *a, wos_task_id_t owner_pid)
 {
-    if (a == 0)
+    if (a == 0 || owner_pid == 0)
         return 0;
 
     uint64_t flags = ASP_SAVE();
@@ -560,7 +575,13 @@ int aspace_free_retired(const aspace_t *a)
         return 0;
     }
     aslot_t *s = &g_slots[a->slot];
-    if (s->gen != a->gen || s->state != WOS_ASPACE_RETIRED || s->root == 0) {
+    /*
+     * N8.4.3.5.4.2: hanya pemilik yang tercatat yang boleh membebaskan.
+     * Generation, state, dan owner diperiksa dalam region IF=0 yang sama
+     * dengan pengecekan pra-bebas.
+     */
+    if (s->gen != a->gen || s->state != WOS_ASPACE_RETIRED || s->root == 0 ||
+        s->owner_pid != owner_pid) {
         ASP_RESTORE(flags);
         g_stats.retired_failed++;
         return 0;

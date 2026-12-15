@@ -1289,6 +1289,265 @@ static void test_bind_failure_rollback(void)
     aspace_test_reset();
 }
 
+/* -------- N8.4.3.5.4.2: siklus hidup task terikat (end-to-end) -------- */
+
+#define PA_PAGES 64
+static uint8_t g_parena[PA_PAGES * 4096] __attribute__((aligned(4096)));
+static uint8_t g_pused[PA_PAGES];
+static int g_plive;
+static int g_pdouble;
+static uint64_t g_pkroot;
+
+static int pa_idx(uint64_t page)
+{
+    uintptr_t base = (uintptr_t)g_parena;
+    if (page < base || page - base >= (uintptr_t)sizeof(g_parena))
+        return -1;
+    if (((page - base) % 4096u) != 0)
+        return -1;
+    return (int)((page - base) / 4096u);
+}
+
+static uint64_t pa_alloc(void *ctx)
+{
+    (void)ctx;
+    for (int i = 0; i < PA_PAGES; i++) {
+        if (!g_pused[i]) {
+            g_pused[i] = 1;
+            g_plive++;
+            memset(g_parena + (size_t)i * 4096u, 0, 4096u);
+            return (uint64_t)(uintptr_t)(g_parena + (size_t)i * 4096u);
+        }
+    }
+    return 0;
+}
+
+static void pa_release(void *ctx, uint64_t page)
+{
+    (void)ctx;
+    int i = pa_idx(page);
+    if (i < 0 || !g_pused[i]) {
+        g_pdouble++;
+        return;
+    }
+    g_pused[i] = 0;
+    g_plive--;
+}
+
+static const paging_alloc_t g_pal = {pa_alloc, pa_release, 0};
+
+static void parena_init(void)
+{
+    memset(g_pused, 0, sizeof(g_pused));
+    g_plive = 0;
+    g_pdouble = 0;
+    g_pkroot = pa_alloc(0);
+    uint64_t lo = pa_alloc(0);
+    uint64_t hi = pa_alloc(0);
+    uint64_t *l4 = (uint64_t *)(uintptr_t)g_pkroot;
+    l4[0] = lo | PTE_P | PTE_RW;
+    l4[511] = hi | PTE_P | PTE_RW;
+    aspace_test_init(&g_pal, g_pkroot, g_pkroot);
+    /* Tanpa pemindai, pre_free_ok() menolak membebaskan (fail-closed). */
+    aspace_set_ref_scanners(task_root_in_use, process_root_in_use);
+}
+
+/* A. Siklus lengkap: create -> bind -> exit -> reap -> reclaim. */
+static void test_bound_lifecycle(void)
+{
+    printf("[P34 siklus hidup task terikat]\n");
+    env_reset();
+    parena_init();
+    int live0 = g_plive;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = 0;
+    CHECK_EQ(aspace_root_of(&a, &root), 1);
+    CHECK_EQ(g_plive, live0 + 1);
+
+    wos_task_id_t id = task_create_bound("bd-life", entry_noop, 0,
+                                         WOS_TASK_STACK_MIN, &a);
+    CHECK(id != 0);
+
+    uint64_t r = 0;
+    uint32_t gen = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0;
+    (void)aspace_peek(a.slot, &r, &gen, &st, &ow);
+    CHECK_EQ(st, WOS_ASPACE_LIVE);
+    CHECK_EQ(ow, id);
+    CHECK_EQ(r, root);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* Exit + reap: teardown mengklaim lalu membebaskan. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ(task_reap(), 1);
+
+    /* Registry kembali FREE dengan generation naik; PMM kembali ke baseline. */
+    (void)aspace_peek(a.slot, &r, &gen, &st, &ow);
+    CHECK_EQ(st, WOS_ASPACE_FREE);
+    CHECK_EQ(r, 0u);
+    CHECK_EQ(ow, 0);
+    CHECK_EQ(gen, a.gen + 1u);
+    CHECK_EQ(g_plive, live0);
+    CHECK_EQ(g_pdouble, 0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    aspace_test_reset();
+}
+
+/* B. Jalur process_exit() pada task terikat. */
+static void test_bound_process_exit(void)
+{
+    printf("[P35 process_exit pada task terikat]\n");
+    env_reset();
+    parena_init();
+    int live0 = g_plive;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    wos_task_id_t id = task_create_bound("bd-exit", entry_noop, 0,
+                                         WOS_TASK_STACK_MIN, &a);
+    CHECK(id != 0);
+    uint32_t slot = (uint32_t)(id & 0xFFu);
+
+    CHECK_EQ(task_dispatch(), 1);
+    process_exit(42);
+    CHECK_EQ(process_peek(slot)->exit_status, 42);
+    CHECK_EQ(process_peek(slot)->state, WOS_PROC_EXITING);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(process_peek(slot)->state, WOS_PROC_DEAD);
+    CHECK_EQ(process_peek(slot)->exit_status, 42);
+    CHECK_EQ(g_plive, live0);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    aspace_test_reset();
+}
+
+/* C. Reclamation ditolak selama masih ada referensi task lain. */
+static void test_bound_reference_protection(void)
+{
+    printf("[P36 proteksi referensi saat reklamasi]\n");
+    env_reset();
+    parena_init();
+    int live0 = g_plive;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = 0;
+    CHECK_EQ(aspace_root_of(&a, &root), 1);
+
+    wos_task_id_t owner = task_create_bound("bd-own", entry_noop, 0,
+                                            WOS_TASK_STACK_MIN, &a);
+    CHECK(owner != 0);
+
+    /* Task lain menunjuk root yang sama (masih unbound). */
+    wos_task_id_t other = task_create("bd-other", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(other != 0);
+    CHECK_EQ(task_set_aspace_root(other, &a), 1);
+
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(owner), 1);
+    CHECK_EQ(task_reap(), 1);
+
+    /* Reklamasi ditolak: root masih direferensikan task lain. */
+    CHECK_EQ(g_plive, live0 + 1);
+    uint64_t r = 0;
+    uint32_t gen = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0;
+    (void)aspace_peek(a.slot, &r, &gen, &st, &ow);
+    CHECK_EQ(st, WOS_ASPACE_RETIRED);
+    CHECK_EQ(ow, owner); /* owner dipertahankan sebagai diagnostik */
+
+    /* Setelah referensi hilang, reklamasi dapat dicoba ulang. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(other), 1);
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(aspace_free_retired(&a, owner), 1);
+    CHECK_EQ(g_plive, live0);
+
+    aspace_test_reset();
+}
+
+/*
+ * C2. Klaim gagal saat process menjadi DEAD: metadata tidak boleh dihapus
+ * diam-diam. Gate harus memakai handle (aspace_slot), bukan cache root -
+ * dengan gate cache, record yang slot-nya terisi tetapi root-nya nol akan
+ * dilewati dan dibersihkan, sehingga AS yatim tidak terlihat.
+ */
+static void test_dead_claim_failure_keeps_metadata(void)
+{
+    printf("[P38 klaim gagal saat DEAD mempertahankan metadata]\n");
+    env_reset();
+    parena_init();
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    CHECK_EQ(aspace_claim_owner(&a, 0x0000000900000009ULL, 0), 1);
+
+    wos_task_id_t id = task_create("bd-incon", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(id != 0);
+    uint32_t slot = (uint32_t)(id & 0xFFu);
+
+    /* Record mengaku memiliki slot, tetapi cache root-nya nol. */
+    CHECK_EQ(process_test_set_aspace(slot, a.slot, a.gen, 0), 1);
+
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ(task_reap(), 1);
+
+    /* Metadata dipertahankan: handle tidak hilang diam-diam. Registry pass
+     * (O1, err 42) melaporkan slot LIVE ber-owner tanpa record pemegang. */
+    CHECK_EQ(process_peek(slot)->state, WOS_PROC_DEAD);
+    CHECK_EQ(process_peek(slot)->aspace_slot, a.slot);
+    CHECK_EQ(task_check_invariants(), 42);
+
+    /* Bersihkan untuk suite berikutnya. */
+    CHECK_EQ(process_test_set_aspace(slot, WOS_ASPACE_SLOT_NONE, 0, 0), 1);
+    aspace_test_reset();
+}
+
+/* D. 32 siklus berulang: arena dan registry kembali ke baseline. */
+static void test_bound_lifecycle_cycles(void)
+{
+    printf("[P37 siklus berulang task terikat]\n");
+    env_reset();
+    parena_init();
+    int live0 = g_plive;
+
+    for (int i = 0; i < 32; i++) {
+        aspace_t a;
+        CHECK_EQ(aspace_create(&a), 1);
+        wos_task_id_t id = task_create_bound("bd-cyc", entry_noop, 0,
+                                             WOS_TASK_STACK_MIN, &a);
+        CHECK(id != 0);
+        CHECK_EQ(task_check_invariants(), 0);
+
+        task_test_end_run();
+        CHECK_EQ(task_test_mark_terminated(id), 1);
+        CHECK_EQ(task_reap(), 1);
+        CHECK_EQ(g_plive, live0);
+
+        /* Tidak ada slot yang tertinggal RETIRED. */
+        for (uint32_t s2 = 0; s2 < WOS_ASPACE_MAX; s2++) {
+            uint32_t g2 = 0;
+            uint8_t st2 = 0;
+            (void)aspace_peek(s2, 0, &g2, &st2, 0);
+            CHECK(st2 != WOS_ASPACE_RETIRED);
+        }
+        CHECK_EQ(task_check_invariants(), 0);
+    }
+    CHECK_EQ(g_pdouble, 0);
+    CHECK_EQ(g_plive, live0);
+
+    aspace_test_reset();
+}
+
 int main(void)
 {
     /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
@@ -1317,6 +1576,11 @@ int main(void)
     test_aspace_ownership_invariants();
     test_process_binding();
     test_bind_failure_rollback();
+    test_bound_lifecycle();
+    test_bound_process_exit();
+    test_bound_reference_protection();
+    test_bound_lifecycle_cycles();
+    test_dead_claim_failure_keeps_metadata();
     test_active_status_not_final();
     test_state_transitions();
     test_duplicate_release();

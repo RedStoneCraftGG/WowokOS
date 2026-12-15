@@ -520,6 +520,8 @@ static void test_missing_scanners_reject(void)
 
 /* ------------------------- klaim & teardown -------------------------- */
 
+#define TEARDOWN_PID 0x0000000500000005ULL
+
 static void test_claim_and_free_retired(void)
 {
     env_reset();
@@ -528,9 +530,10 @@ static void test_claim_and_free_retired(void)
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
     uint64_t root = root_of(&a);
+    CHECK_EQ(aspace_claim_owner(&a, TEARDOWN_PID, 0), 1);
 
     aspace_t h;
-    CHECK_EQ(aspace_claim_teardown(root, &h), 1);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root, &h), 1);
     CHECK_EQ(h.slot, a.slot);
     CHECK_EQ(h.gen, a.gen);
 
@@ -541,9 +544,9 @@ static void test_claim_and_free_retired(void)
     CHECK_EQ(page_used(root), 1);
 
     /* Hanya jalur teardown yang boleh membebaskan. */
-    CHECK_EQ(aspace_free_retired(&h), 1);
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 1);
     CHECK_EQ(g_live, live0);
-    CHECK_EQ(aspace_free_retired(&h), 0); /* salinan record tidak boleh dua kali */
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 0); /* tidak dua kali */
     CHECK_EQ(g_double_free, 0);
 }
 
@@ -553,15 +556,16 @@ static void test_free_retired_ref_blocks(void)
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
     uint64_t root = root_of(&a);
+    CHECK_EQ(aspace_claim_owner(&a, TEARDOWN_PID, 0), 1);
 
     aspace_t h;
-    CHECK_EQ(aspace_claim_teardown(root, &h), 1);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root, &h), 1);
     int live1 = g_live;
 
     /* Referensi muncul lagi (mis. urutan lifecycle salah): jangan bebaskan. */
     g_task_ref_on = 1;
     g_task_ref_root = root;
-    CHECK_EQ(aspace_free_retired(&h), 0);
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 0);
     CHECK_EQ(g_live, live1);
     CHECK_EQ(page_used(root), 1);
 
@@ -573,7 +577,7 @@ static void test_free_retired_ref_blocks(void)
     CHECK_EQ(aspace_destroy(&a), 0);
 
     g_task_ref_on = 0;
-    CHECK_EQ(aspace_free_retired(&h), 1);
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 1);
 }
 
 static void test_claim_requires_live(void)
@@ -582,19 +586,59 @@ static void test_claim_requires_live(void)
     aspace_t a;
     CHECK_EQ(aspace_create(&a), 1);
     uint64_t root = root_of(&a);
+    CHECK_EQ(aspace_claim_owner(&a, TEARDOWN_PID, 0), 1);
 
     aspace_t h;
-    CHECK_EQ(aspace_claim_teardown(root, &h), 1);
-    /* Klaim kedua untuk root yang sama harus gagal (sudah RETIRED). */
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root, &h), 1);
+    /* Klaim kedua untuk slot yang sama harus gagal (sudah RETIRED). */
     aspace_t h2;
-    CHECK_EQ(aspace_claim_teardown(root, &h2), 0);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root, &h2), 0);
     CHECK_EQ(h2.slot, WOS_ASPACE_SLOT_NONE);
 
-    CHECK_EQ(aspace_claim_teardown(0, &h2), 0);
-    CHECK_EQ(aspace_free_retired(&h), 1);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, 0, &h2), 0);
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 1);
 }
 
-/* ---------------------------- rollback ------------------------------- */
+/* N8.4.3.5.4.2: validasi klaim/free harus menolak tanpa menyentuh registry. */
+static void test_teardown_validation(void)
+{
+    env_reset();
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+    CHECK_EQ(aspace_claim_owner(&a, TEARDOWN_PID, 0), 1);
+
+    aspace_t h;
+    /* PID salah, generation basi, root salah, slot di luar rentang. */
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID + 1u, root, &h), 0);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen + 1u, TEARDOWN_PID, root, &h), 0);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root ^ 0x1000u, &h), 0);
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, 0, root, &h), 0);
+    CHECK_EQ(aspace_claim_teardown(WOS_ASPACE_MAX, a.gen, TEARDOWN_PID, root, &h), 0);
+    CHECK_EQ(h.slot, WOS_ASPACE_SLOT_NONE);
+    /* Registry tidak berubah setelah semua kegagalan di atas. */
+    CHECK_EQ(aspace_is_valid(&a), 1);
+
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root, &h), 1);
+    int live1 = g_live;
+
+    /* free dengan PID salah / nol tidak membebaskan satu halaman pun. */
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID + 1u), 0);
+    CHECK_EQ(aspace_free_retired(&h, 0), 0);
+    CHECK_EQ(g_live, live1);
+    CHECK_EQ(page_used(root), 1);
+
+    /* Generation basi pada free ditolak. */
+    aspace_t stale = {h.slot, h.gen + 3u};
+    CHECK_EQ(aspace_free_retired(&stale, TEARDOWN_PID), 0);
+    CHECK_EQ(g_live, live1);
+
+    /* Slot tetap RETIRED sampai pemilik yang benar membebaskan. */
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 1);
+    CHECK_EQ(g_live, live1 - 1);
+}
+
+/* ---------------------------- rollback ------------------------------- *//* ---------------------------- rollback ------------------------------- */
 
 static void test_destroy_rollback(void)
 {
@@ -718,6 +762,7 @@ int main(void)
     test_claim_and_free_retired();
     test_free_retired_ref_blocks();
     test_claim_requires_live();
+    test_teardown_validation();
     test_destroy_rollback();
     test_mapping_isolation();
     test_stress_cycles();

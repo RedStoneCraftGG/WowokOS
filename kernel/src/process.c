@@ -276,23 +276,36 @@ void process_mark_dead_locked(uint32_t slot, wos_task_state_t task_state,
      * eksternal tidak dapat menyelesaikannya lagi dan aspace_destroy()
      * menolaknya, jadi record inilah satu-satunya otoritas pembebasan.
      */
-    if (rec->aspace_pml4 != 0) {
+    int have_as = (p->aspace_slot != WOS_ASPACE_SLOT_NONE);
+    int claimed = 0;
+    if (have_as) {
         aspace_t h;
-        if (aspace_claim_teardown(rec->aspace_pml4, &h)) {
+        /*
+         * N8.4.3.5.4.2: gate memakai handle, bukan cache root. Klaim
+         * memverifikasi slot, generation, owner PID, dan root terhadap
+         * registry dalam region IF=0 yang sama.
+         */
+        if (p->aspace_pml4 != 0 &&
+            aspace_claim_teardown(p->aspace_slot, p->aspace_gen, p->pid,
+                                  p->aspace_pml4, &h)) {
             rec->aspace_slot = h.slot;
             rec->aspace_gen = h.gen;
-        } else {
-            /* Tidak ada slot LIVE untuk root ini: bukan milik registry.
-             * Jangan menebak; biarkan process_teardown menghitungnya. */
-            rec->aspace_slot = WOS_ASPACE_SLOT_NONE;
-            rec->aspace_gen = 0;
+            claimed = 1;
         }
+        /*
+         * Klaim gagal: jangan bersihkan metadata process dan jangan
+         * berpura-pura ownership sudah berpindah. rec->aspace_slot tetap
+         * NONE (tidak ada otoritas reclamation), sementara metadata yang
+         * tidak cocok dibiarkan terlihat oleh invariant checker (O6).
+         */
     }
 
-    p->flags = 0;
-    p->aspace_slot = WOS_ASPACE_SLOT_NONE;
-    p->aspace_gen = 0;
-    p->aspace_pml4 = 0;
+    if (!have_as || claimed) {
+        p->flags = 0;
+        p->aspace_slot = WOS_ASPACE_SLOT_NONE;
+        p->aspace_gen = 0;
+        p->aspace_pml4 = 0;
+    }
     p->kstack_va = 0;
 #ifdef WOS_FAULT_PROC_BAD_TEARDOWN
     /* Kontrol negatif N8.4.2.4: snapshot mengaku memiliki resource yang
@@ -348,7 +361,7 @@ void process_teardown(const proc_teardown_t *rec)
          * pra-bebas gagal, aspace_free_retired() tidak membebaskan apa pun
          * dan slot dibiarkan RETIRED - leak yang tercatat, bukan pembebasan
          * spekulatif. */
-        if (!aspace_free_retired(&h))
+        if (!aspace_free_retired(&h, rec->pid))
             unsupported = 1;
     } else if (rec->aspace_pml4 != 0) {
         unsupported = 1; /* root tanpa slot registry: tidak boleh ditebak */

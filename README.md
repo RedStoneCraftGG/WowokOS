@@ -3829,6 +3829,39 @@ milik process, dan kewajiban O9b (task unbound memakai root kernel). Demo
 CR3 tetap memakai task unbound; migrasinya menyusul bersama teardown di
 N8.4.3.5.4.
 
+## N8.4.3.5.4.2 — Transfer kepemilikan dan reklamasi
+
+Klaim teardown tidak lagi mencari root; identitas ditentukan handle:
+
+```c
+int aspace_claim_teardown(uint32_t slot, uint64_t generation,
+                          wos_task_id_t owner_pid, uint64_t expected_root,
+                          aspace_t *out);
+int aspace_free_retired(const aspace_t *a, wos_task_id_t owner_pid);
+```
+
+`aspace_claim_teardown` memverifikasi rentang slot, generation, state `LIVE`,
+`owner_pid` bukan nol dan cocok, `expected_root` cocok, dan root bukan kernel —
+semuanya dalam satu region `IF=0`. Gagal berarti registry tidak berubah.
+Berhasil berarti `LIVE → RETIRED` dengan `owner_pid` dipertahankan sebagai
+diagnostik.
+
+`aspace_free_retired` menolak PID salah, generation basi, dan double free tanpa
+membebaskan satu halaman pun; slot dibiarkan `RETIRED`.
+
+`process_mark_dead_locked` memakai handle (`aspace_slot != NONE`) sebagai gate,
+bukan cache root. Bila klaim gagal, metadata process **tidak** dibersihkan —
+inkonsistensi dibiarkan terlihat oleh invariant checker (O1) alih-alih hilang
+diam-diam, dan `proc_teardown_t` tidak menerima otoritas reclamation.
+
+### Siklus hidup task terikat
+
+`create → bind → exit → reap`: `memset` TCB → `mark_dead` mengklaim
+`LIVE → RETIRED` dan menyalin `{slot, gen}` ke `proc_teardown_t` → `IF=1` →
+`process_teardown` membebaskan dengan PID dari record → slot `FREE`, generation
+naik. Bila masih ada task lain yang mereferensikan root, pembebasan ditolak dan
+slot tetap `RETIRED`.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

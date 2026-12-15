@@ -103,18 +103,24 @@ int aspace_root_of(const aspace_t *a, uint64_t *root_out);
 int aspace_bind_task(wos_task_id_t id, const aspace_t *a);
 
 /*
- * Internal: memindahkan kepemilikan slot LIVE -> RETIRED untuk teardown
- * process. IF=0. Mengembalikan 1 dan mengisi handle bila berhasil.
+ * Internal: memindahkan kepemilikan LIVE -> RETIRED untuk teardown process.
+ * N8.4.3.5.4.2: identitas ditentukan HANDLE {slot, generation}, bukan
+ * pencarian root. Semua validasi (rentang, generation, LIVE, owner bukan nol
+ * dan cocok, root cocok dan bukan kernel) serta transisi berada dalam satu
+ * region IF=0. Gagal -> registry tidak berubah. Sukses -> owner_pid
+ * dipertahankan sebagai diagnostik dan handle disalin ke *out.
  */
-int aspace_claim_teardown(uint64_t root_phys, aspace_t *out);
+int aspace_claim_teardown(uint32_t slot, uint64_t generation,
+                          wos_task_id_t owner_pid, uint64_t expected_root,
+                          aspace_t *out);
 
 /*
  * Internal: membebaskan slot RETIRED. Hanya jalur teardown process.
- * Melakukan pemeriksaan pra-bebas; bila ada yang gagal, tidak ada yang
- * dibebaskan dan slot DIBIARKAN RETIRED (leak yang tercatat, bukan
- * pembebasan spekulatif).
+ * owner_pid harus cocok dengan owner yang tercatat di registry; PID salah,
+ * generation basi, atau double free ditolak tanpa membebaskan satu halaman
+ * pun. Bila pemeriksaan gagal, slot DIBIARKAN RETIRED (leak yang tercatat).
  */
-int aspace_free_retired(const aspace_t *a);
+int aspace_free_retired(const aspace_t *a, wos_task_id_t owner_pid);
 
 /*
  * N8.4.3.5.3.2: resolusi handle tanpa menyentuh IF. Pemanggil WAJIB sudah

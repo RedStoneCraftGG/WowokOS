@@ -2809,13 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_aspace.exe` | **836** |
-| `test_process.exe` | **828** |
+| `test_aspace.exe` | **857** |
+| `test_process.exe` | **2162** |
 | `test_preempt.exe` | **386** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 13088 assertion, 0 gagal** |
+| **Total** | **30 suite / 14443 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3492,6 +3492,34 @@ task tersebut di-exit dan di-reap. Counter `rejected_bind` = 5,
 Host hanya membuktikan kebijakan dan metadata. Tidak ada `mov %cr3` di host;
 perpindahan CR3 tetap dibuktikan di QEMU (`cr3_demo`), dan demo tersebut masih
 memakai task unbound sampai migrasi di N8.4.3.5.4.
+
+## N8.4.3.5.4.2 — Transfer kepemilikan & reklamasi (CLOSED)
+
+| Area | Bukti host |
+|---|---|
+| Siklus terikat penuh | create → bind → exit → reap → `FREE`, generation naik, arena baseline |
+| `process_exit` pada task terikat | exit status utuh, EXITING → DEAD, reklamasi tepat sekali |
+| Klaim: PID salah / generation basi / root salah / slot luar rentang / PID nol | ditolak, registry tidak berubah |
+| Free: PID salah / PID nol / generation basi / double free | ditolak, tidak ada halaman dibebaskan |
+| Proteksi referensi | task lain menunjuk root → `RETIRED` dipertahankan; setelah referensi hilang, `aspace_free_retired` berhasil |
+| Klaim gagal saat DEAD | metadata process dipertahankan, O1 (42) terlihat |
+| 32 siklus berulang | arena baseline setiap siklus, tidak ada slot tertinggal `RETIRED` |
+
+### Negative control
+
+| Dihapus | Hasil |
+|---|---|
+| owner PID check pada claim | `test_aspace` 5 assertion gagal |
+| generation check pada claim | `test_aspace` 5 assertion gagal |
+| expected-root check pada claim | `test_aspace` 5 assertion gagal |
+| owner PID check pada free | `test_aspace` 5 assertion gagal |
+| gate `aspace_slot` di `mark_dead` (kembali ke cache root) | `test_process` gagal: metadata terhapus, slot `0xffffffff` |
+
+### Batas bukti
+
+Host membuktikan bookkeeping, kebijakan, dan akuntansi arena. Perpindahan CR3
+dan stack nyata tetap dibuktikan di QEMU; demo CR3 masih memakai task unbound
+sampai O9b dan migrasinya di .5.4.3.
 
 ## Temuan yang ditunda (status N7.7.6)
 
