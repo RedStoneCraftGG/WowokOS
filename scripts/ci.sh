@@ -785,6 +785,40 @@ n_ps=$(sed -n 's/^  cr3_pre_seen = \([0-9]*\)$/\1/p' "$C3NORM" | tail -1)
 ok "cr3: $n_pf preemption, $n_ps observasi root benar, kembali ke root kernel"
 
 # ---------------------------------------------------------------- #
+# N8.4.3.5.4.2.2: siklus hidup task terikat end-to-end di QEMU.
+# Berbeda dari demo CR3 (task unbound), di sini task lahir lewat
+# task_create_bound() sehingga process memiliki address space.
+step "bound: siklus hidup task terikat (demo build)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_BOUND" bash "$ROOT/build.sh" \
+    > "$CI/build-bound.log" 2>&1 \
+    || { tail -20 "$CI/build-bound.log"; fail "build demo bound gagal"; }
+BNDLOG="$CI/serial-bound.log"
+BNDNORM="$CI/serial-bound.norm"
+boot "$BNDLOG"
+bndrc=$?
+sed 's/\r$//' "$BNDLOG" > "$BNDNORM"
+[ "$bndrc" -eq 33 ] || fail "bound: exit $bndrc, bukan 33"
+grep -q '^BOOTOK$' "$BNDNORM" || fail "bound: BOOTOK tidak muncul"
+grep -q "bound_lifecycle_ok = 1" "$BNDNORM" || fail "siklus hidup task terikat gagal"
+grep -q "bound_ran = 1" "$BNDNORM" || fail "task terikat tidak menjalankan badannya"
+grep -q "bound_kernel_ok = 1" "$BNDNORM" || fail "mapping kernel tidak dapat diakses dari root privat"
+grep -q "bound_back_ok = 1" "$BNDNORM" || fail "CR3 tidak kembali ke root kernel setelah exit"
+grep -q "bound_exit_status = 42" "$BNDNORM" || fail "exit status process_exit tidak diteruskan"
+grep -q "bound_proc_dead = 1" "$BNDNORM" || fail "process tidak DEAD setelah reap"
+grep -q "bound_reg_free = 1" "$BNDNORM" || fail "registry tidak kembali FREE"
+grep -q "bound_owner_zero = 1" "$BNDNORM" || fail "owner PID tidak menjadi nol"
+grep -q "bound_pmm_ok = 1" "$BNDNORM" || fail "PMM tidak kembali ke baseline"
+b_gen_b=$(sed -n 's/^  bound_gen_before = \([0-9]*\)$/\1/p' "$BNDNORM" | tail -1)
+b_gen_a=$(sed -n 's/^  bound_gen_after = \([0-9]*\)$/\1/p' "$BNDNORM" | tail -1)
+[ -n "$b_gen_b" ] && [ -n "$b_gen_a" ] && [ "$b_gen_a" -eq $((b_gen_b + 1)) ] \
+    || fail "generation registry tidak bertambah tepat satu"
+b_ct=$(sed -n 's/^  bound_cr3_task = \([0-9]*\)$/\1/p' "$BNDNORM" | tail -1)
+b_ck=$(sed -n 's/^  bound_cr3_kroot = \([0-9]*\)$/\1/p' "$BNDNORM" | tail -1)
+[ -n "$b_ct" ] && [ -n "$b_ck" ] && [ "$b_ct" != "$b_ck" ] \
+    || fail "task terikat tidak berjalan pada root privat"
+ok "bound: lifecycle create->bind->exit->reap->free, CR3 privat -> kernel, PMM baseline"
+
+# ---------------------------------------------------------------- #
 # N8.4.2.3: hook exit atomik dilewati -> process tidak pernah EXITING.
 step "process: hook exit dilewati (fault injection QEMU)"
 WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_PROC_NO_EXIT_HOOK" bash "$ROOT/build.sh" \

@@ -3862,6 +3862,36 @@ diam-diam, dan `proc_teardown_t` tidak menerima otoritas reclamation.
 naik. Bila masih ada task lain yang mereferensikan root, pembebasan ditolak dan
 slot tetap `RETIRED`.
 
+## N8.4.3.5.4.2.2 — Bukti QEMU siklus hidup task terikat
+
+Demo terpisah (`-DWOS_DEMO_BOUND`) menjalankan siklus penuh pada QEMU:
+`aspace_create` → `task_create_bound` → task berjalan pada CR3 privat →
+`process_exit(42)` → bootstrap → `task_reap` → klaim `LIVE → RETIRED` →
+reklamasi. Demo CR3 unbound yang lama tidak diubah.
+
+Keluaran: `bound_lifecycle_ok = 1`, `bound_cr3_task != bound_cr3_kroot`,
+`bound_back_ok = 1`, `bound_exit_status = 42`, `bound_proc_dead = 1`,
+`bound_reg_free = 1`, `bound_owner_zero = 1`, `bound_pmm_ok = 1`,
+`bound_gen_after = bound_gen_before + 1`.
+
+### Kegagalan klaim saat teardown
+
+Bila `aspace_claim_teardown()` gagal setelah TCB dibersihkan:
+
+- metadata ownership process dipertahankan;
+- process record menjadi `DEAD`;
+- registry tetap `LIVE` dengan `owner_pid` lama;
+- `proc_teardown_t` tidak menerima otoritas reclamation;
+- `aspace_destroy()` dan `aspace_free_retired()` tidak dapat melanjutkan;
+- tidak ada retry atau pemulihan otomatis.
+
+Address space sengaja dibiarkan teralokasi agar tidak ada double-free atau
+pembebasan tidak sah. Ini adalah **permanent leak-on-inconsistency** dan
+pelanggaran invariant (O1) yang harus didiagnosis — bukan graceful recovery,
+bukan recoverable, dan bukan self-healing. Kondisi ini tidak diharapkan pada
+jalur normal karena binding memvalidasi dan menyimpan handle, generation, dan
+root secara konsisten.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

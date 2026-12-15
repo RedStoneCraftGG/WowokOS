@@ -3521,6 +3521,28 @@ Host membuktikan bookkeeping, kebijakan, dan akuntansi arena. Perpindahan CR3
 dan stack nyata tetap dibuktikan di QEMU; demo CR3 masih memakai task unbound
 sampai O9b dan migrasinya di .5.4.3.
 
+## N8.4.3.5.4.2.2 — Bukti QEMU lifecycle terikat (CLOSED)
+
+| Bukti | Nilai |
+|---|---|
+| `bound_lifecycle_ok` | 1 |
+| `bound_cr3_task` vs `bound_cr3_kroot` | berbeda (root privat) |
+| `bound_back_ok` | 1 (CR3 kembali ke root kernel) |
+| `bound_exit_status` | 42 |
+| `bound_proc_dead` | 1 |
+| `bound_reg_free` | 1 |
+| `bound_gen_after` | `bound_gen_before + 1` |
+| `bound_owner_zero` | 1 |
+| `bound_pmm_ok` | 1 |
+
+CI menjalankan build `-DWOS_DEMO_BOUND` sebagai langkah terpisah dan
+meng-assert seluruh nilai di atas. Demo CR3 unbound (`-DWOS_DEMO_CR3`) tetap
+dijalankan dan tidak berubah.
+
+Batas bukti: host test P34–P38 membuktikan bookkeeping dan kebijakan;
+langkah QEMU ini membuktikan perpindahan CR3, `process_exit`, perpindahan ke
+bootstrap, dan reap nyata pada build yang sama.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

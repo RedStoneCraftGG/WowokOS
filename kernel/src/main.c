@@ -2615,6 +2615,165 @@ static void cr3_demo_dump(void)
 }
 #endif /* WOS_DEMO_CR3 */
 
+#ifdef WOS_DEMO_BOUND
+/*
+ * N8.4.3.5.4.2.2: siklus hidup task terikat pada QEMU.
+ *
+ * Berbeda dari cr3_demo (task unbound + aspace_bind_task), di sini task
+ * lahir dengan task_create_bound() sehingga process memiliki address space.
+ * Jalur yang dibuktikan: CR3 task -> process_exit() -> bootstrap -> reap ->
+ * klaim LIVE->RETIRED -> reklamasi -> registry FREE, generation naik.
+ */
+static volatile int g_bnd_ok;
+static volatile int g_bnd_ran;
+static volatile int g_bnd_kernel_ok;
+static volatile uint64_t g_bnd_cr3_task;
+static volatile uint64_t g_bnd_cr3_expect;
+static volatile uint64_t g_bnd_kroot;
+static volatile int g_bnd_back_ok;
+static volatile int g_bnd_exit_status;
+static volatile int g_bnd_proc_dead;
+static volatile int g_bnd_reg_ok;
+static volatile int g_bnd_gen_ok;
+static volatile int g_bnd_owner_ok;
+static volatile int g_bnd_pmm_ok;
+static volatile uint64_t g_bnd_gen_before;
+static volatile uint64_t g_bnd_gen_after;
+static volatile uint64_t g_bnd_kprobe = 0x5A5AC0DEULL;
+
+#define BND_MARK 0xB0DD5A5AULL
+#define BND_VA 0x0000010000000000ULL /* PML4[2], privat untuk demo ini */
+
+static uint64_t bnd_fill_page(uint64_t pa, uint64_t marker)
+{
+    uint64_t *p = (uint64_t *)(uintptr_t)pa;
+    for (uint32_t i = 0; i < 512u; i++)
+        p[i] = marker;
+    return marker;
+}
+
+static void bound_task_entry(void *ctx)
+{
+    uint64_t expect = (uint64_t)(uintptr_t)ctx;
+    g_bnd_cr3_expect = expect;
+    g_bnd_cr3_task = vmm_active_root();
+    /* Mapping kernel (PML4[511]) harus tetap dapat dibaca dari root privat. */
+    g_bnd_kernel_ok = (g_bnd_kprobe == 0x5A5AC0DEULL) ? 1 : 0;
+    /* Baca penanda milik address space ini; fault bila CR3 tidak berpindah. */
+    if (*(const volatile uint64_t *)(uintptr_t)BND_VA == BND_MARK)
+        g_bnd_ran = 1;
+    process_exit(42);
+    for (;;) {
+    }
+}
+
+static void bound_demo(void)
+{
+    pmm_t *pmm = (pmm_t *)mem_pmm();
+    int ok = 1;
+
+    g_bnd_ok = 0;
+    g_bnd_ran = 0;
+    g_bnd_kernel_ok = 0;
+    g_bnd_cr3_task = 0;
+    g_bnd_back_ok = 0;
+    g_bnd_exit_status = -1;
+    g_bnd_proc_dead = 0;
+    g_bnd_reg_ok = 0;
+    g_bnd_gen_ok = 0;
+    g_bnd_owner_ok = 0;
+    g_bnd_pmm_ok = 0;
+
+    g_bnd_kroot = vmm_active_root();
+    uint64_t free_before = pmm->free_pages;
+
+    aspace_t a;
+    if (!aspace_create(&a))
+        return;
+    uint64_t ra = 0;
+    ok = ok && aspace_root_of(&a, &ra) == 1;
+    ok = ok && ra != g_bnd_kroot;
+    if (!ok)
+        return;
+
+    uint64_t d = pmm_alloc(pmm);
+    if (d == 0)
+        return;
+    bnd_fill_page(d, BND_MARK);
+    ok = ok && vmm_map_phys_into(pmm, ra, BND_VA, d, WOS_PAGE_SIZE,
+                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
+
+    uint32_t aslot = a.slot;
+    uint32_t agen = a.gen;
+    g_bnd_gen_before = agen;
+
+    wos_task_id_t t = task_create_bound("bnd", bound_task_entry,
+                                        (void *)(uintptr_t)ra,
+                                        WOS_TASK_STACK_DEFAULT, &a);
+    ok = ok && t != 0;
+    uint32_t tslot = (uint32_t)(t & 0xFFu);
+
+    /* Jalankan sampai process_exit(); bootstrap melanjutkan. */
+    pf_drain(PF_LOOP_GUARD);
+
+    /* Kembali di bootstrap: CR3 harus root kernel lagi. */
+    g_bnd_back_ok = (vmm_active_root() == g_bnd_kroot) ? 1 : 0;
+    ok = ok && g_bnd_back_ok;
+
+    ok = ok && g_bnd_ran == 1;
+    ok = ok && g_bnd_kernel_ok == 1;
+    ok = ok && g_bnd_cr3_task == ra;
+    ok = ok && g_bnd_cr3_task != g_bnd_kroot;
+
+    /* Bootstrap melakukan reap: klaim RETIRED -> reklamasi. */
+    (void)task_reap();
+
+    g_bnd_exit_status = process_peek(tslot)->exit_status;
+    g_bnd_proc_dead = (process_peek(tslot)->state == WOS_PROC_DEAD) ? 1 : 0;
+    ok = ok && g_bnd_proc_dead;
+    ok = ok && g_bnd_exit_status == 42;
+
+    uint64_t r = 0;
+    uint32_t gen = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0xFFFF;
+    (void)aspace_peek(aslot, &r, &gen, &st, &ow);
+    g_bnd_gen_after = gen;
+    g_bnd_reg_ok = (st == WOS_ASPACE_FREE && r == 0) ? 1 : 0;
+    g_bnd_gen_ok = (gen == agen + 1u) ? 1 : 0;
+    g_bnd_owner_ok = (ow == 0) ? 1 : 0;
+    ok = ok && g_bnd_reg_ok && g_bnd_gen_ok && g_bnd_owner_ok;
+
+    /* Halaman data milik demo dibebaskan manual; tabel privat sudah oleh
+     * teardown. PMM harus kembali ke baseline. */
+    (void)pmm_free(pmm, d, 1);
+    g_bnd_pmm_ok = (pmm->free_pages == free_before) ? 1 : 0;
+    ok = ok && g_bnd_pmm_ok;
+
+    ok = ok && task_check_invariants() == 0;
+    g_bnd_ok = ok;
+}
+
+static void bound_demo_dump(void)
+{
+    kprintf_kv("bound_lifecycle_ok", (uint64_t)g_bnd_ok);
+    kprintf_kv("bound_ran", (uint64_t)g_bnd_ran);
+    kprintf_kv("bound_kernel_ok", (uint64_t)g_bnd_kernel_ok);
+    kprintf_kv("bound_cr3_task", g_bnd_cr3_task);
+    kprintf_kv("bound_cr3_expect", g_bnd_cr3_expect);
+    kprintf_kv("bound_cr3_kroot", g_bnd_kroot);
+    kprintf_kv("bound_back_ok", (uint64_t)g_bnd_back_ok);
+    kprintf_kv("bound_exit_status", (uint64_t)g_bnd_exit_status);
+    kprintf_kv("bound_proc_dead", (uint64_t)g_bnd_proc_dead);
+    kprintf_kv("bound_reg_free", (uint64_t)g_bnd_reg_ok);
+    kprintf_kv("bound_gen_before", g_bnd_gen_before);
+    kprintf_kv("bound_gen_after", g_bnd_gen_after);
+    kprintf_kv("bound_owner_zero", (uint64_t)g_bnd_owner_ok);
+    kprintf_kv("bound_pmm_ok", (uint64_t)g_bnd_pmm_ok);
+}
+#endif /* WOS_DEMO_BOUND */
+
+
 #ifdef WOS_DEMO_ASPACE
 /* --- N8.4.3.3: bukti runtime address space ---------------------------- */
 
@@ -3678,6 +3837,11 @@ void kernel_main(const wos_bootinfo_t *bi)
 #ifdef WOS_DEMO_CR3
     cr3_demo();
     cr3_demo_dump();
+#endif
+
+#ifdef WOS_DEMO_BOUND
+    bound_demo();
+    bound_demo_dump();
 #endif
 
 #ifdef WOS_DEMO_ASPACE
