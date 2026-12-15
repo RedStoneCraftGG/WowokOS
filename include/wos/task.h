@@ -152,6 +152,7 @@ typedef struct {
     uint64_t rejected_invalid; /* input salah, ukuran stack salah, dari ISR */
     uint64_t rejected_no_slot; /* tidak ada slot tersedia (termasuk pensiun) */
     uint64_t rejected_alloc;   /* alokasi stack gagal */
+    uint64_t rejected_bind;    /* N8.4.3.5.3.2.2: handle binding tidak sah */
 
     uint64_t exited;           /* task_exit() yang berhasil */
     uint64_t reaped;           /* stack yang dibebaskan bootstrap */

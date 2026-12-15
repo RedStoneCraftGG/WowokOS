@@ -13,6 +13,8 @@
  *   - process_teardown() berjalan SETELAH interrupt dipulihkan dan hanya
  *     membaca snapshot proc_teardown_t.
  */
+#include "process_internal.h"
+
 #include "wos/aspace.h"
 #include "wos/process.h"
 #include "wos/string.h"
@@ -391,6 +393,27 @@ int process_bind_aspace(uint32_t proc_slot, const struct wos_aspace_s *a,
     p->flags |= WOS_PROC_FLAG_AS_OWNED;
     if (root_out != 0)
         *root_out = root;
+    return 1;
+}
+
+int process_abort_create_locked(uint32_t proc_slot, wos_task_id_t pid)
+{
+    if (proc_slot >= (uint32_t)WOS_TASK_MAX || pid == 0)
+        return 0;
+
+    wos_process_t *p = &g_proc[proc_slot];
+    /* Hanya record yang baru dibuat untuk task ini. */
+    if (p->state != WOS_PROC_ACTIVE || p->pid != pid)
+        return 0;
+    /* Belum boleh memiliki resource apa pun: kalau ada, pemanggil salah
+     * memakai helper ini dan harus melalui jalur termination. */
+    if (p->aspace_slot != WOS_ASPACE_SLOT_NONE || p->aspace_pml4 != 0 ||
+        p->kstack_va != 0 || p->flags != 0)
+        return 0;
+
+    p->state = WOS_PROC_NONE;
+    p->pid = 0;
+    p->exit_status = 0;
     return 1;
 }
 

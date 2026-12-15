@@ -3804,6 +3804,24 @@ sehingga tidak ada binding yang dapat menyelip di antaranya. Pemeriksaan ini
 **tidak** ditaruh di `pre_free_ok()`, karena fungsi itu juga dipakai
 `aspace_free_retired()` untuk reclamation milik process.
 
+### Koreksi N8.4.3.5.3.2.2
+
+**Rollback record process.** `process_create()` berjalan sebelum binding, jadi
+kegagalan binding meninggalkan record `ACTIVE` tanpa task. Akibatnya
+`task_check_invariants()` mengembalikan 22 dan slot tidak dapat dipakai lagi
+(`process_create()` menolak record `ACTIVE`). Kini kegagalan memanggil
+`process_abort_create_locked(slot, pid)`, yang hanya menerima record `ACTIVE`
+dengan PID yang sama dan tanpa resource, lalu mengembalikannya ke `NONE`.
+Tidak melewati jalur termination/teardown dan tidak melakukan reclamation.
+
+**Enkapsulasi.** `process_bind_aspace()` dan `process_abort_create_locked()`
+dideklarasikan di `kernel/src/process_internal.h`, bukan di API publik.
+Memanggil `process_bind_aspace()` tanpa menulis `ctx.cr3` melanggar O5, jadi
+satu-satunya pemanggil yang sah adalah jalur pembuatan task.
+
+**Counter.** Kegagalan binding dicatat di `rejected_bind`, terpisah dari
+`rejected_no_slot` yang berarti kehabisan slot.
+
 ### Batas tahap
 
 Belum ada: transfer kepemilikan saat exit/reap, reclamation address space

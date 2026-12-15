@@ -1188,19 +1188,103 @@ static void test_process_binding(void)
     task_get_stats(&st);
     CHECK_EQ(st.used, 0u);
 
-    /* --- process_bind_aspace langsung: state dan duplikasi --- */
+    /*
+     * N8.4.3.5.3.2.2: process_bind_aspace() bukan API publik lagi. Cakupan
+     * "sudah dimiliki" dan "satu process satu address space" dibuktikan
+     * lewat task_create_bound() di atas (kasus bd-b).
+     */
+
+    aspace_test_reset();
+}
+
+/*
+ * N8.4.3.5.3.2.2: setiap kegagalan binding harus mengembalikan record
+ * process ke NONE dan membiarkan slot task dapat dipakai lagi - dalam
+ * lifecycle yang SAMA (tanpa env_reset di antaranya).
+ */
+/* Slot yang akan dipilih task_create berikutnya (record NONE/DEAD). */
+static uint32_t next_free_slot(void)
+{
+    for (uint32_t i = 0; i < (uint32_t)WOS_TASK_MAX; i++) {
+        wos_process_state_t st = process_peek(i)->state;
+        if (st == WOS_PROC_NONE || st == WOS_PROC_DEAD)
+            return i;
+    }
+    return (uint32_t)WOS_TASK_MAX;
+}
+
+static void test_bind_failure_rollback(void)
+{
+    printf("[P33 rollback kegagalan binding]\n");
     env_reset();
     asp_env();
-    h = bind_slot(0, 1, BIND_ROOT);
-    uint64_t root = 0;
-    CHECK_EQ(process_bind_aspace(slot, &h, &root), 0); /* belum ada process */
-    a = task_create("bd-plain", entry_noop, 0, WOS_TASK_STACK_MIN);
-    slot = (uint32_t)(a & 0xFFu);
-    CHECK_EQ(process_bind_aspace(slot, &h, &root), 1);
-    CHECK_EQ(root, BIND_ROOT);
-    CHECK_EQ(process_bind_aspace(slot, &h, &root), 0); /* sudah punya */
-    CHECK_EQ(task_set_aspace_root(a, &h), 1); /* lengkapi cache TCB */
+
+    /* Pemilik sah untuk kasus "sudah dimiliki process lain". */
+    aspace_t owned = bind_slot(0, 1, 0x40000000ULL);
+    wos_task_id_t owner = task_create_bound("own", entry_noop, 0,
+                                            WOS_TASK_STACK_MIN, &owned);
+    CHECK(owner != 0);
     CHECK_EQ(task_check_invariants(), 0);
+
+    aspace_t far = {WOS_ASPACE_MAX + 2u, 1};
+    aspace_t stale = {1, 9};
+    aspace_t retired = {2, 1};
+    (void)aspace_test_set_slot(2, BIND_ROOT2, 1, WOS_ASPACE_RETIRED, 0);
+    aspace_t kroot = {3, 1};
+    (void)aspace_test_set_slot(3, ASP_KTEST_ROOT, 1, WOS_ASPACE_LIVE, 0);
+
+    const aspace_t *cases[] = {&far, &stale, &retired, &owned, &kroot};
+    const char *names[] = {"far", "stale", "retired", "owned", "kroot"};
+
+    for (int i = 0; i < 5; i++) {
+        uint32_t s = next_free_slot();
+        CHECK(s < (uint32_t)WOS_TASK_MAX);
+
+        CHECK_EQ(task_create_bound(names[i], entry_noop, 0,
+                                   WOS_TASK_STACK_MIN, cases[i]), 0);
+
+        /* Record kembali ke NONE, bukan ACTIVE/EXITING/DEAD. */
+        CHECK_EQ(process_peek(s)->state, WOS_PROC_NONE);
+        CHECK_EQ(process_peek(s)->pid, 0u);
+        CHECK_EQ(process_peek(s)->aspace_slot, WOS_ASPACE_SLOT_NONE);
+        CHECK_EQ(process_peek(s)->aspace_pml4, 0u);
+        CHECK_EQ(task_check_invariants(), 0);
+
+        /* Slot yang sama langsung dapat dipakai lagi, tanpa env_reset. */
+        wos_task_id_t again = task_create("reuse", entry_noop, 0,
+                                          WOS_TASK_STACK_MIN);
+        CHECK(again != 0);
+        CHECK_EQ((uint32_t)(again & 0xFFu), s);
+        CHECK_EQ(process_peek(s)->state, WOS_PROC_ACTIVE);
+        CHECK_EQ(task_check_invariants(), 0);
+
+        task_test_end_run();
+        CHECK_EQ(task_test_mark_terminated(again), 1);
+        CHECK_EQ(task_reap(), 1);
+        CHECK_EQ(task_check_invariants(), 0);
+    }
+
+    /* NULL ditolak sebelum alokasi apa pun: tidak ada yang perlu di-rollback. */
+    wos_task_stats_t st;
+    task_get_stats(&st);
+    uint64_t used_before = st.used;
+    CHECK_EQ(task_create_bound("null", entry_noop, 0, WOS_TASK_STACK_MIN, 0), 0);
+    task_get_stats(&st);
+    CHECK_EQ(st.used, used_before);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* Counter diagnostik memisahkan kegagalan binding dari kehabisan slot. */
+    task_get_stats(&st);
+    CHECK_EQ(st.rejected_bind, 5u);
+    CHECK_EQ(st.rejected_no_slot, 0u);
+
+    /* Ownership milik process lain tidak tersentuh. */
+    uint32_t gen = 0;
+    uint8_t state = 0;
+    wos_task_id_t ow = 0;
+    (void)aspace_peek(0, 0, &gen, &state, &ow);
+    CHECK_EQ(ow, owner);
+    CHECK_EQ(state, WOS_ASPACE_LIVE);
 
     aspace_test_reset();
 }
@@ -1232,6 +1316,7 @@ int main(void)
     test_exit_status_values();
     test_aspace_ownership_invariants();
     test_process_binding();
+    test_bind_failure_rollback();
     test_active_status_not_final();
     test_state_transitions();
     test_duplicate_release();

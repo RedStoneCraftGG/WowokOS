@@ -12,6 +12,8 @@
  */
 #include <stddef.h>
 
+#include "process_internal.h"
+
 #include "wos/aspace.h"
 #include "wos/task.h"
 
@@ -117,6 +119,7 @@ static uint64_t g_created;
 static uint64_t g_rejected_invalid;
 static uint64_t g_rejected_no_slot;
 static uint64_t g_rejected_alloc;
+static uint64_t g_rejected_bind;
 static uint64_t g_stack_bytes;
 
 /* --- context switch (N7.6b.2) --- */
@@ -509,6 +512,7 @@ int task_init(void)
     g_created = 0;
     g_rejected_invalid = 0;
     g_rejected_no_slot = 0;
+    g_rejected_bind = 0;
     g_rejected_alloc = 0;
     g_stack_bytes = 0;
     g_current = 0;
@@ -701,14 +705,24 @@ static wos_task_id_t task_create_impl(const char *name, wos_task_entry_t entry,
          * yang mensyaratkan state READY sementara di sini state masih UNUSED.
          */
         if (!process_bind_aspace((uint32_t)slot, a, &bound_root)) {
-            /* Klaim belum terjadi: process_bind_aspace menulis metadata
-             * hanya setelah klaim berhasil. Tidak ada yang perlu dilepas. */
+            /*
+             * N8.4.3.5.3.2.2: process_create() sudah berhasil, jadi record
+             * ACTIVE harus dibatalkan sebelum TCB di-memset. Tanpa langkah
+             * ini slot tetap UNUSED tetapi record tetap ACTIVE: invariant I2
+             * gagal dan slot tidak dapat dipakai lagi karena process_create()
+             * menolak record ACTIVE.
+             *
+             * Klaim registry belum terjadi (process_bind_aspace menulis
+             * metadata hanya setelah klaim berhasil), jadi tidak ada
+             * ownership yang perlu dilepas.
+             */
+            (void)process_abort_create_locked((uint32_t)slot, t->id);
             rq_remove(t->id);
             memset(t, 0, sizeof(*t));
             t->generation = generation;
             TASK_RESTORE(flags);
             TASK_FREE(alloc);
-            count_reject(&g_rejected_no_slot);
+            count_reject(&g_rejected_bind);
             return 0;
         }
         t->ctx.cr3 = bound_root;
@@ -1286,6 +1300,7 @@ void task_get_stats(wos_task_stats_t *out)
     out->rejected_invalid = g_rejected_invalid;
     out->rejected_no_slot = g_rejected_no_slot;
     out->rejected_alloc = g_rejected_alloc;
+    out->rejected_bind = g_rejected_bind;
     out->queued = g_rq_count;
     out->yields = g_yields;
     out->blocks = g_blocks;

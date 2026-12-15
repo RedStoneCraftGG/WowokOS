@@ -192,14 +192,6 @@ const wos_process_t *process_peek(uint32_t slot);
 /* 1 bila ada record process ACTIVE/EXITING yang memakai root ini. IF=0. */
 int process_root_in_use(uint64_t root_phys);
 
-/*
- * N8.4.3.5.3.2: mengikat address space ke process. IF=0 wajib (dipanggil dari
- * jalur pembuatan task). Menolak process yang bukan ACTIVE atau yang sudah
- * memiliki address space. Kepemilikan diklaim di registry lebih dulu;
- * kegagalan tidak meninggalkan metadata parsial.
- */
-int process_bind_aspace(uint32_t proc_slot, const struct wos_aspace_s *a,
-                        uint64_t *root_out);
 
 void process_get_stats(wos_process_stats_t *out);
 
