@@ -2552,49 +2552,98 @@ static void cr3_demo(void)
     (void)pmm_free(pmm, db, 1);
 
     /* --- Fase 2: preemption timer antara dua root berbeda -------------- */
-    /* Address space baru: aa/ab sudah direklamasi pada reap fase 1. */
+    /*
+     * Address space baru: aa/ab sudah direklamasi pada reap fase 1.
+     * N8.4.3.5.4.3.3: setiap resource divalidasi sebelum dipakai; kegagalan
+     * parsial dibersihkan tanpa destroy pada address space yang sudah
+     * direklamasi teardown.
+     */
     aspace_t aa2, ab2;
     uint64_t ra2 = 0, rb2 = 0;
-    ok = ok && aspace_create(&aa2) == 1;
-    ok = ok && aspace_create(&ab2) == 1;
-    ok = ok && aspace_root_of(&aa2, &ra2) == 1;
-    ok = ok && aspace_root_of(&ab2, &rb2) == 1;
-    ok = ok && ra2 != g_cr3_kroot && rb2 != g_cr3_kroot && ra2 != rb2;
-    g_cr3_ra = ra2;
-    g_cr3_rb = rb2;
+    uint64_t da2 = 0, db2 = 0;
+    wos_task_id_t pa2 = 0, pb2 = 0;
+    int have_aa2 = 0, have_ab2 = 0;
+    int p2 = 1;
 
-    uint64_t da2 = pmm_alloc(pmm);
-    uint64_t db2 = pmm_alloc(pmm);
-    ok = ok && da2 != 0 && db2 != 0;
-    cr3_fill_page(da2, CR3_MARK_A);
-    cr3_fill_page(db2, CR3_MARK_B);
-    ok = ok && vmm_map_phys_into(pmm, ra2, CR3_DEMO_VA, da2, WOS_PAGE_SIZE,
-                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
-    ok = ok && vmm_map_phys_into(pmm, rb2, CR3_DEMO_VA, db2, WOS_PAGE_SIZE,
-                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
+    if (aspace_create(&aa2) == 1)
+        have_aa2 = 1;
+    if (have_aa2 && aspace_create(&ab2) == 1)
+        have_ab2 = 1;
+    if (!have_aa2 || !have_ab2)
+        p2 = 0;
+
+    if (p2 && (aspace_root_of(&aa2, &ra2) != 1 ||
+               aspace_root_of(&ab2, &rb2) != 1))
+        p2 = 0;
+    if (p2 && (ra2 == 0 || rb2 == 0 || ra2 == g_cr3_kroot ||
+               rb2 == g_cr3_kroot || ra2 == rb2))
+        p2 = 0;
+
+    if (p2) {
+        da2 = pmm_alloc(pmm);
+        db2 = pmm_alloc(pmm);
+        if (da2 == 0 || db2 == 0)
+            p2 = 0;
+    }
+    if (p2) {
+        /* cr3_fill_page hanya dipanggil setelah kedua halaman ada. */
+        cr3_fill_page(da2, CR3_MARK_A);
+        cr3_fill_page(db2, CR3_MARK_B);
+        if (vmm_map_phys_into(pmm, ra2, CR3_DEMO_VA, da2, WOS_PAGE_SIZE,
+                              PTE_P | PTE_RW | PTE_NX, 0, 0) != 1 ||
+            vmm_map_phys_into(pmm, rb2, CR3_DEMO_VA, db2, WOS_PAGE_SIZE,
+                              PTE_P | PTE_RW | PTE_NX, 0, 0) != 1)
+            p2 = 0;
+    }
 
     wos_task_stats_t s0, s1;
-    task_get_stats(&s0);
+    if (p2) {
+        g_cr3_ra = ra2;
+        g_cr3_rb = rb2;
+        task_get_stats(&s0);
+        pa2 = task_create_bound("cr3-pa", cr3_pre_a, 0, WOS_TASK_STACK_MIN, &aa2);
+        pb2 = task_create_bound("cr3-pb", cr3_pre_b, 0, WOS_TASK_STACK_MIN, &ab2);
+        if (pa2 == 0 || pb2 == 0)
+            p2 = 0;
+    }
 
-    a = task_create_bound("cr3-pa", cr3_pre_a, 0, WOS_TASK_STACK_MIN, &aa2);
-    b = task_create_bound("cr3-pb", cr3_pre_b, 0, WOS_TASK_STACK_MIN, &ab2);
-    ok = ok && a != 0 && b != 0;
+    if (p2) {
+        task_preempt_enable();
+        pf_drain(PF_LOOP_GUARD);
+        task_get_stats(&s1);
 
-    task_preempt_enable();
-    pf_drain(PF_LOOP_GUARD);
-    task_get_stats(&s1);
+        g_cr3_preempts = s1.preemptions - s0.preemptions;
+        ok = ok && g_cr3_preempts > 0;
+        ok = ok && g_cr3_pre_bad == 0;
+        ok = ok && g_cr3_pre_seen > 0;
+        ok = ok && cr3_read() == g_cr3_kroot;
+        (void)task_reap();
 
-    g_cr3_preempts = s1.preemptions - s0.preemptions;
-    ok = ok && g_cr3_preempts > 0;
-    ok = ok && g_cr3_pre_bad == 0;
-    ok = ok && g_cr3_pre_seen > 0;
-    ok = ok && cr3_read() == g_cr3_kroot;
-    (void)task_reap();
-
-    ok = ok && aspace_is_valid(&aa2) == 0;
-    ok = ok && aspace_is_valid(&ab2) == 0;
-    (void)pmm_free(pmm, da2, 1);
-    (void)pmm_free(pmm, db2, 1);
+        ok = ok && aspace_is_valid(&aa2) == 0;
+        ok = ok && aspace_is_valid(&ab2) == 0;
+        (void)pmm_free(pmm, da2, 1);
+        (void)pmm_free(pmm, db2, 1);
+    } else {
+        /*
+         * Kegagalan parsial: task yang sempat dibuat dilepas lebih dulu agar
+         * teardown mereklamasi address space miliknya; address space yang
+         * belum dimiliki dihancurkan lewat API publik. Halaman data hanya
+         * dibebaskan bila benar-benar teralokasi.
+         */
+        ok = 0;
+        if (pa2 != 0)
+            (void)task_release(pa2);
+        if (pb2 != 0)
+            (void)task_release(pb2);
+        if (have_aa2 && pa2 == 0 && aspace_is_valid(&aa2))
+            (void)aspace_destroy(&aa2);
+        if (have_ab2 && pb2 == 0 && aspace_is_valid(&ab2))
+            (void)aspace_destroy(&ab2);
+        if (da2 != 0)
+            (void)pmm_free(pmm, da2, 1);
+        if (db2 != 0)
+            (void)pmm_free(pmm, db2, 1);
+    }
 
     /* --- Fase 3: lifecycle guard -------------------------------------- */
     aspace_t gc;

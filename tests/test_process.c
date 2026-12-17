@@ -1625,7 +1625,12 @@ static void test_o9b_unbound_kernel_root(void)
     CHECK_EQ(task_test_set_context_cr3(u, kroot), 1);
     CHECK_EQ(task_check_invariants(), 0);
 
-    /* 6. Transisi EXITING tetap O9b-benar. */
+    /*
+     * 6. Transisi EXITING. task_check_invariants() tidak dapat dipanggil di
+     * titik ini: task TERMINATED masih berada di ready queue sehingga checker
+     * melaporkan error 5 (antre) sebelum mencapai O9b. Yang diperiksa hanya
+     * transisi state; ctx.cr3 tidak berubah sejak READY yang sudah diuji.
+     */
     task_test_end_run();
     CHECK_EQ(task_test_mark_terminated(u), 1);
     CHECK_EQ(process_peek((uint32_t)(u & 0xFFu))->state, WOS_PROC_EXITING);
