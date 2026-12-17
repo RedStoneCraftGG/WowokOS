@@ -447,6 +447,15 @@ int task_set_aspace_root(wos_task_id_t id, const struct wos_aspace_s *a)
         TASK_RESTORE(flags);
         return 0;
     }
+    /*
+     * N8.4.3.5.4.3.2 O9b: process tanpa address space hanya boleh memakai
+     * root kernel. Root privat wajib melalui task_create_bound() sehingga
+     * selalu punya pemilik di registry.
+     */
+    if (p->aspace_slot == WOS_ASPACE_SLOT_NONE && root != g_kernel_root) {
+        TASK_RESTORE(flags);
+        return 0;
+    }
 
     t->ctx.cr3 = root;
     TASK_RESTORE(flags);
@@ -1231,6 +1240,15 @@ int task_check_invariants(void)
                     err = 37; /* O5: TCB ctx.cr3 != registry */
                     break;
                 }
+            } else if (t->state != WOS_TASK_UNUSED &&
+                       t->ctx.cr3 != g_kernel_root) {
+                /*
+                 * N8.4.3.5.4.3.2 O9b: process tanpa address space wajib
+                 * memakai root kernel. TCB UNUSED dikecualikan karena
+                 * memset() mengosongkan ctx.cr3 setelah reap.
+                 */
+                err = 43;
+                break;
             }
         }
 

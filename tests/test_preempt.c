@@ -315,49 +315,59 @@ static void test_cr3_binding(void)
     uint64_t kroot = task_kernel_root();
     CHECK(kroot != 0);
 
-    wos_task_id_t a = make_task("a");
-    wos_task_id_t b = make_task("b");
-    CHECK(a != 0 && b != 0);
-
     uint64_t ra = 0x0000000020000000ULL;
     uint64_t rb = 0x0000000030000000ULL;
     aspace_t ha = asp_handle(0, 1, ra);
     aspace_t hb = asp_handle(1, 1, rb);
 
-    /* Handle tidak sah ditolak. */
-    CHECK_EQ(task_set_aspace_root(a, 0), 0);
-    CHECK_EQ(task_set_aspace_root(0, &ha), 0);
-
-    /* Generation basi dan slot di luar rentang ditolak. */
-    aspace_t stale = {0, 99};
-    CHECK_EQ(task_set_aspace_root(a, &stale), 0);
-    aspace_t far = {WOS_ASPACE_MAX + 3u, 1};
-    CHECK_EQ(task_set_aspace_root(a, &far), 0);
-
-    /* Slot RETIRED tidak dapat dipakai. */
-    aspace_t retired = {2, 1};
-    (void)aspace_test_set_slot(2, 0x40000000ULL, 1, WOS_ASPACE_RETIRED, 0);
-    CHECK_EQ(task_set_aspace_root(a, &retired), 0);
-
-    /* Root nol tidak pernah ditulis: TCB tetap kernel root. */
+    /* --- O9b: task tanpa address space hanya boleh memakai root kernel --- */
+    wos_task_id_t u = make_task("u");
+    CHECK(u != 0);
     wos_task_info_t ai;
-    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(task_get_info(u, &ai), 1);
     CHECK_EQ(ai.context.cr3, kroot);
 
-    /* Handle LIVE yang sah berhasil. */
-    CHECK_EQ(task_set_aspace_root(a, &ha), 1);
-    CHECK_EQ(task_set_aspace_root(b, &hb), 1);
+    /* Handle tidak sah ditolak. */
+    CHECK_EQ(task_set_aspace_root(u, 0), 0);
+    CHECK_EQ(task_set_aspace_root(0, &ha), 0);
+    /* Generation basi, slot di luar rentang, RETIRED ditolak. */
+    aspace_t stale = {0, 99};
+    CHECK_EQ(task_set_aspace_root(u, &stale), 0);
+    aspace_t far = {WOS_ASPACE_MAX + 3u, 1};
+    CHECK_EQ(task_set_aspace_root(u, &far), 0);
+    aspace_t retired = {2, 1};
+    (void)aspace_test_set_slot(2, 0x40000000ULL, 1, WOS_ASPACE_RETIRED, 0);
+    CHECK_EQ(task_set_aspace_root(u, &retired), 0);
+    /* Root privat ditolak untuk task unbound (O9b). */
+    CHECK_EQ(task_set_aspace_root(u, &ha), 0);
+    CHECK_EQ(task_get_info(u, &ai), 1);
+    CHECK_EQ(ai.context.cr3, kroot);
+    /* Handle kernel diterima. */
+    CHECK_EQ(task_set_aspace_root(u, aspace_kernel()), 1);
+    CHECK_EQ(task_get_info(u, &ai), 1);
+    CHECK_EQ(ai.context.cr3, kroot);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* --- task terikat: masing-masing memakai root miliknya --- */
+    env_reset();
+    asp_env();
+    ha = asp_handle(0, 1, ra);
+    hb = asp_handle(1, 1, rb);
+    wos_task_id_t a = task_create_bound("a", entry_noop, 0,
+                                        WOS_TASK_STACK_MIN, &ha);
+    wos_task_id_t b = task_create_bound("b", entry_noop, 0,
+                                        WOS_TASK_STACK_MIN, &hb);
+    CHECK(a != 0 && b != 0);
     CHECK_EQ(task_get_info(a, &ai), 1);
     CHECK_EQ(ai.context.cr3, ra);
     CHECK_EQ(task_get_info(b, &ai), 1);
     CHECK_EQ(ai.context.cr3, rb);
+    CHECK_EQ(task_check_invariants(), 0);
 
-    /* Kernel handle: task unbound boleh memakai root kernel. */
-    wos_task_id_t c = make_task("c");
-    CHECK(c != 0);
-    CHECK_EQ(task_set_aspace_root(c, aspace_kernel()), 1);
-    CHECK_EQ(task_get_info(c, &ai), 1);
-    CHECK_EQ(ai.context.cr3, kroot);
+    /* Task terikat tidak boleh dipindah ke root lain (O5). */
+    CHECK_EQ(task_set_aspace_root(a, &hb), 0);
+    CHECK_EQ(task_get_info(a, &ai), 1);
+    CHECK_EQ(ai.context.cr3, ra);
 
     /* Task RUNNING tidak boleh diikat ulang. */
     CHECK_EQ(task_dispatch(), 1); /* a RUNNING */
@@ -378,10 +388,9 @@ static void test_cr3_binding(void)
     /* Layanan bootstrap tetap memakai root kernel, bukan root task. */
     env_reset();
     asp_env();
-    ha = asp_handle(0, 1, ra); /* registry di-reset: handle dibuat ulang */
-    a = make_task("a");
-    b = make_task("b");
-    CHECK_EQ(task_set_aspace_root(a, &ha), 1);
+    ha = asp_handle(0, 1, ra);
+    a = task_create_bound("a", entry_noop, 0, WOS_TASK_STACK_MIN, &ha);
+    CHECK(a != 0);
     CHECK_EQ(task_dispatch(), 1);
     for (uint32_t i = 0; i < WOS_BOOTSTRAP_SERVICE_TICKS; i++)
         task_tick();

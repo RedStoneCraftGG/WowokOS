@@ -1429,6 +1429,15 @@ static void test_bound_process_exit(void)
 }
 
 /* C. Reclamation ditolak selama masih ada referensi task lain. */
+/* Pemindai referensi palsu untuk menguji jalur blokir reklamasi. */
+static uint64_t g_fake_ref_root;
+static int g_fake_ref_on;
+
+static int fake_task_ref(uint64_t root)
+{
+    return (g_fake_ref_on && root == g_fake_ref_root) ? 1 : 0;
+}
+
 static void test_bound_reference_protection(void)
 {
     printf("[P36 proteksi referensi saat reklamasi]\n");
@@ -1445,16 +1454,24 @@ static void test_bound_reference_protection(void)
                                             WOS_TASK_STACK_MIN, &a);
     CHECK(owner != 0);
 
-    /* Task lain menunjuk root yang sama (masih unbound). */
+    /*
+     * N8.4.3.5.4.3.2: dengan O9b, task unbound tidak dapat lagi menunjuk root
+     * privat - satu address space hanya dimiliki satu process. Jalur blokir
+     * karena itu diuji lewat pemindai referensi, bukan task kedua.
+     */
     wos_task_id_t other = task_create("bd-other", entry_noop, 0, WOS_TASK_STACK_MIN);
     CHECK(other != 0);
-    CHECK_EQ(task_set_aspace_root(other, &a), 1);
+    CHECK_EQ(task_set_aspace_root(other, &a), 0); /* O9b menolak */
+
+    g_fake_ref_root = root;
+    g_fake_ref_on = 1;
+    aspace_set_ref_scanners(fake_task_ref, process_root_in_use);
 
     task_test_end_run();
     CHECK_EQ(task_test_mark_terminated(owner), 1);
     CHECK_EQ(task_reap(), 1);
 
-    /* Reklamasi ditolak: root masih direferensikan task lain. */
+    /* Reklamasi ditolak: root masih direferensikan. */
     CHECK_EQ(g_plive, live0 + 1);
     uint64_t r = 0;
     uint32_t gen = 0;
@@ -1465,6 +1482,8 @@ static void test_bound_reference_protection(void)
     CHECK_EQ(ow, owner); /* owner dipertahankan sebagai diagnostik */
 
     /* Setelah referensi hilang, reklamasi dapat dicoba ulang. */
+    g_fake_ref_on = 0;
+    aspace_set_ref_scanners(task_root_in_use, process_root_in_use);
     task_test_end_run();
     CHECK_EQ(task_test_mark_terminated(other), 1);
     CHECK_EQ(task_reap(), 1);
@@ -1548,6 +1567,85 @@ static void test_bound_lifecycle_cycles(void)
     aspace_test_reset();
 }
 
+/* -------- N8.4.3.5.4.3.2: O9b - unbound wajib root kernel -------- */
+
+static void test_o9b_unbound_kernel_root(void)
+{
+    printf("[P39 O9b: task tanpa address space memakai root kernel]\n");
+    env_reset();
+    parena_init();
+    /* Samakan root kernel task dengan root arena agar handle kernel cocok. */
+    task_set_kernel_root(g_pkroot);
+
+    uint64_t kroot = task_kernel_root();
+    CHECK(kroot != 0);
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = 0;
+    CHECK_EQ(aspace_root_of(&a, &root), 1);
+    CHECK(root != kroot);
+
+    /* 1. Unbound READY task: ctx.cr3 == kernel root, checker lulus. */
+    wos_task_id_t u = task_create("o9-u", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(u != 0);
+    wos_task_info_t ti;
+    CHECK_EQ(task_get_info(u, &ti), 1);
+    CHECK_EQ(ti.context.cr3, kroot);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* 2. Setter menolak root privat untuk task unbound. */
+    CHECK_EQ(task_set_aspace_root(u, &a), 0);
+    CHECK_EQ(task_get_info(u, &ti), 1);
+    CHECK_EQ(ti.context.cr3, kroot);
+
+    /* 3. Setter menerima kernel handle untuk task unbound. */
+    CHECK_EQ(task_set_aspace_root(u, aspace_kernel()), 1);
+    CHECK_EQ(task_get_info(u, &ti), 1);
+    CHECK_EQ(ti.context.cr3, kroot);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* 4. Task terikat hanya menerima root miliknya. */
+    wos_task_id_t b = task_create_bound("o9-b", entry_noop, 0,
+                                        WOS_TASK_STACK_MIN, &a);
+    CHECK(b != 0);
+    CHECK_EQ(task_get_info(b, &ti), 1);
+    CHECK_EQ(ti.context.cr3, root);
+    aspace_t other;
+    CHECK_EQ(aspace_create(&other), 1);
+    CHECK_EQ(task_set_aspace_root(b, &other), 0);
+    CHECK_EQ(task_set_aspace_root(b, &a), 1);
+    CHECK_EQ(task_get_info(b, &ti), 1);
+    CHECK_EQ(ti.context.cr3, root);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* 5. Injeksi root privat pada task unbound -> error 43. */
+    CHECK_EQ(task_test_set_context_cr3(u, root), 1);
+    CHECK_EQ(task_check_invariants(), 43);
+    CHECK_EQ(task_test_set_context_cr3(u, kroot), 1);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* 6. Transisi EXITING tetap O9b-benar. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(u), 1);
+    CHECK_EQ(process_peek((uint32_t)(u & 0xFFu))->state, WOS_PROC_EXITING);
+
+    /* 7. Reap: TCB UNUSED dengan ctx.cr3 nol tidak boleh false positive. */
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    /* Slot reuse: task baru di slot yang sama kembali memakai kernel root. */
+    wos_task_id_t u2 = task_create("o9-u2", entry_noop, 0, WOS_TASK_STACK_MIN);
+    CHECK(u2 != 0);
+    CHECK_EQ((uint32_t)(u2 & 0xFFu), (uint32_t)(u & 0xFFu));
+    CHECK_EQ(task_get_info(u2, &ti), 1);
+    CHECK_EQ(ti.context.cr3, kroot);
+    CHECK_EQ(task_check_invariants(), 0);
+
+    task_set_kernel_root(0x0000000010000000ULL);
+    aspace_test_reset();
+}
+
 int main(void)
 {
     /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
@@ -1581,6 +1679,7 @@ int main(void)
     test_bound_reference_protection();
     test_bound_lifecycle_cycles();
     test_dead_claim_failure_keeps_metadata();
+    test_o9b_unbound_kernel_root();
     test_active_status_not_final();
     test_state_transitions();
     test_duplicate_release();

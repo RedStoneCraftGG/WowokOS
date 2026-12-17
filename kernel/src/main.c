@@ -2499,6 +2499,7 @@ static void cr3_demo(void)
 
     g_cr3_kroot = vmm_active_root();
 
+    /* --- Fase 1: cooperative (bootstrap -> task -> task -> bootstrap) --- */
     aspace_t aa, ab;
     if (!aspace_create(&aa) || !aspace_create(&ab))
         return;
@@ -2524,12 +2525,15 @@ static void cr3_demo(void)
     /* Root kernel TIDAK punya VA ini: perpindahan CR3 wajib terjadi. */
     ok = ok && vmm_walk_root(g_cr3_kroot, CR3_DEMO_VA, 0, 0) == 0;
 
-    /* --- Fase 1: cooperative (bootstrap -> task -> task -> bootstrap) --- */
-    wos_task_id_t a = task_create("cr3-a", cr3_coop_a, 0, WOS_TASK_STACK_DEFAULT);
-    wos_task_id_t b = task_create("cr3-b", cr3_coop_b, 0, WOS_TASK_STACK_DEFAULT);
+    /*
+     * N8.4.3.5.4.3.2: task lahir terikat (task_create_bound), sehingga
+     * address space dimiliki process dan direklamasi teardown saat reap.
+     */
+    wos_task_id_t a = task_create_bound("cr3-a", cr3_coop_a, 0,
+                                        WOS_TASK_STACK_DEFAULT, &aa);
+    wos_task_id_t b = task_create_bound("cr3-b", cr3_coop_b, 0,
+                                        WOS_TASK_STACK_DEFAULT, &ab);
     ok = ok && a != 0 && b != 0;
-    ok = ok && aspace_bind_task(a, &aa) == 1;
-    ok = ok && aspace_bind_task(b, &ab) == 1;
 
     pf_drain(PF_LOOP_GUARD);
     (void)task_reap();
@@ -2541,15 +2545,40 @@ static void cr3_demo(void)
     g_cr3_back_ok = (cr3_read() == g_cr3_kroot) ? 1 : 0;
     ok = ok && g_cr3_back_ok;
 
+    /* Fase 1 selesai: address space sudah direklamasi teardown. */
+    ok = ok && aspace_is_valid(&aa) == 0;
+    ok = ok && aspace_is_valid(&ab) == 0;
+    (void)pmm_free(pmm, da, 1);
+    (void)pmm_free(pmm, db, 1);
+
     /* --- Fase 2: preemption timer antara dua root berbeda -------------- */
+    /* Address space baru: aa/ab sudah direklamasi pada reap fase 1. */
+    aspace_t aa2, ab2;
+    uint64_t ra2 = 0, rb2 = 0;
+    ok = ok && aspace_create(&aa2) == 1;
+    ok = ok && aspace_create(&ab2) == 1;
+    ok = ok && aspace_root_of(&aa2, &ra2) == 1;
+    ok = ok && aspace_root_of(&ab2, &rb2) == 1;
+    ok = ok && ra2 != g_cr3_kroot && rb2 != g_cr3_kroot && ra2 != rb2;
+    g_cr3_ra = ra2;
+    g_cr3_rb = rb2;
+
+    uint64_t da2 = pmm_alloc(pmm);
+    uint64_t db2 = pmm_alloc(pmm);
+    ok = ok && da2 != 0 && db2 != 0;
+    cr3_fill_page(da2, CR3_MARK_A);
+    cr3_fill_page(db2, CR3_MARK_B);
+    ok = ok && vmm_map_phys_into(pmm, ra2, CR3_DEMO_VA, da2, WOS_PAGE_SIZE,
+                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
+    ok = ok && vmm_map_phys_into(pmm, rb2, CR3_DEMO_VA, db2, WOS_PAGE_SIZE,
+                                 PTE_P | PTE_RW | PTE_NX, 0, 0) == 1;
+
     wos_task_stats_t s0, s1;
     task_get_stats(&s0);
 
-    a = task_create("cr3-pa", cr3_pre_a, 0, WOS_TASK_STACK_MIN);
-    b = task_create("cr3-pb", cr3_pre_b, 0, WOS_TASK_STACK_MIN);
+    a = task_create_bound("cr3-pa", cr3_pre_a, 0, WOS_TASK_STACK_MIN, &aa2);
+    b = task_create_bound("cr3-pb", cr3_pre_b, 0, WOS_TASK_STACK_MIN, &ab2);
     ok = ok && a != 0 && b != 0;
-    ok = ok && aspace_bind_task(a, &aa) == 1;
-    ok = ok && aspace_bind_task(b, &ab) == 1;
 
     task_preempt_enable();
     pf_drain(PF_LOOP_GUARD);
@@ -2562,21 +2591,18 @@ static void cr3_demo(void)
     ok = ok && cr3_read() == g_cr3_kroot;
     (void)task_reap();
 
-    /* --- Reklamasi ----------------------------------------------------- */
-    (void)vmm_unmap_into(g_cr3_ra, CR3_DEMO_VA, 1);
-    (void)vmm_unmap_into(g_cr3_rb, CR3_DEMO_VA, 1);
-    ok = ok && aspace_destroy(&aa) == 1;
-    ok = ok && aspace_destroy(&ab) == 1;
-    (void)pmm_free(pmm, da, 1);
-    (void)pmm_free(pmm, db, 1);
+    ok = ok && aspace_is_valid(&aa2) == 0;
+    ok = ok && aspace_is_valid(&ab2) == 0;
+    (void)pmm_free(pmm, da2, 1);
+    (void)pmm_free(pmm, db2, 1);
 
     /* --- Fase 3: lifecycle guard -------------------------------------- */
     aspace_t gc;
     uint64_t free_before = pmm->free_pages;
     ok = ok && aspace_create(&gc) == 1;
-    wos_task_id_t g = task_create("cr3-g", cr3_exit_task, 0, WOS_TASK_STACK_MIN);
+    wos_task_id_t g = task_create_bound("cr3-g", cr3_exit_task, 0,
+                                        WOS_TASK_STACK_MIN, &gc);
     ok = ok && g != 0;
-    ok = ok && aspace_bind_task(g, &gc) == 1;
 
     /* Task READY masih memegang root: destroy harus DITOLAK. */
     int blocked = (aspace_destroy(&gc) == 0) ? 1 : 0;
@@ -2584,12 +2610,16 @@ static void cr3_demo(void)
     ok = ok && blocked;
     ok = ok && aspace_is_valid(&gc);
 
-    /* Jalankan sampai exit lalu reap: referensi TCB hilang. */
+    /* Jalankan sampai exit lalu reap: teardown mengklaim dan membebaskan. */
     pf_drain(PF_LOOP_GUARD);
     (void)task_reap();
 
-    /* Sekarang boleh dihancurkan, dan akuntansi PMM kembali ke baseline. */
-    int freed_ok = (aspace_destroy(&gc) == 1) ? 1 : 0;
+    /*
+     * N8.4.3.5.4.3.2: address space sudah direklamasi teardown, jadi tidak
+     * boleh di-destroy lagi (handle sudah tidak valid). Yang diperiksa:
+     * registry FREE dan akuntansi PMM kembali ke baseline.
+     */
+    int freed_ok = (aspace_is_valid(&gc) == 0) ? 1 : 0;
     g_cr3_guard_ok = freed_ok;
     ok = ok && freed_ok;
     g_cr3_pmm_ok = (pmm->free_pages == free_before) ? 1 : 0;

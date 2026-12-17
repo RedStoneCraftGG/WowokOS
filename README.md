@@ -3892,6 +3892,24 @@ bukan recoverable, dan bukan self-healing. Kondisi ini tidak diharapkan pada
 jalur normal karena binding memvalidasi dan menyimpan handle, generation, dan
 root secara konsisten.
 
+## N8.4.3.5.4.3.2 — O9b dan migrasi demo CR3
+
+Invariant O9b (error code 43):
+
+> `aspace_slot == NONE ∧ task state != UNUSED ⟹ ctx.cr3 == g_kernel_root`
+
+Task tanpa address space wajib memakai root kernel. TCB `UNUSED` dikecualikan
+karena `memset()` mengosongkan `ctx.cr3` setelah reap.
+
+Setter `task_set_aspace_root()` menolak root privat untuk process tanpa
+address space; handle kernel tetap diterima. Task terikat tetap hanya boleh
+memakai root miliknya (O5).
+
+`cr3_demo` dimigrasikan ke `task_create_bound()` pada ketiga fasenya: fase 1
+memakai `aa`/`ab`, fase 2 membuat `aa2`/`ab2` baru setelah reklamasi fase 1,
+fase 3 memverifikasi address space sudah direklamasi teardown (bukan
+`aspace_destroy`). `bound_demo` tidak berubah.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

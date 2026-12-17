@@ -2810,12 +2810,12 @@ hardware fisik, VMware, atau SMP.
 | Suite | Assertion |
 |---|---|
 | `test_aspace.exe` | **857** |
-| `test_process.exe` | **2162** |
-| `test_preempt.exe` | **386** |
+| `test_process.exe` | **2199** |
+| `test_preempt.exe` | **392** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 14443 assertion, 0 gagal** |
+| **Total** | **30 suite / 14486 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3542,6 +3542,25 @@ dijalankan dan tidak berubah.
 Batas bukti: host test P34–P38 membuktikan bookkeeping dan kebijakan;
 langkah QEMU ini membuktikan perpindahan CR3, `process_exit`, perpindahan ke
 bootstrap, dan reap nyata pada build yang sama.
+
+## N8.4.3.5.4.3.2 — O9b & migrasi demo CR3 (CLOSED)
+
+| Area | Bukti host |
+|---|---|
+| Unbound READY | `ctx.cr3 == kernel root`, checker 0 |
+| Setter root privat (unbound) | ditolak |
+| Setter kernel handle (unbound) | diterima |
+| Task terikat | hanya root miliknya (O5) |
+| Injeksi root privat (unbound) | error 43 |
+| TCB UNUSED / reap | tidak false positive |
+| EXITING dan slot reuse | O9b tetap benar |
+
+Negative control: menghapus setter guard -> `test_process` 3 assertion gagal
+(termasuk P39) dan `test_preempt` 2 assertion gagal.
+
+QEMU: `cr3_demo_ok = 1`, `cr3_coop_bad = 0`, `cr3_pre_bad = 0`,
+`cr3_back_ok = 1`, `cr3_guard_blocked = 1`, `cr3_guard_ok = 1`,
+`cr3_pmm_ok = 1`; `bound_lifecycle_ok = 1`.
 
 ## Temuan yang ditunda (status N7.7.6)
 
