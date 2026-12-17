@@ -1651,6 +1651,66 @@ static void test_o9b_unbound_kernel_root(void)
     aspace_test_reset();
 }
 
+/* -------- N8.4.3.5.4.4: NC1 destroy ditolak pada AS milik process -------- */
+
+static void test_nc_destroy_owned(void)
+{
+    printf("[P40 NC1 destroy ditolak pada address space milik process]\n");
+    env_reset();
+    parena_init();
+    int live0 = g_plive;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = 0;
+    CHECK_EQ(aspace_root_of(&a, &root), 1);
+    CHECK_EQ(g_plive, live0 + 1);
+
+    wos_task_id_t id = task_create_bound("nc1", entry_noop, 0,
+                                         WOS_TASK_STACK_MIN, &a);
+    CHECK(id != 0);
+
+    uint64_t r = 0;
+    uint32_t gen = 0;
+    uint8_t st = 0;
+    wos_task_id_t ow = 0;
+    (void)aspace_peek(a.slot, &r, &gen, &st, &ow);
+    CHECK_EQ(st, WOS_ASPACE_LIVE);
+    CHECK_EQ(ow, id);
+    CHECK_EQ(r, root);
+    int live1 = g_plive;
+
+    /* Destroy publik harus DITOLAK selama process masih memilikinya. */
+    CHECK_EQ(aspace_destroy(&a), 0);
+    CHECK_EQ(aspace_is_valid(&a), 1);
+    CHECK_EQ(g_plive, live1);           /* tidak ada halaman dibebaskan */
+
+    /* Registry identik: tetap LIVE, owner dan root tidak berubah. */
+    (void)aspace_peek(a.slot, &r, &gen, &st, &ow);
+    CHECK_EQ(st, WOS_ASPACE_LIVE);
+    CHECK_EQ(ow, id);
+    CHECK_EQ(r, root);
+    CHECK_EQ(gen, a.gen);
+
+    /* Proses tetap dapat menyelesaikan lifecycle normal. */
+    task_test_end_run();
+    CHECK_EQ(task_test_mark_terminated(id), 1);
+    CHECK_EQ(task_reap(), 1);
+    CHECK_EQ(process_peek((uint32_t)(id & 0xFFu))->state, WOS_PROC_DEAD);
+
+    /* Teardown sah sudah mereklamasi: FREE, owner nol, PMM baseline. */
+    (void)aspace_peek(a.slot, &r, &gen, &st, &ow);
+    CHECK_EQ(st, WOS_ASPACE_FREE);
+    CHECK_EQ(ow, 0);
+    CHECK_EQ(g_plive, live0);
+    CHECK_EQ(g_pdouble, 0);
+    CHECK_EQ(aspace_is_valid(&a), 0);
+    CHECK_EQ(aspace_destroy(&a), 0); /* handle sudah tidak valid */
+    CHECK_EQ(task_check_invariants(), 0);
+
+    aspace_test_reset();
+}
+
 int main(void)
 {
     /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
@@ -1685,6 +1745,7 @@ int main(void)
     test_bound_lifecycle_cycles();
     test_dead_claim_failure_keeps_metadata();
     test_o9b_unbound_kernel_root();
+    test_nc_destroy_owned();
     test_active_status_not_final();
     test_state_transitions();
     test_duplicate_release();

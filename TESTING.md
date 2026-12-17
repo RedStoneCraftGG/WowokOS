@@ -2809,13 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_aspace.exe` | **857** |
-| `test_process.exe` | **2199** |
+| `test_aspace.exe` | **900** |
+| `test_process.exe` | **2223** |
 | `test_preempt.exe` | **392** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 14486 assertion, 0 gagal** |
+| **Total** | **30 suite / 14553 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3561,6 +3561,26 @@ Negative control: menghapus setter guard -> `test_process` 3 assertion gagal
 QEMU: `cr3_demo_ok = 1`, `cr3_coop_bad = 0`, `cr3_pre_bad = 0`,
 `cr3_back_ok = 1`, `cr3_guard_blocked = 1`, `cr3_guard_ok = 1`,
 `cr3_pmm_ok = 1`; `bound_lifecycle_ok = 1`.
+
+## N8.4.3.5.4.4 — Negative control ownership & reclamation (CLOSED)
+
+| NC | Bukti host |
+|---|---|
+| NC1 destroy AS milik process | ditolak, handle valid, owner/root tetap, PMM tetap, lifecycle lanjut dan reklamasi sah |
+| NC2 handle salah (slot lain / generation) | ditolak, snapshot registry identik |
+| NC3 PID salah / nol | ditolak, ownership tidak berpindah |
+| NC4 expected root salah | ditolak, AS tetap LIVE, tidak ada reklamasi |
+| NC5 free-retired owner/gen/slot salah | ditolak, slot tetap RETIRED, tidak ada halaman dibebaskan; free sah memulihkan PMM |
+
+Mutation testing (source dipulihkan setelah tiap eksperimen):
+
+| Guard dihapus | Hasil |
+|---|---|
+| owner gate `aspace_destroy` | `test_process` 16 assertion gagal |
+| generation check claim | `test_aspace` 18 assertion gagal |
+| owner PID check claim | `test_aspace` 17 assertion gagal |
+| expected-root check claim | `test_aspace` 15 assertion gagal |
+| owner check free-retired | `test_aspace` 13 assertion gagal |
 
 ## Temuan yang ditunda (status N7.7.6)
 

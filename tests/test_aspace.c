@@ -638,6 +638,140 @@ static void test_teardown_validation(void)
     CHECK_EQ(g_live, live1 - 1);
 }
 
+/* ---- N8.4.3.5.4.4: negative control claim & free-retired ------------- */
+
+typedef struct {
+    uint64_t root;
+    uint32_t gen;
+    uint8_t state;
+    wos_task_id_t owner;
+    int filled;
+} nc_snap_t;
+
+static void nc_snap(uint32_t slot, nc_snap_t *s)
+{
+    s->root = 0;
+    s->gen = 0;
+    s->state = 0;
+    s->owner = 0;
+    s->filled = aspace_peek(slot, &s->root, &s->gen, &s->state, &s->owner);
+}
+
+static int nc_same(const nc_snap_t *x, const nc_snap_t *y)
+{
+    return x->root == y->root && x->gen == y->gen && x->state == y->state &&
+           x->owner == y->owner && x->filled == y->filled;
+}
+
+/* Tidak ada slot yang tertinggal RETIRED. */
+static int nc_no_retired(void)
+{
+    for (uint32_t i = 0; i < WOS_ASPACE_MAX; i++) {
+        uint32_t g = 0;
+        uint8_t st = 0;
+        (void)aspace_peek(i, 0, &g, &st, 0);
+        if (st == WOS_ASPACE_RETIRED)
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * NC2 (handle salah), NC3 (PID salah), NC4 (expected root salah) pada
+ * aspace_claim_teardown, dan NC5 (record/owner salah) pada
+ * aspace_free_retired. Setiap penolakan harus membiarkan registry identik.
+ */
+static void test_nc_claim_free(void)
+{
+    env_reset();
+    int live0 = g_live;
+
+    aspace_t a;
+    CHECK_EQ(aspace_create(&a), 1);
+    uint64_t root = root_of(&a);
+    CHECK_EQ(aspace_claim_owner(&a, TEARDOWN_PID, 0), 1);
+
+    nc_snap_t before;
+    nc_snap(a.slot, &before);
+    CHECK_EQ(before.state, WOS_ASPACE_LIVE);
+    CHECK_EQ(before.owner, TEARDOWN_PID);
+    CHECK_EQ(before.root, root);
+
+    aspace_t h;
+    h.slot = WOS_ASPACE_SLOT_NONE;
+    h.gen = 0;
+
+    /* NC2: slot lain (FREE) dan generation salah. */
+    CHECK_EQ(aspace_claim_teardown(a.slot + 1u, a.gen, TEARDOWN_PID, root, &h), 0);
+    CHECK_EQ(h.slot, WOS_ASPACE_SLOT_NONE);
+    nc_snap_t after;
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&before, &after));
+
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen + 1u, TEARDOWN_PID, root, &h), 0);
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&before, &after));
+
+    /* NC3: PID salah (dan PID nol). */
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID + 1u, root, &h), 0);
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&before, &after));
+    CHECK_EQ(after.owner, TEARDOWN_PID); /* ownership tidak berpindah */
+
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, 0, root, &h), 0);
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&before, &after));
+
+    /* NC4: expected root salah. */
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root ^ 0x1000u, &h), 0);
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&before, &after));
+    CHECK_EQ(page_used(root), 1);
+    CHECK_EQ(g_live, live0 + 1);
+    CHECK(nc_no_retired() == 1);
+
+    /* Operasi valid setelah negative control tetap berhasil. */
+    CHECK_EQ(aspace_claim_teardown(a.slot, a.gen, TEARDOWN_PID, root, &h), 1);
+    CHECK_EQ(h.slot, a.slot);
+    CHECK_EQ(h.gen, a.gen);
+
+    nc_snap_t retired;
+    nc_snap(a.slot, &retired);
+    CHECK_EQ(retired.state, WOS_ASPACE_RETIRED);
+    CHECK_EQ(retired.owner, TEARDOWN_PID); /* owner dipertahankan */
+    CHECK_EQ(retired.root, root);
+    CHECK_EQ(g_live, live0 + 1);
+
+    /* NC5: free-retired dengan owner salah, generation salah, slot salah. */
+    int live1 = g_live;
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID + 1u), 0);
+    CHECK_EQ(aspace_free_retired(&h, 0), 0);
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&retired, &after)); /* tetap RETIRED, owner tetap */
+    CHECK_EQ(g_live, live1);
+    CHECK_EQ(page_used(root), 1);
+
+    aspace_t stale = {h.slot, h.gen + 3u};
+    CHECK_EQ(aspace_free_retired(&stale, TEARDOWN_PID), 0);
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&retired, &after));
+    CHECK_EQ(g_live, live1);
+
+    aspace_t far = {WOS_ASPACE_MAX + 2u, h.gen};
+    CHECK_EQ(aspace_free_retired(&far, TEARDOWN_PID), 0);
+    CHECK_EQ(g_live, live1);
+
+    /* Record yang sah menyelesaikan reclamation; PMM kembali ke baseline. */
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 1);
+    CHECK_EQ(g_live, live0);
+    CHECK(nc_no_retired() == 1);
+    CHECK_EQ(aspace_destroy(&a), 0); /* handle sudah tidak valid */
+
+    /* Double free ditolak. */
+    CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 0);
+    CHECK_EQ(g_live, live0);
+}
+
 /* ---------------------------- rollback ------------------------------- *//* ---------------------------- rollback ------------------------------- */
 
 static void test_destroy_rollback(void)
@@ -763,6 +897,7 @@ int main(void)
     test_free_retired_ref_blocks();
     test_claim_requires_live();
     test_teardown_validation();
+    test_nc_claim_free();
     test_destroy_rollback();
     test_mapping_isolation();
     test_stress_cycles();
