@@ -92,6 +92,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-paging.log") (page table)"
     || { cat "$CI/test-vmm-root.log"; fail "unit test pemetaan berakar gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-root.log") (vmm root: isolasi, validasi, rollback, unmap)"
 
+"$ROOT/build/test_vmm_guard.exe" > "$CI/test-vmm-guard.log" 2>&1 \
+    || { cat "$CI/test-vmm-guard.log"; fail "unit test guard VMM gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-guard.log") (vmm guard: shared slot, range kanonik)"
+
 "$ROOT/build/test_aspace.exe" > "$CI/test-aspace.log" 2>&1 \
     || { cat "$CI/test-aspace.log"; fail "unit test address space gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-aspace.log") (aspace: create, isolasi, destroy, rollback, stress)"

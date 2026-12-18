@@ -3979,6 +3979,26 @@ menggagalkan assertion.
 - Tidak ada demand paging, COW, atau ELF loader.
 - Reklamasi hanya lewat teardown; tidak ada API unbind.
 
+## N8.4.3.6 — Guard shared-slot dan validasi range VMM
+
+Guard di lapisan VMM (`kernel/src/vmm_guard.c`), dijalankan sebelum satu
+tabel pun disentuh:
+
+- Root kernel bebas memakai `PML4[0]` dan `PML4[511]`.
+- Root privat: `PML4[511]` **selalu** ditolak (setengah kernel); `PML4[0]`
+  ditolak selama child-table-nya masih menunjuk tabel fisik yang sama dengan
+  kernel root. Setelah `aspace_create` berhenti menyalin `l4[0]` (N8.4.4),
+  slot 0 otomatis menjadi privat tanpa mengubah `vmm.c`.
+- Range divalidasi di muka: alignment VA/PA, overflow VA/PA/`pages*4096`,
+  kanonik pada kedua endpoint, half yang sama (tidak melintasi canonical
+  hole), dan seluruh indeks PML4 yang dilewati.
+
+`vmm_*_into` tetap menerima `root_phys` mentah dan **tidak** memvalidasi
+ownership — validasi kepemilikan hanya ada di lapisan `aspace_*`. Guard ini
+melindungi integritas subtree bersama, bukan kepemilikan root. Primitive
+`paging_*_into` tidak berubah dan tetap memerlukan root yang sudah
+tervalidasi oleh pemanggil.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

@@ -17,6 +17,8 @@
 #include "wos/cpu.h"
 #include "wos/heap.h"
 #include "wos/log.h"
+#include "vmm_guard.h"
+
 #include "wos/paging.h"
 #include "wos/string.h"
 #include "wos/vmm.h"
@@ -346,9 +348,13 @@ int vmm_validate(const vmm_state_t *st, pmm_t *pmm, const wos_bootinfo_t *bi)
     return 1;
 }
 
+/* Root kernel yang sedang aktif; dipakai guard shared-slot (N8.4.3.6). */
+static uint64_t g_kernel_root;
+
 void vmm_switch(vmm_state_t *st)
 {
     uint64_t cr3 = st->new_cr3;
+    g_kernel_root = cr3;
     __asm__ volatile("movq %0, %%cr3" ::"r"(cr3) : "memory");
     st->switched = 1;
 }
@@ -418,6 +424,11 @@ int vmm_map_phys_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t pa,
         return 0;
     if (va + bytes < va || pa + bytes < pa)
         return 0; /* overflow */
+    /* N8.4.3.6: guard shared-slot + validasi range sebelum tabel disentuh. */
+    if (!vmm_pa_range_ok(pa, bytes))
+        return 0;
+    if (!vmm_va_range_ok(root_phys, g_kernel_root, va, bytes))
+        return 0;
 
     paging_alloc_t al = {vmm_tbl_alloc, vmm_tbl_release, pmm};
     uint64_t pages = 0;
@@ -462,6 +473,8 @@ int vmm_map_range_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t byt
         *tables_out = 0;
     if (pmm == 0 || bytes == 0)
         return 0;
+    if (!vmm_va_range_ok(root_phys, g_kernel_root, va, bytes))
+        return 0;
 
     paging_alloc_t al = {vmm_tbl_alloc, vmm_tbl_release, pmm};
     uint64_t pages = 0;
@@ -501,6 +514,11 @@ int vmm_map_range_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t byt
 
 uint64_t vmm_unmap_into(uint64_t root_phys, uint64_t va, uint64_t pages)
 {
+    if (pages == 0 || pages > (UINT64_MAX / WOS_PAGE_SIZE))
+        return 0;
+    if (!vmm_va_range_ok(root_phys, g_kernel_root, va, pages * WOS_PAGE_SIZE))
+        return 0;
+
     uint64_t done = 0;
     for (uint64_t i = 0; i < pages; i++) {
         if (!paging_unmap4k_into(root_phys, va + i * WOS_PAGE_SIZE))

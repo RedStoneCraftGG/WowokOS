@@ -2814,8 +2814,9 @@ hardware fisik, VMware, atau SMP.
 | `test_preempt.exe` | **392** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
+| `test_vmm_guard.exe` | 37 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 14565 assertion, 0 gagal** |
+| **Total** | **31 suite / 14602 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3587,6 +3588,30 @@ CR3 dan stack nyata dibuktikan di QEMU oleh `cr3_demo` — termasuk
 `cr3_guard_blocked = 1` yang memakai pemindai referensi produksi — dan
 `bound_demo`. Batasan arsitektur (kernel stack, IPC/sync, ring-3, identity
 mapping, satu AS per process) dirangkum di README bagian N8.4.3.
+
+## N8.4.3.6 — Guard shared-slot dan validasi range VMM (CLOSED)
+
+Guard di lapisan VMM (`vmm.c` + `vmm_guard.c`) sebelum tabel disentuh:
+
+- `vmm_slot_forbidden()`: root kernel bebas; root privat `PML4[511]` **selalu**
+  ditolak; root privat `PML4[0]` ditolak selama child-table masih shared
+  (alamat fisik sama dengan kernel root).
+- `vmm_va_range_ok()`: alignment VA, non-zero bytes, overflow VA, kanonik
+  kedua endpoint, half yang sama (tidak melintasi canonical hole), dan seluruh
+  indeks PML4 yang dilewati.
+- `vmm_pa_range_ok()`: alignment dan overflow PA.
+
+| Kasus | Hasil |
+|---|---|
+| kernel di `PML4[0]`/`PML4[511]` | diterima |
+| privat di `PML4[511]` (child cocok atau tidak) | ditolak |
+| privat di `PML4[0]` saat shared | ditolak |
+| privat di `PML4[0]` setelah privat | diterima |
+| range lintas canonical hole / non-kanonik | ditolak tanpa perubahan tabel |
+| overflow VA/PA, alignment salah, bytes 0 | ditolak |
+
+Mutation: menghapus hard rule 511 -> 4 assertion gagal; menghapus canonical-half
+check -> 1 assertion gagal.
 
 ## Temuan yang ditunda (status N7.7.6)
 
