@@ -701,12 +701,21 @@ static void test_nc_claim_free(void)
     h.slot = WOS_ASPACE_SLOT_NONE;
     h.gen = 0;
 
-    /* NC2: slot lain (FREE) dan generation salah. */
-    CHECK_EQ(aspace_claim_teardown(a.slot + 1u, a.gen, TEARDOWN_PID, root, &h), 0);
+    /* NC2: slot lain (FREE) dan generation salah. Snapshot KEDUA slot. */
+    uint32_t other_slot = a.slot + 1u;
+    CHECK(other_slot < WOS_ASPACE_MAX);
+    nc_snap_t other_before, other_after;
+    nc_snap(other_slot, &other_before);
+    CHECK_EQ(other_before.state, WOS_ASPACE_FREE);
+    CHECK_EQ(other_before.filled, 0);
+
+    CHECK_EQ(aspace_claim_teardown(other_slot, a.gen, TEARDOWN_PID, root, &h), 0);
     CHECK_EQ(h.slot, WOS_ASPACE_SLOT_NONE);
     nc_snap_t after;
     nc_snap(a.slot, &after);
     CHECK(nc_same(&before, &after));
+    nc_snap(other_slot, &other_after);
+    CHECK(nc_same(&other_before, &other_after)); /* slot tujuan tidak tersentuh */
 
     CHECK_EQ(aspace_claim_teardown(a.slot, a.gen + 1u, TEARDOWN_PID, root, &h), 0);
     nc_snap(a.slot, &after);
@@ -761,8 +770,30 @@ static void test_nc_claim_free(void)
     CHECK_EQ(aspace_free_retired(&far, TEARDOWN_PID), 0);
     CHECK_EQ(g_live, live1);
 
+    /*
+     * NC5b: record menunjuk slot VALID lain di dalam registry (LIVE, bukan
+     * RETIRED). Slot tujuan harus tetap identik dan tidak ada halaman yang
+     * dibebaskan.
+     */
+    aspace_t b;
+    CHECK_EQ(aspace_create(&b), 1);
+    CHECK_EQ(aspace_is_valid(&b), 1);
+    int live2 = g_live;
+    nc_snap_t b_before, b_after;
+    nc_snap(b.slot, &b_before);
+    CHECK_EQ(b_before.state, WOS_ASPACE_LIVE);
+
+    aspace_t wrong = {b.slot, b.gen};
+    CHECK_EQ(aspace_free_retired(&wrong, TEARDOWN_PID), 0);
+    nc_snap(b.slot, &b_after);
+    CHECK(nc_same(&b_before, &b_after));   /* slot tujuan identik */
+    nc_snap(a.slot, &after);
+    CHECK(nc_same(&retired, &after));      /* slot RETIRED asli identik */
+    CHECK_EQ(g_live, live2);               /* tidak ada halaman dibebaskan */
+
     /* Record yang sah menyelesaikan reclamation; PMM kembali ke baseline. */
     CHECK_EQ(aspace_free_retired(&h, TEARDOWN_PID), 1);
+    CHECK_EQ(aspace_destroy(&b), 1); /* b belum dimiliki: destroy sah */
     CHECK_EQ(g_live, live0);
     CHECK(nc_no_retired() == 1);
     CHECK_EQ(aspace_destroy(&a), 0); /* handle sudah tidak valid */

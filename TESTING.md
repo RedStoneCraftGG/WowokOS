@@ -2809,13 +2809,13 @@ hardware fisik, VMware, atau SMP.
 
 | Suite | Assertion |
 |---|---|
-| `test_aspace.exe` | **900** |
+| `test_aspace.exe` | **912** |
 | `test_process.exe` | **2223** |
 | `test_preempt.exe` | **392** |
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **30 suite / 14553 assertion, 0 gagal** |
+| **Total** | **30 suite / 14565 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
