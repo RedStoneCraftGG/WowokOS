@@ -3993,6 +3993,10 @@ tabel pun disentuh:
   kanonik pada kedua endpoint, half yang sama (tidak melintasi canonical
   hole), dan seluruh indeks PML4 yang dilewati.
 
+Root privat juga boleh memakai indeks high half `256..510` (VA kanonik
+`0xFFFF_8000_0000_0000` ke atas) — dibuktikan `high_half_demo` pada
+`PML4[300]`: map, walk, unmap, PMM kembali ke baseline.
+
 `vmm_*_into` tetap menerima `root_phys` mentah dan **tidak** memvalidasi
 ownership — validasi kepemilikan hanya ada di lapisan `aspace_*`. Guard ini
 melindungi integritas subtree bersama, bukan kepemilikan root. Primitive

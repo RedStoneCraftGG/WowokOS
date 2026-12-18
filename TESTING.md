@@ -3613,6 +3613,12 @@ Guard di lapisan VMM (`vmm.c` + `vmm_guard.c`) sebelum tabel disentuh:
 Mutation: menghapus hard rule 511 -> 4 assertion gagal; menghapus canonical-half
 check -> 1 assertion gagal.
 
+QEMU `high_half_demo` (`-DWOS_DEMO_HIGH`): root privat memetakan `PML4[300]`
+(VA `0xFFFF960000000000`), walk mengembalikan PA yang benar, unmap
+menghilangkannya, subtree bersama tidak berubah, PMM kembali ke baseline.
+Marker: `high_half_demo_ok = 1`, `high_half_idx = 300`, `high_half_map_ok = 1`,
+`high_half_unmap_ok = 1`, `high_half_pmm_ok = 1`.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |

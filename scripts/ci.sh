@@ -759,6 +759,26 @@ grep -q "aspace_tables_freed = 4" "$ASPNORM" || fail "tabel privat tidak dibebas
 ok "aspace: root kedua dibuat+dipetakan+dihancurkan, PMM kembali ke baseline"
 
 # ---------------------------------------------------------------- #
+# N8.4.3.6 F2: root privat pada PML4 high half (indeks 256..510).
+step "high-half: mapping root privat di PML4[300] (demo build)"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_HIGH" bash "$ROOT/build.sh" \
+    > "$CI/build-high.log" 2>&1 \
+    || { tail -20 "$CI/build-high.log"; fail "build demo high-half gagal"; }
+HGHLOG="$CI/serial-high.log"
+HGHNORM="$CI/serial-high.norm"
+boot "$HGHLOG"
+hghrc=$?
+sed 's/\r$//' "$HGHLOG" > "$HGHNORM"
+[ "$hghrc" -eq 33 ] || fail "high-half: exit $hghrc, bukan 33"
+grep -q '^BOOTOK$' "$HGHNORM" || fail "high-half: BOOTOK tidak muncul"
+grep -q "high_half_demo_ok = 1" "$HGHNORM" || fail "mapping high half gagal"
+grep -q "high_half_idx = 300" "$HGHNORM" || fail "indeks PML4 bukan 300"
+grep -q "high_half_map_ok = 1" "$HGHNORM" || fail "walk setelah map gagal"
+grep -q "high_half_unmap_ok = 1" "$HGHNORM" || fail "unmap tidak menghilangkan mapping"
+grep -q "high_half_pmm_ok = 1" "$HGHNORM" || fail "PMM tidak kembali ke baseline"
+ok "high-half: PML4[300] map+walk+unmap, PMM baseline"
+
+# ---------------------------------------------------------------- #
 # N8.4.3.4.3: CR3 benar-benar berpindah. Dua address space dengan mapping
 # privat di VA yang sama; root kernel tidak punya VA itu, jadi bila CR3 tidak
 # berpindah task akan fault saat membacanya.
