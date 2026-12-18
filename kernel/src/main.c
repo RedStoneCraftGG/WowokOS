@@ -2960,63 +2960,109 @@ static volatile int g_high_demo_ok;
 static volatile int g_high_demo_map_ok;
 static volatile int g_high_demo_unmap_ok;
 static volatile int g_high_demo_pmm_ok;
+static volatile int g_high_demo_cleanup_ok;
 static volatile uint64_t g_high_demo_idx;
 
 static void high_half_demo(void)
 {
     pmm_t *pmm = (pmm_t *)mem_pmm();
     int ok = 1;
+    int cleanup_ok = 1;
     g_high_demo_ok = 0;
     g_high_demo_map_ok = 0;
     g_high_demo_unmap_ok = 0;
     g_high_demo_pmm_ok = 0;
+    g_high_demo_cleanup_ok = 0;
     g_high_demo_idx = (HIGH_DEMO_VA >> 39) & 0x1FFULL;
 
     uint64_t kr = aspace_kernel_root();
     uint64_t free_before = pmm->free_pages;
 
     aspace_t a;
+    int have_a = 0;
     uint64_t a_root = 0;
-    ok = ok && aspace_create(&a) == 1;
-    ok = ok && aspace_root_of(&a, &a_root) == 1;
-    if (!ok)
-        return;
+    uint64_t data = 0;
 
-    ok = ok && a_root != kr;
-    ok = ok && g_high_demo_idx >= 256ULL && g_high_demo_idx <= 510ULL;
+    if (aspace_create(&a) == 1)
+        have_a = 1;
+    else
+        ok = 0;
 
-    const uint64_t *kl4 = (const uint64_t *)(uintptr_t)kr;
-    const uint64_t *al4 = (const uint64_t *)(uintptr_t)a_root;
-    uint64_t sh511 = al4[511];
-    uint64_t sh0 = al4[0];
-
-    uint64_t data = pmm_alloc(pmm);
-    ok = ok && data != 0;
     if (ok) {
-        uint64_t tables = 0;
-        ok = ok && vmm_map_phys_into(pmm, a_root, HIGH_DEMO_VA, data,
-                                     WOS_PAGE_SIZE, PTE_P | PTE_RW | PTE_NX,
-                                     0, &tables) == 1;
-        uint64_t pa = 0;
-        ok = ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &pa, 0) == 1;
-        ok = ok && pa == data;
-        ok = ok && (al4[g_high_demo_idx] & PTE_P) != 0;
-        g_high_demo_map_ok = ok ? 1 : 0;
-
-        ok = ok && vmm_unmap_into(a_root, HIGH_DEMO_VA, 1) == 1;
-        uint64_t gone = 0;
-        ok = ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &gone, 0) == 0;
-        g_high_demo_unmap_ok = ok ? 1 : 0;
-
-        /* Subtree bersama tidak tersentuh. */
-        ok = ok && al4[511] == sh511;
-        ok = ok && al4[0] == sh0;
-        ok = ok && kl4[511] == sh511;
+#ifdef WOS_FAULT_HIGH_ROOT
+        ok = 0; /* simulasi aspace_root_of() gagal setelah create */
+#else
+        if (aspace_root_of(&a, &a_root) != 1)
+            ok = 0;
+#endif
     }
 
+    if (ok) {
+        ok = ok && a_root != kr;
+        ok = ok && g_high_demo_idx >= 256ULL && g_high_demo_idx <= 510ULL;
+    }
+
+    if (ok) {
+        const uint64_t *kl4 = (const uint64_t *)(uintptr_t)kr;
+        const uint64_t *al4 = (const uint64_t *)(uintptr_t)a_root;
+        uint64_t sh511 = al4[511];
+        uint64_t sh0 = al4[0];
+
+        data = pmm_alloc(pmm);
+#ifdef WOS_FAULT_HIGH_DATA
+        /* simulasi kegagalan alokasi halaman data */
+        if (data != 0) {
+            (void)pmm_free(pmm, data, 1);
+            data = 0;
+        }
+#endif
+        if (data == 0) {
+            ok = 0;
+        } else {
+            uint64_t tables = 0;
+            int mapped = 1;
+#ifdef WOS_FAULT_HIGH_MAP
+            mapped = 0; /* simulasi kegagalan mapping */
+#else
+            if (vmm_map_phys_into(pmm, a_root, HIGH_DEMO_VA, data,
+                                  WOS_PAGE_SIZE, PTE_P | PTE_RW | PTE_NX,
+                                  0, &tables) != 1)
+                mapped = 0;
+#endif
+            if (mapped) {
+                uint64_t pa = 0;
+                ok = ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &pa, 0) == 1;
+                ok = ok && pa == data;
+                ok = ok && (al4[g_high_demo_idx] & PTE_P) != 0;
+                g_high_demo_map_ok = ok ? 1 : 0;
+
+                ok = ok && vmm_unmap_into(a_root, HIGH_DEMO_VA, 1) == 1;
+                uint64_t gone = 0;
+                ok = ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &gone, 0) == 0;
+                g_high_demo_unmap_ok = ok ? 1 : 0;
+
+                /* Subtree bersama tidak tersentuh. */
+                ok = ok && al4[511] == sh511;
+                ok = ok && al4[0] == sh0;
+                ok = ok && kl4[511] == sh511;
+            } else {
+                ok = 0;
+            }
+        }
+    }
+
+    /* --- cleanup terpusat: tidak bergantung pada short-circuit ok --- */
     if (data != 0)
         (void)pmm_free(pmm, data, 1);
-    ok = ok && aspace_destroy(&a) == 1;
+    if (have_a) {
+        if (aspace_destroy(&a) != 1)
+            cleanup_ok = 0;
+        else if (aspace_is_valid(&a) != 0)
+            cleanup_ok = 0; /* tidak boleh tertinggal LIVE */
+    }
+    g_high_demo_cleanup_ok = cleanup_ok ? 1 : 0;
+    if (!cleanup_ok)
+        ok = 0;
 
     g_high_demo_pmm_ok = (pmm->free_pages == free_before) ? 1 : 0;
     ok = ok && g_high_demo_pmm_ok;
@@ -3030,6 +3076,7 @@ static void high_half_demo_dump(void)
     kprintf_kv("high_half_map_ok", (uint64_t)g_high_demo_map_ok);
     kprintf_kv("high_half_unmap_ok", (uint64_t)g_high_demo_unmap_ok);
     kprintf_kv("high_half_pmm_ok", (uint64_t)g_high_demo_pmm_ok);
+    kprintf_kv("high_half_cleanup_ok", (uint64_t)g_high_demo_cleanup_ok);
 }
 #endif /* WOS_DEMO_HIGH */
 

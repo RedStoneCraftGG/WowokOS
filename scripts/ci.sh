@@ -779,6 +779,27 @@ grep -q "high_half_pmm_ok = 1" "$HGHNORM" || fail "PMM tidak kembali ke baseline
 ok "high-half: PML4[300] map+walk+unmap, PMM baseline"
 
 # ---------------------------------------------------------------- #
+# N8.4.3.6: jalur gagal high_half_demo - cleanup tetap membebaskan.
+for hf in "ROOT:aspace_root_of gagal" "DATA:pmm_alloc gagal" "MAP:mapping gagal"; do
+    hfk="${hf%%:*}"
+    hfd="${hf#*:}"
+    step "high-half fault: $hfd (fault injection QEMU)"
+    WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_HIGH -DWOS_FAULT_HIGH_$hfk" bash "$ROOT/build.sh" \
+        > "$CI/build-high-$hfk.log" 2>&1 \
+        || { tail -20 "$CI/build-high-$hfk.log"; fail "build high-half fault $hfk gagal"; }
+    HFL="$CI/serial-high-$hfk.log"
+    HFN="$CI/serial-high-$hfk.norm"
+    boot "$HFL"
+    hfrc=$?
+    sed 's/\r$//' "$HFL" > "$HFN"
+    [ "$hfrc" -eq 33 ] || fail "high-half fault $hfk: exit $hfrc, bukan 33"
+    grep -q "high_half_demo_ok = 0" "$HFN" || fail "high-half fault $hfk: kegagalan tidak terdeteksi"
+    grep -q "high_half_cleanup_ok = 1" "$HFN" || fail "high-half fault $hfk: cleanup gagal"
+    grep -q "high_half_pmm_ok = 1" "$HFN" || fail "high-half fault $hfk: PMM tidak kembali ke baseline"
+    ok "high-half fault $hfk: kegagalan terdeteksi, cleanup bersih, PMM baseline"
+done
+
+# ---------------------------------------------------------------- #
 # N8.4.3.4.3: CR3 benar-benar berpindah. Dua address space dengan mapping
 # privat di VA yang sama; root kernel tidak punya VA itu, jadi bila CR3 tidak
 # berpindah task akan fault saat membacanya.

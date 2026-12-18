@@ -3617,7 +3617,12 @@ QEMU `high_half_demo` (`-DWOS_DEMO_HIGH`): root privat memetakan `PML4[300]`
 (VA `0xFFFF960000000000`), walk mengembalikan PA yang benar, unmap
 menghilangkannya, subtree bersama tidak berubah, PMM kembali ke baseline.
 Marker: `high_half_demo_ok = 1`, `high_half_idx = 300`, `high_half_map_ok = 1`,
-`high_half_unmap_ok = 1`, `high_half_pmm_ok = 1`.
+`high_half_unmap_ok = 1`, `high_half_pmm_ok = 1`, `high_half_cleanup_ok = 1`.
+
+Jalur gagal diuji dengan fault injection (`-DWOS_FAULT_HIGH_ROOT`, `_DATA`,
+`_MAP`): `high_half_demo_ok = 0`, `high_half_cleanup_ok = 1`,
+`high_half_pmm_ok = 1` — address space tidak tertinggal LIVE, tabel privat
+dibebaskan, PMM kembali ke baseline.
 
 ## Temuan yang ditunda (status N7.7.6)
 
