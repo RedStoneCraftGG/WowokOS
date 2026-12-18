@@ -2961,6 +2961,7 @@ static volatile int g_high_demo_map_ok;
 static volatile int g_high_demo_unmap_ok;
 static volatile int g_high_demo_pmm_ok;
 static volatile int g_high_demo_cleanup_ok;
+static volatile int g_high_demo_destroy_ok;
 static volatile uint64_t g_high_demo_idx;
 
 static void high_half_demo(void)
@@ -2973,6 +2974,7 @@ static void high_half_demo(void)
     g_high_demo_unmap_ok = 0;
     g_high_demo_pmm_ok = 0;
     g_high_demo_cleanup_ok = 0;
+    g_high_demo_destroy_ok = 0;
     g_high_demo_idx = (HIGH_DEMO_VA >> 39) & 0x1FFULL;
 
     uint64_t kr = aspace_kernel_root();
@@ -3031,15 +3033,39 @@ static void high_half_demo(void)
 #endif
             if (mapped) {
                 uint64_t pa = 0;
-                ok = ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &pa, 0) == 1;
-                ok = ok && pa == data;
-                ok = ok && (al4[g_high_demo_idx] & PTE_P) != 0;
-                g_high_demo_map_ok = ok ? 1 : 0;
+                int map_ok = 1;
+                map_ok = map_ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &pa, 0) == 1;
+                map_ok = map_ok && pa == data;
+                map_ok = map_ok && (al4[g_high_demo_idx] & PTE_P) != 0;
+#ifdef WOS_FAULT_HIGH_PREUNMAP
+                map_ok = 0; /* simulasi pemeriksaan sebelum unmap gagal */
+#endif
+                g_high_demo_map_ok = map_ok ? 1 : 0;
+                if (!map_ok)
+                    ok = 0;
 
-                ok = ok && vmm_unmap_into(a_root, HIGH_DEMO_VA, 1) == 1;
-                uint64_t gone = 0;
-                ok = ok && vmm_walk_root(a_root, HIGH_DEMO_VA, &gone, 0) == 0;
-                g_high_demo_unmap_ok = ok ? 1 : 0;
+                /*
+                 * N8.4.3.6: unmap adalah operasi cleanup, jadi TIDAK boleh
+                 * bergantung pada nilai ok. Selama mapping berhasil, unmap
+                 * selalu dijalankan; hasilnya dicatat terpisah.
+                 */
+                int unmap_res = 1;
+#ifdef WOS_FAULT_HIGH_UNMAP
+                unmap_res = 0; /* simulasi vmm_unmap_into() gagal */
+#else
+                if (vmm_unmap_into(a_root, HIGH_DEMO_VA, 1) != 1)
+                    unmap_res = 0;
+#endif
+                if (unmap_res) {
+                    uint64_t gone = 0;
+                    int gone_ok = (vmm_walk_root(a_root, HIGH_DEMO_VA, &gone, 0) == 0);
+                    g_high_demo_unmap_ok = gone_ok ? 1 : 0;
+                    if (!gone_ok)
+                        ok = 0;
+                } else {
+                    g_high_demo_unmap_ok = 0;
+                    ok = 0;
+                }
 
                 /* Subtree bersama tidak tersentuh. */
                 ok = ok && al4[511] == sh511;
@@ -3051,15 +3077,25 @@ static void high_half_demo(void)
         }
     }
 
-    /* --- cleanup terpusat: tidak bergantung pada short-circuit ok --- */
-    if (data != 0)
-        (void)pmm_free(pmm, data, 1);
+    /*
+     * --- cleanup terpusat: tidak bergantung pada short-circuit ok ---
+     * Urutan aman: address space dihancurkan LEBIH DULU. Bila unmap gagal,
+     * PTE bisa masih aktif; aspace_destroy membebaskan tabel privat (termasuk
+     * PTE itu) sehingga halaman data tidak pernah dibebaskan selagi masih
+     * dapat dijangkau oleh address space tersebut.
+     */
+    int destroy_ok = 1;
     if (have_a) {
         if (aspace_destroy(&a) != 1)
-            cleanup_ok = 0;
+            destroy_ok = 0;
         else if (aspace_is_valid(&a) != 0)
-            cleanup_ok = 0; /* tidak boleh tertinggal LIVE */
+            destroy_ok = 0; /* tidak boleh tertinggal LIVE */
     }
+    g_high_demo_destroy_ok = destroy_ok;
+    if (!destroy_ok)
+        cleanup_ok = 0;
+    if (data != 0)
+        (void)pmm_free(pmm, data, 1);
     g_high_demo_cleanup_ok = cleanup_ok ? 1 : 0;
     if (!cleanup_ok)
         ok = 0;
@@ -3077,6 +3113,7 @@ static void high_half_demo_dump(void)
     kprintf_kv("high_half_unmap_ok", (uint64_t)g_high_demo_unmap_ok);
     kprintf_kv("high_half_pmm_ok", (uint64_t)g_high_demo_pmm_ok);
     kprintf_kv("high_half_cleanup_ok", (uint64_t)g_high_demo_cleanup_ok);
+    kprintf_kv("high_half_destroy_ok", (uint64_t)g_high_demo_destroy_ok);
 }
 #endif /* WOS_DEMO_HIGH */
 

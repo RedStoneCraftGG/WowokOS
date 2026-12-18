@@ -780,7 +780,7 @@ ok "high-half: PML4[300] map+walk+unmap, PMM baseline"
 
 # ---------------------------------------------------------------- #
 # N8.4.3.6: jalur gagal high_half_demo - cleanup tetap membebaskan.
-for hf in "ROOT:aspace_root_of gagal" "DATA:pmm_alloc gagal" "MAP:mapping gagal"; do
+for hf in "ROOT:aspace_root_of gagal" "DATA:pmm_alloc gagal" "MAP:mapping gagal" "PREUNMAP:pemeriksaan sebelum unmap gagal" "UNMAP:unmap gagal"; do
     hfk="${hf%%:*}"
     hfd="${hf#*:}"
     step "high-half fault: $hfd (fault injection QEMU)"
@@ -796,6 +796,11 @@ for hf in "ROOT:aspace_root_of gagal" "DATA:pmm_alloc gagal" "MAP:mapping gagal"
     grep -q "high_half_demo_ok = 0" "$HFN" || fail "high-half fault $hfk: kegagalan tidak terdeteksi"
     grep -q "high_half_cleanup_ok = 1" "$HFN" || fail "high-half fault $hfk: cleanup gagal"
     grep -q "high_half_pmm_ok = 1" "$HFN" || fail "high-half fault $hfk: PMM tidak kembali ke baseline"
+    grep -q "high_half_destroy_ok = 1" "$HFN" || fail "high-half fault $hfk: destroy gagal"
+    case "$hfk" in
+        PREUNMAP) grep -q "high_half_unmap_ok = 1" "$HFN" || fail "PREUNMAP: unmap tidak dijalankan setelah pemeriksaan gagal" ;;
+        UNMAP)    grep -q "high_half_unmap_ok = 0" "$HFN" || fail "UNMAP: kegagalan unmap tidak terdeteksi" ;;
+    esac
     ok "high-half fault $hfk: kegagalan terdeteksi, cleanup bersih, PMM baseline"
 done
 

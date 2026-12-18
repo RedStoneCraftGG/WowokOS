@@ -3620,9 +3620,13 @@ Marker: `high_half_demo_ok = 1`, `high_half_idx = 300`, `high_half_map_ok = 1`,
 `high_half_unmap_ok = 1`, `high_half_pmm_ok = 1`, `high_half_cleanup_ok = 1`.
 
 Jalur gagal diuji dengan fault injection (`-DWOS_FAULT_HIGH_ROOT`, `_DATA`,
-`_MAP`): `high_half_demo_ok = 0`, `high_half_cleanup_ok = 1`,
+`_MAP`, `_PREUNMAP`, `_UNMAP`): `high_half_demo_ok = 0`,
+`high_half_destroy_ok = 1`, `high_half_cleanup_ok = 1`,
 `high_half_pmm_ok = 1` — address space tidak tertinggal LIVE, tabel privat
-dibebaskan, PMM kembali ke baseline.
+dibebaskan, PMM kembali ke baseline. `PREUNMAP` memastikan unmap tetap
+dijalankan walau pemeriksaan sebelum unmap gagal (`unmap_ok = 1`); `UNMAP`
+memastikan kegagalan unmap terdeteksi (`unmap_ok = 0`) dan cleanup tetap
+membebaskan AS sebelum halaman data.
 
 ## Temuan yang ditunda (status N7.7.6)
 
