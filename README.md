@@ -3258,9 +3258,10 @@ hilang. Tidak mengekspos pointer TCB, alokasi stack, atau context.
 ### Batas
 
 - **Tidak ada cleanup IPC/sync otomatis**: tidak ada pelacakan kepemilikan.
-- **Tidak ada address space atau kernel stack** pada tahap ini;
+- **Tidak ada address space atau kernel stack** pada tahap ini (.5.2);
   `aspace_pml4`/`kstack_va` selalu 0 dan teardown bersifat no-op
-  (`proc_teardown_unsupported` harus 0).
+  (`proc_teardown_unsupported` harus 0). *Diperbarui di .5.4.2: address space
+  kini dimiliki process dan direklamasi teardown; `kstack_va` tetap selalu 0.*
 - Tidak ada syscall baru; ABI syscall tidak berubah.
 
 ## N8.4.2.3 — Exit status dan state machine process
@@ -3909,6 +3910,74 @@ memakai root miliknya (O5).
 memakai `aa`/`ab`, fase 2 membuat `aa2`/`ab2` baru setelah reklamasi fase 1,
 fase 3 memverifikasi address space sudah direklamasi teardown (bukan
 `aspace_destroy`). `bound_demo` tidak berubah.
+
+## N8.4.3 — Ringkasan arsitektur address space (CLOSED)
+
+### Siklus hidup registry
+
+```
+create -> LIVE --claim_teardown--> RETIRED --free_retired--> FREE (gen++)
+```
+
+- `FREE`: slot bebas; generation naik setiap reklamasi sehingga handle lama
+  tidak pernah valid kembali.
+- `LIVE`: root terpetakan. `owner_pid` boleh 0 (belum dimiliki) atau PID pemilik.
+- `RETIRED`: diklaim untuk teardown; hanya `aspace_free_retired()` yang boleh
+  membebaskannya.
+
+### Otoritas
+
+| Otoritas | Peran |
+|---|---|
+| Registry `g_slots[]` | identitas dan lifecycle: `{slot, gen}`, root, state, `owner_pid` |
+| Record process `g_proc[]` | kepemilikan: `{aspace_slot, aspace_gen, aspace_pml4}` |
+| `proc_teardown_t` | otoritas reklamasi setelah `process_mark_dead_locked()` |
+| `t->ctx.cr3` | cache runtime untuk context switch — **bukan** otoritas |
+| `p->aspace_pml4` | cache root untuk pemeriksaan konsistensi — **bukan** otoritas reklamasi |
+
+### Transfer kepemilikan
+
+- `task_exit()` **tidak** memindahkan kepemilikan. Ia menandai task
+  `TERMINATED`, process `EXITING`, lalu beralih ke bootstrap.
+- `task_release()` / `task_reap()` menjalankan seluruh rantai secara sinkron:
+  `memset(t)` -> `process_mark_dead_locked()` -> `aspace_claim_teardown(slot,
+  gen, pid, root, &h)` (`LIVE -> RETIRED`, `owner_pid` dipertahankan) ->
+  `process_teardown()` -> `aspace_free_retired(&h, pid)`. `task_release()`
+  memanggil `process_teardown()` langsung, bukan sekadar mengubah status.
+
+### Invariant
+
+- **O5** (error 37): untuk process yang memiliki address space,
+  `p->aspace_pml4 == registry.root == t->ctx.cr3`.
+- **O9b** (error 43): `aspace_slot == NONE && t->state != UNUSED`
+  mengharuskan `t->ctx.cr3 == g_kernel_root`.
+
+### Pemeriksaan sebelum reklamasi
+
+`aspace_free_retired(handle, owner_pid)` menolak generation basi, state bukan
+`RETIRED`, root nol, dan owner yang tidak cocok. `pre_free_ok(root)` menolak
+root kernel, root yang sedang aktif (CR3 berjalan), pemindai referensi yang
+tidak terdaftar, `task_root_in_use(root)`, `process_root_in_use(root)`, root
+tidak sah, dan `PML4[1]` yang terisi. Kegagalan membiarkan slot `RETIRED`
+(leak yang tercatat, bukan pembebasan spekulatif).
+
+### Negative control dan mutation testing
+
+NC1–NC5 dan hasil mutation testing ada di `TESTING.md` (bagian N8.4.3.5.4.4):
+menghapus owner gate `aspace_destroy`, generation check claim, owner PID check
+claim, expected-root check claim, dan owner check `free_retired` semuanya
+menggagalkan assertion.
+
+### Batasan
+
+- **Kernel stack**: `kstack_va` selalu 0 dan belum dimiliki atau direklamasi;
+  teardown menghitungnya sebagai `teardown_unsupported` bila non-nol.
+- **IPC/sync**: tidak ada cleanup otomatis saat task berakhir.
+- **Ring-3** belum didukung; validasi pointer syscall belum ada.
+- **Identity mapping** `PML4[0]` masih dipertahankan.
+- **Satu address space per process**; tidak ada multi-AS atau multi-thread.
+- Tidak ada demand paging, COW, atau ELF loader.
+- Reklamasi hanya lewat teardown; tidak ada API unbind.
 
 ## Temuan yang ditunda (status N7.7.6)
 

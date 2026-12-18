@@ -3582,6 +3582,12 @@ Mutation testing (source dipulihkan setelah tiap eksperimen):
 | expected-root check claim | `test_aspace` 15 assertion gagal |
 | owner check free-retired | `test_aspace` 13 assertion gagal |
 
+Batas bukti: NC1–NC5 adalah host test (bookkeeping, registry, arena). Perpindahan
+CR3 dan stack nyata dibuktikan di QEMU oleh `cr3_demo` — termasuk
+`cr3_guard_blocked = 1` yang memakai pemindai referensi produksi — dan
+`bound_demo`. Batasan arsitektur (kernel stack, IPC/sync, ring-3, identity
+mapping, satu AS per process) dirangkum di README bagian N8.4.3.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Dampak | Status |
