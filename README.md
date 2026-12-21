@@ -4103,10 +4103,16 @@ tervalidasi oleh pemanggil.
     task dengan stack maksimum menghabiskan 1 MiB; kombinasi lain dibatasi oleh
     sisa heap, bukan oleh `WOS_TASK_STACK_MAX`.
 
-## Lisensi font
+## Lisensi
 
-`kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01** (GPLv2+ dengan
-*font embedding exception*, juga OFL 1.1). Atribusi: <https://unifoundry.com/unifont/>.
+WowokOS Next didistribusikan di bawah **GNU General Public License versi 3**
+(GPLv3). Teks lengkap ada di `LICENSE`.
+
+Pengecualian: `kernel/src/font8x16.c` dihasilkan dari **GNU Unifont 16.0.01**
+(GPLv2+ dengan *font embedding exception*, juga OFL 1.1) dan tetap tunduk pada
+ketentuan Unifont tersebut — atribusi: <https://unifoundry.com/unifont/>.
+Karena Unifont berlisensi "GPL v2 atau lebih baru", ketentuannya kompatibel
+dengan GPLv3. Rincian ada di `THIRD_PARTY.md`.
 
 ## Langkah berikutnya
 

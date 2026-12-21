@@ -3,6 +3,12 @@
  * Dihasilkan oleh tools/genfont.py dari GNU Unifont 16.0.01.
  * JANGAN diedit manual. Setiap glyph = 16 byte, satu byte per baris,
  * bit 7 adalah piksel paling kiri.
+ *
+ * Data glyph berasal dari GNU Unifont 16.0.01 (https://unifoundry.com/unifont/),
+ * berlisensi GNU GPL v2 atau lebih baru dengan GNU font embedding exception,
+ * juga tersedia di bawah SIL Open Font License 1.1. File turunan ini tunduk
+ * pada ketentuan tersebut - lihat THIRD_PARTY.md. Bagian lain proyek ini
+ * berlisensi GPLv3 - lihat LICENSE.
  */
 #include "wos/font.h"
 
