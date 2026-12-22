@@ -29,6 +29,7 @@
 #include "wos/aspace.h"
 #include "wos/mem.h"
 #include "wos/paging.h"
+#include "mmio_plan.h"
 #include "wos/pmm.h"
 #include "wos/vmm.h"
 #include "wos/panic.h"
@@ -3117,6 +3118,216 @@ static void high_half_demo_dump(void)
 }
 #endif /* WOS_DEMO_HIGH */
 
+#ifdef WOS_DEMO_PHYSMAP
+/* --- N8.4.4.1: verifikasi direct physical map PML4[511] PDPT[0..7] ---- */
+
+#define PHYSMAP_DEMO_VA 0xFFFF900000000000ULL /* PML4[288], high half */
+
+static volatile int g_pm_demo_ok;
+static volatile int g_pm_demo_struct_ok;
+static volatile int g_pm_demo_flags_ok;
+static volatile int g_pm_demo_count_ok;
+static volatile int g_pm_demo_mmio_ok;
+static volatile int g_pm_demo_priv_ok;
+static volatile int g_pm_demo_pmm_ok;
+static volatile uint64_t g_pm_demo_pages;
+static volatile uint64_t g_pm_demo_4k;
+static volatile uint64_t g_pm_demo_2m;
+
+static void physmap_demo(void)
+{
+    pmm_t *pmm = (pmm_t *)mem_pmm();
+    int ok = 1;
+    g_pm_demo_ok = 0;
+    g_pm_demo_struct_ok = 0;
+    g_pm_demo_flags_ok = 0;
+    g_pm_demo_count_ok = 0;
+    g_pm_demo_mmio_ok = 0;
+    g_pm_demo_priv_ok = 0;
+    g_pm_demo_pmm_ok = 0;
+    g_pm_demo_pages = 0;
+    g_pm_demo_4k = 0;
+    g_pm_demo_2m = 0;
+
+    uint64_t kr = aspace_kernel_root();
+    uint64_t free_before = pmm->free_pages;
+
+    const uint64_t *kl4 = (const uint64_t *)paging_phys_to_ptr(kr);
+    if (kl4 == 0)
+        return;
+
+    /* 1. struktur: PML4[0] dan PML4[511] ada, kernel image & identity utuh */
+    int struct_ok = 1;
+    struct_ok = struct_ok && (kl4[0] & PTE_P) != 0;
+    struct_ok = struct_ok && (kl4[511] & PTE_P) != 0;
+    struct_ok = struct_ok && (kl4[511] & PTE_US) == 0;
+    struct_ok = struct_ok && paging_walk(kr, (uint64_t)(uintptr_t)__kernel_text_start) != 0;
+    struct_ok = struct_ok && paging_walk(kr, 0x100000ULL) == 0x100000ULL;
+    g_pm_demo_struct_ok = struct_ok;
+
+    /* 2. seluruh entri physmap: flag, PA, state PMM, cakupan lengkap */
+    int flags_ok = 1;
+    uint64_t mapped = 0;
+    uint64_t first4k = 0, first2m = 0;
+    const uint64_t *pdpt_hi = (const uint64_t *)paging_phys_to_ptr(kl4[511] & PTE_ADDR_MASK);
+    if (pdpt_hi == 0)
+        return;
+    for (uint64_t pi = 0; pi < 8; pi++) {
+        uint64_t pe = pdpt_hi[pi];
+        if ((pe & PTE_P) == 0)
+            continue;
+        if ((pe & PTE_PS) != 0) {
+            flags_ok = 0;
+            continue;
+        }
+        const uint64_t *pd = (const uint64_t *)paging_phys_to_ptr(pe & PTE_ADDR_MASK);
+        if (pd == 0) {
+            flags_ok = 0;
+            continue;
+        }
+        for (uint64_t di = 0; di < 512; di++) {
+            uint64_t de = pd[di];
+            if ((de & PTE_P) == 0)
+                continue;
+            uint64_t base_phys = (pi << 30) | (di << 21);
+            if ((de & PTE_PS) != 0) {
+                if ((de & (PTE_P | PTE_RW | PTE_NX)) != (PTE_P | PTE_RW | PTE_NX))
+                    flags_ok = 0;
+                if ((de & (PTE_US | PTE_PCD | PTE_PWT)) != 0)
+                    flags_ok = 0;
+                if ((de & PTE_2M_MASK) != base_phys)
+                    flags_ok = 0;
+                for (uint64_t j = 0; j < 512; j++) {
+                    uint64_t pfn = (base_phys >> 12) + j;
+                    if (pfn >= pmm->pages || pmm_state(pmm, pfn) == WOS_PMM_RESERVED)
+                        flags_ok = 0;
+                }
+                mapped += 512;
+                if (first2m == 0)
+                    first2m = base_phys;
+            } else {
+                const uint64_t *pt = (const uint64_t *)paging_phys_to_ptr(de & PTE_ADDR_MASK);
+                if (pt == 0) {
+                    flags_ok = 0;
+                    continue;
+                }
+                for (uint64_t ti = 0; ti < 512; ti++) {
+                    uint64_t te = pt[ti];
+                    if ((te & PTE_P) == 0)
+                        continue;
+                    uint64_t pa = base_phys + (ti << 12);
+                    if ((te & (PTE_P | PTE_RW | PTE_NX)) != (PTE_P | PTE_RW | PTE_NX))
+                        flags_ok = 0;
+                    if ((te & (PTE_US | PTE_PCD | PTE_PWT)) != 0)
+                        flags_ok = 0;
+                    if ((te & PTE_ADDR_MASK) != pa)
+                        flags_ok = 0;
+                    uint64_t pfn = pa >> 12;
+                    if (pfn >= pmm->pages || pmm_state(pmm, pfn) == WOS_PMM_RESERVED)
+                        flags_ok = 0;
+                    mapped++;
+                    if (first4k == 0)
+                        first4k = pa;
+                }
+            }
+        }
+    }
+    g_pm_demo_pages = mapped;
+    g_pm_demo_4k = first4k;
+    g_pm_demo_2m = first2m;
+    g_pm_demo_flags_ok = flags_ok;
+
+    /* 3. cakupan: jumlah halaman terpetakan == halaman non-RESERVED PMM */
+    int count_ok = (mapped > 0 && mapped == pmm->usable_pages) ? 1 : 0;
+    count_ok = count_ok && first4k != 0 && first2m != 0;
+    g_pm_demo_count_ok = count_ok;
+
+    /* 4. MMIO / low reserve tidak punya alias WB di physmap */
+    int mmio_ok = 1;
+    mmio_ok = mmio_ok && paging_walk(kr, WOS_PHYS_MAP_BASE + 0x1000ULL) == 0;
+    mmio_ok = mmio_ok && paging_walk(kr, WOS_PHYS_MAP_BASE + 0xFEC00000ULL) == 0;
+    if (g_apic.lapic_phys != 0)
+        mmio_ok = mmio_ok && paging_walk(kr, WOS_PHYS_MAP_BASE + g_apic.lapic_phys) == 0;
+    g_pm_demo_mmio_ok = mmio_ok;
+
+    /* 5. root privat nonaktif diakses lewat resolver physmap */
+    int priv_ok = 1;
+    aspace_t a;
+    int have_a = 0;
+    uint64_t a_root = 0;
+    uint64_t data = 0;
+    if (aspace_create(&a) == 1)
+        have_a = 1;
+    else
+        priv_ok = 0;
+    if (priv_ok) {
+        if (aspace_root_of(&a, &a_root) != 1 || a_root == kr)
+            priv_ok = 0;
+    }
+    if (priv_ok) {
+        const uint64_t *al4 = (const uint64_t *)paging_phys_to_ptr(a_root);
+        if (al4 == 0)
+            priv_ok = 0;
+    }
+    if (priv_ok) {
+        data = pmm_alloc(pmm);
+        if (data == 0)
+            priv_ok = 0;
+    }
+    if (priv_ok) {
+        uint64_t tables = 0;
+        if (vmm_map_phys_into(pmm, a_root, PHYSMAP_DEMO_VA, data, WOS_PAGE_SIZE,
+                              PTE_P | PTE_RW | PTE_NX, 0, &tables) != 1)
+            priv_ok = 0;
+        uint64_t pa = 0;
+        if (priv_ok) {
+            if (vmm_walk_root(a_root, PHYSMAP_DEMO_VA, &pa, 0) != 1 || pa != data)
+                priv_ok = 0;
+        }
+        uint64_t tbl[16];
+        uint64_t n = paging_collect_tables(a_root, tbl, 16);
+        if (n == 0 || tbl[0] != a_root)
+            priv_ok = 0;
+        for (uint64_t i = 0; i < n && i < 16; i++) {
+            if (tbl[i] == 0 || (tbl[i] & 0xFFFULL) != 0 || tbl[i] >= WOS_PHYS_MAP_BYTES)
+                priv_ok = 0;
+        }
+        if (vmm_unmap_into(a_root, PHYSMAP_DEMO_VA, 1) != 1)
+            priv_ok = 0;
+        uint64_t gone = 0;
+        if (vmm_walk_root(a_root, PHYSMAP_DEMO_VA, &gone, 0) != 0)
+            priv_ok = 0;
+    }
+    if (data != 0)
+        (void)pmm_free(pmm, data, 1);
+    if (have_a) {
+        if (aspace_destroy(&a) != 1)
+            priv_ok = 0;
+        else if (aspace_is_valid(&a) != 0)
+            priv_ok = 0;
+    }
+    g_pm_demo_priv_ok = priv_ok;
+
+    g_pm_demo_pmm_ok = (pmm->free_pages == free_before) ? 1 : 0;
+    ok = struct_ok && flags_ok && count_ok && mmio_ok && priv_ok && g_pm_demo_pmm_ok;
+    g_pm_demo_ok = ok;
+}
+
+static void physmap_demo_dump(void)
+{
+    kprintf_kv("physmap_demo_ok", (uint64_t)g_pm_demo_ok);
+    kprintf_kv("physmap_struct_ok", (uint64_t)g_pm_demo_struct_ok);
+    kprintf_kv("physmap_flags_ok", (uint64_t)g_pm_demo_flags_ok);
+    kprintf_kv("physmap_count_ok", (uint64_t)g_pm_demo_count_ok);
+    kprintf_kv("physmap_mmio_ok", (uint64_t)g_pm_demo_mmio_ok);
+    kprintf_kv("physmap_priv_ok", (uint64_t)g_pm_demo_priv_ok);
+    kprintf_kv("physmap_pmm_ok", (uint64_t)g_pm_demo_pmm_ok);
+    kprintf_kv("physmap_pages", g_pm_demo_pages);
+    kprintf_kv("physmap_4k_pa", g_pm_demo_4k);
+    kprintf_kv("physmap_2m_pa", g_pm_demo_2m);
+}
+#endif /* WOS_DEMO_PHYSMAP */
+
 #ifdef WOS_DEMO_VMM_ROOT
 /* --- N8.4.3.2: bukti runtime pemetaan berakar ------------------------- */
 
@@ -3180,7 +3391,7 @@ static void vmm_demo_root(void)
     /* Reklamasi: root ini murni milik demo, jadi seluruh tabel di bawahnya
      * boleh dibebaskan (paging_collect_tables menyertakan PML4-nya). */
     uint64_t tbl[8];
-    uint64_t n = paging_collect_tables((const uint64_t *)(uintptr_t)root, tbl, 8);
+    uint64_t n = paging_collect_tables(root, tbl, 8);
     for (uint64_t i = 0; i < n; i++)
         (void)pmm_free(pmm, tbl[i], 1);
     (void)pmm_free(pmm, data, 1);
@@ -3815,8 +4026,25 @@ void kernel_main(const wos_bootinfo_t *bi)
     if (bi->memmap_desc_size != WOS_MEMDESC_SIZE)
         kpanic("ukuran descriptor memory map tidak dikenal");
 
+    /* --- N8.4.4.1: CPU + resolver bootstrap + ACPI/MADT sebelum PMM --- */
+    cpu_detect(&g_cpu);
+    klog(WOS_LOG_INFO, "CPUID selesai");
+    klog_hex(WOS_LOG_DEBUG, "cpuid_max_leaf", g_cpu.max_leaf);
+    klog_hex(WOS_LOG_DEBUG, "cpuid_max_ext_leaf", g_cpu.max_ext_leaf);
+    kprintf_kv("cpuid_max_phyaddr", g_cpu.max_phyaddr);
+    kprintf_kv("cpuid_max_phyaddr_valid", (uint64_t)g_cpu.max_phyaddr_valid);
+
+    vmm_resolver_bootstrap();
+
+    wos_acpi_t acpi = {0};
+    madt_info_t madt = {0};
+    int have_acpi = 0;
+    int have_madt = 0;
+    if ((bi->flags & WOS_BI_FLAG_ACPI) != 0)
+        have_acpi = acpi_init(&acpi, bi->rsdp_phys);
+
     /* Baru setelah kontrak valid: aktifkan SPCR dan terminal. */
-    console_platform_init(bi);
+    console_platform_init(bi, have_acpi ? &acpi : 0);
 
     console_set_color(WOS_COLOR_LIGHT_CYAN, WOS_COLOR_BLACK);
     kputs("\n");
@@ -3829,12 +4057,48 @@ void kernel_main(const wos_bootinfo_t *bi)
     kputs("[ok] BootInfo tervalidasi (magic, version, size, checksum)\n");
     console_set_color(WOS_COLOR_LIGHT_GRAY, WOS_COLOR_BLACK);
 
-    /* --- N5: fondasi CPU dan interrupt --- */
-    cpu_detect(&g_cpu);
-    klog(WOS_LOG_INFO, "CPUID selesai");
-    klog_hex(WOS_LOG_DEBUG, "cpuid_max_leaf", g_cpu.max_leaf);
-    klog_hex(WOS_LOG_DEBUG, "cpuid_max_ext_leaf", g_cpu.max_ext_leaf);
+    /* --- N8.4.4.1: MADT + kandidat halaman MMIO (sebelum alokasi PMM) --- */
+    if (have_acpi) {
+        const void *apic_tbl = acpi_find(&acpi, "APIC");
+        if (apic_tbl != 0) {
+            uint32_t len = rd32u((const uint8_t *)apic_tbl + 4);
+            have_madt = madt_parse(&madt, apic_tbl, len);
+        }
+    }
 
+    uint64_t apic_msr = 0;
+    int apic_msr_valid = 0;
+    (void)cpu_read_apic_base(&g_cpu, &apic_msr, &apic_msr_valid);
+    apic_platform_result_t apic_pr = {0};
+    apic_platform_check(cpu_has(&g_cpu, WOS_FEAT_APIC), apic_msr_valid, apic_msr,
+                        g_cpu.max_phyaddr, g_cpu.max_phyaddr_valid,
+                        have_madt ? madt.local_apic_address : 0,
+                        have_madt ? madt.address_overridden : 0, &apic_pr);
+#ifdef WOS_FAULT_PIC
+    /* fault injection: paksa APIC tidak siap -> fallback PIC */
+    apic_pr.status = WOS_APIC_BAD_ADDRESS;
+    apic_pr.phys = 0;
+#endif
+
+    mmio_page_t mmio[WOS_MMIO_PAGE_CAP];
+    int mmio_n = 0;
+    int mmio_ok = 1;
+    uint64_t lapic_mask = 0;
+    if (g_cpu.max_phyaddr_valid && g_cpu.max_phyaddr >= 36u && g_cpu.max_phyaddr <= 52u)
+        lapic_mask = ((1ULL << g_cpu.max_phyaddr) - 1ULL) & ~0xFFFULL;
+    mmio_ok = mmio_ok && mmio_collect_lapic(mmio, &mmio_n, WOS_MMIO_PAGE_CAP, apic_msr,
+                                            lapic_mask, &apic_pr, have_madt ? &madt : 0);
+    mmio_ok = mmio_ok && mmio_collect_ioapic(mmio, &mmio_n, WOS_MMIO_PAGE_CAP,
+                                             have_madt ? &madt : 0);
+    {
+        uint64_t sb = 0, sl = 0;
+        if (console_spcr_mmio_range(&sb, &sl))
+            mmio_ok = mmio_ok && mmio_add_range(mmio, &mmio_n, WOS_MMIO_PAGE_CAP, sb, sl);
+    }
+    if (!mmio_ok)
+        kpanic("daftar halaman MMIO penuh");
+
+    /* --- N5: fondasi CPU dan interrupt --- */
     gdt_init();
     klog(WOS_LOG_INFO, "GDT 64-bit + TSS terpasang (CS=0x08, DS=0x10, TR=0x18)");
 
@@ -3853,6 +4117,12 @@ void kernel_main(const wos_bootinfo_t *bi)
     /* --- N7.1: physical memory manager --- */
     if (!mem_init(bi))
         kpanic("PMM gagal diinisialisasi");
+    /* N8.4.4.1: seluruh halaman MMIO direservasi sebelum alokasi pertama. */
+    for (int i = 0; i < mmio_n; i++) {
+        if (!pmm_reserve((pmm_t *)mem_pmm(), mmio[i].page, WOS_PAGE_SIZE))
+            kpanic("reservasi halaman MMIO gagal");
+    }
+    kprintf_kv("mmio_reserved_pages", (uint64_t)mmio_n);
     if (!mem_selftest())
         kpanic("pmm self-test gagal");
     klog(WOS_LOG_INFO, "PMM siap; self-test alokasi/free/double-free lulus");
@@ -3912,16 +4182,6 @@ void kernel_main(const wos_bootinfo_t *bi)
     vmm_cache_dump(&cache);
 
     /* --- N7.5a: fondasi interrupt controller --- */
-    wos_acpi_t acpi;
-    madt_info_t madt;
-    int have_madt = 0;
-    if ((bi->flags & WOS_BI_FLAG_ACPI) != 0 && acpi_init(&acpi, bi->rsdp_phys)) {
-        const void *apic_table = acpi_find(&acpi, "APIC");
-        if (apic_table != 0) {
-            uint32_t len = rd32u((const uint8_t *)apic_table + 4);
-            have_madt = madt_parse(&madt, apic_table, len);
-        }
-    }
     if (have_madt) {
         klog(WOS_LOG_INFO, "MADT tervalidasi (signature, panjang, checksum, sub-entri)");
         dump_madt(&madt);
@@ -3940,7 +4200,7 @@ void kernel_main(const wos_bootinfo_t *bi)
      * Tidak ada sti, tidak ada unmask, tidak ada timer. Kalau APIC tidak
      * tersedia, PIC tetap dipakai dan tetap dimask. */
     int apic_ok = apic_platform_init(&g_apic, &g_cpu, have_madt ? &madt : 0,
-                                     (pmm_t *)mem_pmm());
+                                     (pmm_t *)mem_pmm(), &apic_pr);
     if (apic_ok)
         klog(WOS_LOG_INFO,
              "Local APIC + I/O APIC siap; LVT dan redirection entry dimask, IF tetap 0");
@@ -4087,6 +4347,11 @@ void kernel_main(const wos_bootinfo_t *bi)
 #ifdef WOS_DEMO_BOUND
     bound_demo();
     bound_demo_dump();
+#endif
+
+#ifdef WOS_DEMO_PHYSMAP
+    physmap_demo();
+    physmap_demo_dump();
 #endif
 
 #ifdef WOS_DEMO_HIGH

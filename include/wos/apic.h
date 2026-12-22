@@ -78,7 +78,7 @@ typedef struct {
     int ready;
     int mmio_mapped;
     uint64_t mmio_va;
-    uint32_t phys;
+    uint64_t phys;
 
     uint64_t base_msr;
     int enabled_msr;
@@ -112,15 +112,19 @@ typedef struct {
 
 typedef enum {
     WOS_APIC_OK = 0,
-    WOS_APIC_NO_CPUID,     /* CPUID tidak menyediakan APIC */
-    WOS_APIC_DISABLED,     /* IA32_APIC_BASE.EN = 0 */
-    WOS_APIC_X2APIC,       /* x2APIC aktif — belum didukung */
-    WOS_APIC_BAD_ADDRESS   /* alamat LAPIC tidak masuk akal */
+    WOS_APIC_NO_CPUID,        /* CPUID tidak menyediakan APIC */
+    WOS_APIC_DISABLED,        /* IA32_APIC_BASE.EN = 0 */
+    WOS_APIC_X2APIC,          /* x2APIC aktif — belum didukung */
+    WOS_APIC_BAD_ADDRESS,     /* alamat LAPIC tidak masuk akal */
+    WOS_APIC_MSR_UNAVAILABLE, /* CPUID tidak menyediakan MSR/APIC: MSR tidak dibaca */
+    WOS_APIC_MSR_RESERVED,    /* bit reserved IA32_APIC_BASE aktif */
+    WOS_APIC_BAD_MODE,        /* kombinasi EN=0, EXTD=1 tidak valid */
+    WOS_APIC_BAD_MAXPHYADDR   /* MAXPHYADDR malformed (di luar 36..52) */
 } apic_status_t;
 
 typedef struct {
     apic_status_t status;
-    uint32_t phys;
+    uint64_t phys;
     int madt_mismatch; /* MADT dan MSR berbeda */
     int used_override; /* memakai entri Local APIC Address Override */
 } apic_platform_result_t;
@@ -131,8 +135,10 @@ const char *apic_status_name(apic_status_t s);
  * Menentukan alamat fisik Local APIC dari CPUID + IA32_APIC_BASE + MADT.
  * Murni: seluruh masukan diberikan pemanggil.
  */
-void apic_platform_check(int cpuid_apic, uint64_t apic_base_msr, uint32_t madt_addr,
-                         int madt_addr_overridden, apic_platform_result_t *out);
+void apic_platform_check(int cpuid_apic, int msr_valid, uint64_t apic_base_msr,
+                         uint32_t max_phyaddr, int max_phyaddr_valid,
+                         uint64_t madt_addr, int madt_addr_overridden,
+                         apic_platform_result_t *out);
 
 /* 1 bila alamat I/O APIC dari MADT layak dipetakan. */
 int apic_ioapic_addr_valid(uint32_t addr);

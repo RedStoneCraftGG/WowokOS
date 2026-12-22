@@ -90,6 +90,8 @@ void cpu_detect(wos_cpu_t *c)
     c->f_ebx = c->f_edx = c->f_ecx = c->e_edx = c->e_ecx = 0;
     c->x_ebx = c->x_ecx = c->x_edx = 0;
     c->has_leaf1 = c->has_ext = c->has_leaf7 = 0;
+    c->max_phyaddr = 36;
+    c->max_phyaddr_valid = 1;
 
     cpuid(0, 0, &a, &b, &cc, &d);
     c->max_leaf = a;
@@ -131,6 +133,41 @@ void cpu_detect(wos_cpu_t *c)
         c->x_edx = d;
         c->has_leaf7 = 1;
     }
+
+    /* N8.4.4.1: MAXPHYADDR. Leaf tidak tersedia -> fallback 36 (minimum
+     * arsitektural x86-64). Leaf tersedia tetapi nilainya di luar 36..52 ->
+     * malformed, ditandai tidak valid (tidak di-clamp, tidak dianggap 36). */
+    if (c->has_ext && c->max_ext_leaf >= 0x80000008u) {
+        cpuid(0x80000008u, 0, &a, &b, &cc, &d);
+        uint32_t mp = a & 0xFFu;
+        if (mp >= 36u && mp <= 52u) {
+            c->max_phyaddr = mp;
+            c->max_phyaddr_valid = 1;
+        } else {
+            c->max_phyaddr = 0;
+            c->max_phyaddr_valid = 0;
+        }
+    }
+}
+
+int cpu_read_apic_base(const wos_cpu_t *c, uint64_t *out, int *valid)
+{
+    if (out)
+        *out = 0;
+    if (valid)
+        *valid = 0;
+    if (c == 0)
+        return 0;
+    if (!cpu_has(c, WOS_FEAT_APIC))
+        return 0;
+    if (!cpu_has(c, WOS_FEAT_MSR))
+        return 0;
+    uint64_t v = cpu_read_msr(0x1Bu);
+    if (out)
+        *out = v;
+    if (valid)
+        *valid = 1;
+    return 1;
 }
 
 int cpu_has(const wos_cpu_t *c, int feat)

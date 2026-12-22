@@ -13,8 +13,10 @@ int vmm_child_shared(uint64_t root, uint64_t kernel_root, uint32_t idx)
     if (root == 0 || kernel_root == 0 || idx > 511)
         return 0;
 
-    const uint64_t *l4 = (const uint64_t *)(uintptr_t)root;
-    const uint64_t *kl4 = (const uint64_t *)(uintptr_t)kernel_root;
+    const uint64_t *l4 = paging_phys_to_ptr(root);
+    const uint64_t *kl4 = paging_phys_to_ptr(kernel_root);
+    if (l4 == 0 || kl4 == 0)
+        return 0;
     if ((l4[idx] & PTE_P) == 0 || (kl4[idx] & PTE_P) == 0)
         return 0;
     return ((l4[idx] & PTE_ADDR_MASK) == (kl4[idx] & PTE_ADDR_MASK)) ? 1 : 0;

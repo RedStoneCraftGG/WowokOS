@@ -51,7 +51,7 @@ typedef struct {
 } madt_iso_t;
 
 typedef struct {
-    uint32_t local_apic_address;
+    uint64_t local_apic_address;
     uint32_t flags;
     int lapic_count;
     madt_lapic_t lapic[WOS_MADT_MAX_LAPIC];

@@ -4003,6 +4003,29 @@ melindungi integritas subtree bersama, bukan kepemilikan root. Primitive
 `paging_*_into` tidak berubah dan tetap memerlukan root yang sudah
 tervalidasi oleh pemanggil.
 
+## N8.4.4.1 — Direct Physical Map
+
+Akses halaman page table tidak lagi bergantung pada identity mapping
+`PML4[0]`. Seluruh API paging publik menerima alamat fisik; dereference
+dilakukan lewat resolver dua fase:
+
+- **Bootstrap**: identity resolver dipasang sebelum `vmm_build()`.
+- **Physmap**: setelah `vmm_switch()` menulis CR3, resolver segera diganti ke
+  direct physical map di `PML4[511]` PDPT[0..7] (base
+  `0xFFFFFF8000000000`, 8 GiB, `P|RW|NX`, supervisor).
+
+Physmap hanya memetakan run PFN dengan `pmm_state != RESERVED` — bitmap PMM
+final adalah sumber kebenaran. Halaman MMIO (LAPIC/IOAPIC/SPCR) dan low
+reserve direservasi di PMM sebelum alokasi pertama (`pmm_reserve`, atomik dua
+tahap), sehingga tidak pernah masuk physmap dan tidak pernah dialokasikan
+sebagai halaman page table. `PML4[0]` tetap dipertahankan pada substage ini.
+
+`paging_collect_tables()` mengembalikan alamat fisik. `pmm_init()`/`mark_range()`
+kini overflow-safe; descriptor invalid dilewati dan dicatat di
+`pmm->invalid_desc`. ACPI/MADT dibaca sebelum `vmm_build()` dengan validasi
+batas identity window 8 GiB dan fallback XSDT→RSDT; `apic_platform_check()`
+menerima MAXPHYADDR (36..52) dan menolak bit reserved/mode tidak valid.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

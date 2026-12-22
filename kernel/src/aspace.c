@@ -128,7 +128,9 @@ static int alloc_slot(void)
 
 static int private_subtree_valid(uint64_t root)
 {
-    const uint64_t *l4 = (const uint64_t *)(uintptr_t)root;
+    const uint64_t *l4 = paging_phys_to_ptr(root);
+    if (l4 == 0)
+        return 0;
 
     if ((l4[1] & PTE_P) != 0)
         return 0; /* PML4[1] dicadangkan */
@@ -142,7 +144,9 @@ static int private_subtree_valid(uint64_t root)
         uint64_t pdpt_pa = e & PTE_ADDR_MASK;
         if (pdpt_pa == 0 || (pdpt_pa & 0xFFFULL) != 0)
             return 0;
-        const uint64_t *pdpt = (const uint64_t *)(uintptr_t)pdpt_pa;
+        const uint64_t *pdpt = paging_phys_to_ptr(pdpt_pa);
+        if (pdpt == 0)
+            return 0;
 
         for (uint32_t j = 0; j < 512; j++) {
             uint64_t pe = pdpt[j];
@@ -153,7 +157,9 @@ static int private_subtree_valid(uint64_t root)
             uint64_t pd_pa = pe & PTE_ADDR_MASK;
             if (pd_pa == 0 || (pd_pa & 0xFFFULL) != 0)
                 return 0;
-            const uint64_t *pd = (const uint64_t *)(uintptr_t)pd_pa;
+            const uint64_t *pd = paging_phys_to_ptr(pd_pa);
+            if (pd == 0)
+                return 0;
 
             for (uint32_t k = 0; k < 512; k++) {
                 uint64_t de = pd[k];
@@ -172,19 +178,27 @@ static int private_subtree_valid(uint64_t root)
 
 static void free_private_tables(uint64_t root, uint64_t *freed)
 {
-    uint64_t *l4 = (uint64_t *)(uintptr_t)root;
+    uint64_t *l4 = paging_phys_to_ptr(root);
+    if (l4 == 0)
+        return;
 
     for (uint32_t i = 2; i < 511; i++) {
         uint64_t e = l4[i];
         if ((e & PTE_P) == 0)
             continue;
-        uint64_t *pdpt = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+        uint64_t pdpt_pa = e & PTE_ADDR_MASK;
+        uint64_t *pdpt = paging_phys_to_ptr(pdpt_pa);
+        if (pdpt == 0)
+            continue;
 
         for (uint32_t j = 0; j < 512; j++) {
             uint64_t pe = pdpt[j];
             if ((pe & PTE_P) == 0 || (pe & PTE_PS) != 0)
                 continue;
-            uint64_t *pd = (uint64_t *)(uintptr_t)(pe & PTE_ADDR_MASK);
+            uint64_t pd_pa = pe & PTE_ADDR_MASK;
+            uint64_t *pd = paging_phys_to_ptr(pd_pa);
+            if (pd == 0)
+                continue;
 
             for (uint32_t k = 0; k < 512; k++) {
                 uint64_t de = pd[k];
@@ -195,12 +209,10 @@ static void free_private_tables(uint64_t root, uint64_t *freed)
                 g_al.release(g_al.ctx, pt_pa);
                 (*freed)++;
             }
-            uint64_t pd_pa = (uint64_t)(uintptr_t)pd;
             pdpt[j] = 0;
             g_al.release(g_al.ctx, pd_pa);
             (*freed)++;
         }
-        uint64_t pdpt_pa = (uint64_t)(uintptr_t)pdpt;
         l4[i] = 0;
         g_al.release(g_al.ctx, pdpt_pa);
         (*freed)++;
@@ -382,12 +394,17 @@ int aspace_create(aspace_t *out)
         return 0;
     }
 
-    volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)page;
+    volatile uint8_t *z = (volatile uint8_t *)paging_phys_to_ptr(page);
+    uint64_t *l4 = (uint64_t *)paging_phys_to_ptr(page);
+    const uint64_t *kl4 = (const uint64_t *)paging_phys_to_ptr(g_kernel_root);
+    if (z == 0 || l4 == 0 || kl4 == 0) {
+        g_al.release(g_al.ctx, page);
+        g_stats.rejected++;
+        return 0;
+    }
     for (uint64_t i = 0; i < WOS_PAGE_SIZE; i++)
         z[i] = 0;
 
-    uint64_t *l4 = (uint64_t *)(uintptr_t)page;
-    const uint64_t *kl4 = (const uint64_t *)(uintptr_t)g_kernel_root;
     l4[0] = kl4[0];
     l4[511] = kl4[511];
 
@@ -446,7 +463,9 @@ static int pre_free_ok(uint64_t root)
         return 0;
     if (!root_ok(root))
         return 0;
-    const uint64_t *l4 = (const uint64_t *)(uintptr_t)root;
+    const uint64_t *l4 = paging_phys_to_ptr(root);
+    if (l4 == 0)
+        return 0;
     if ((l4[1] & PTE_P) != 0)
         return 0;
     return 1;
@@ -632,7 +651,9 @@ uint32_t aspace_private_tables(uint64_t root_phys)
 {
     if (!root_ok(root_phys))
         return 0;
-    const uint64_t *l4 = (const uint64_t *)(uintptr_t)root_phys;
+    const uint64_t *l4 = paging_phys_to_ptr(root_phys);
+    if (l4 == 0)
+        return 0;
     uint32_t n = 1;
 
     for (uint32_t i = 2; i < 511; i++) {
@@ -640,13 +661,17 @@ uint32_t aspace_private_tables(uint64_t root_phys)
         if ((e & PTE_P) == 0)
             continue;
         n++;
-        const uint64_t *pdpt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+        const uint64_t *pdpt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+        if (pdpt == 0)
+            continue;
         for (uint32_t j = 0; j < 512; j++) {
             uint64_t pe = pdpt[j];
             if ((pe & PTE_P) == 0 || (pe & PTE_PS) != 0)
                 continue;
             n++;
-            const uint64_t *pd = (const uint64_t *)(uintptr_t)(pe & PTE_ADDR_MASK);
+            const uint64_t *pd = paging_phys_to_ptr(pe & PTE_ADDR_MASK);
+            if (pd == 0)
+                continue;
             for (uint32_t k = 0; k < 512; k++) {
                 uint64_t de = pd[k];
                 if ((de & PTE_P) == 0 || (de & PTE_PS) != 0)

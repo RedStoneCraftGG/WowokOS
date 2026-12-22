@@ -1,40 +1,127 @@
 /*
- * WowokOS Next - walker page table (N7.2)
+ * WowokOS Next - walker page table (N7.2, N8.4.4.1)
  *
- * Tidak mengalokasikan apa pun dan tidak menyentuh port I/O, sehingga dapat
- * diuji di host (tests/test_paging.c).
+ * Seluruh API publik menerima ALAMAT FISIK. Akses ke halaman tabel lewat
+ * resolver (paging_phys_to_ptr) yang dipasang pemanggil:
+ *   - kernel: identity (bootstrap) lalu physmap (setelah CR3 berpindah)
+ *   - host  : arena simulasi PA -> pointer host
+ * Tidak ada dereference langsung alamat fisik di berkas ini.
  */
 #include "wos/paging.h"
 
-uint64_t paging_walk(const uint64_t *pml4, uint64_t va)
+/* --- resolver ---------------------------------------------------------- */
+
+static paging_phys_resolve_fn g_resolve;
+static void *g_resolve_ctx;
+
+void paging_set_resolver(paging_phys_resolve_fn fn, void *ctx)
 {
-    if (pml4 == 0)
+    g_resolve = fn;
+    g_resolve_ctx = ctx;
+}
+
+void *paging_phys_to_ptr(uint64_t pa)
+{
+    if (g_resolve == 0)
+        return 0;
+    void *out = 0;
+    if (!g_resolve(g_resolve_ctx, pa, &out))
+        return 0;
+    return out;
+}
+
+static int root_ok(uint64_t root_phys)
+{
+    return (root_phys != 0 && (root_phys & 0xFFFULL) == 0) ? 1 : 0;
+}
+
+/* --- walk (PA) --------------------------------------------------------- */
+
+static uint64_t walk_entry_pa(uint64_t root_phys, uint64_t va)
+{
+    const uint64_t *l4 = paging_phys_to_ptr(root_phys);
+    if (l4 == 0)
         return 0;
 
-    uint64_t e = pml4[PML4_INDEX(va)];
+    uint64_t e = l4[PML4_INDEX(va)];
     if ((e & PTE_P) == 0 || (e & PTE_PS))
         return 0;
 
-    const uint64_t *pdpt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    const uint64_t *pdpt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pdpt == 0)
+        return 0;
+    e = pdpt[PDPT_INDEX(va)];
+    if ((e & PTE_P) == 0)
+        return 0;
+    if (e & PTE_PS)
+        return e;
+
+    const uint64_t *pd = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pd == 0)
+        return 0;
+    e = pd[PD_INDEX(va)];
+    if ((e & PTE_P) == 0)
+        return 0;
+    if (e & PTE_PS)
+        return e;
+
+    const uint64_t *pt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pt == 0)
+        return 0;
+    e = pt[PT_INDEX(va)];
+    if ((e & PTE_P) == 0)
+        return 0;
+    return e;
+}
+
+uint64_t paging_walk_entry(uint64_t root_phys, uint64_t va)
+{
+    if (!root_ok(root_phys))
+        return 0;
+    return walk_entry_pa(root_phys, va);
+}
+
+uint64_t paging_walk(uint64_t root_phys, uint64_t va)
+{
+    if (!root_ok(root_phys))
+        return 0;
+
+    const uint64_t *l4 = paging_phys_to_ptr(root_phys);
+    if (l4 == 0)
+        return 0;
+
+    uint64_t e = l4[PML4_INDEX(va)];
+    if ((e & PTE_P) == 0 || (e & PTE_PS))
+        return 0;
+
+    const uint64_t *pdpt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pdpt == 0)
+        return 0;
     e = pdpt[PDPT_INDEX(va)];
     if ((e & PTE_P) == 0)
         return 0;
     if (e & PTE_PS) /* page 1 GiB */
         return (e & PTE_1G_MASK) | (va & 0x3FFFFFFFULL);
 
-    const uint64_t *pd = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    const uint64_t *pd = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pd == 0)
+        return 0;
     e = pd[PD_INDEX(va)];
     if ((e & PTE_P) == 0)
         return 0;
     if (e & PTE_PS) /* page 2 MiB */
         return (e & PTE_2M_MASK) | (va & 0x1FFFFFULL);
 
-    const uint64_t *pt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    const uint64_t *pt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pt == 0)
+        return 0;
     e = pt[PT_INDEX(va)];
     if ((e & PTE_P) == 0)
         return 0;
     return (e & PTE_ADDR_MASK) | (va & 0xFFFULL);
 }
+
+/* --- collect ----------------------------------------------------------- */
 
 static int push_unique(uint64_t *out, uint64_t cap, uint64_t count, uint64_t value)
 {
@@ -48,71 +135,53 @@ static int push_unique(uint64_t *out, uint64_t cap, uint64_t count, uint64_t val
     return 1;
 }
 
-uint64_t paging_collect_tables(const uint64_t *pml4, uint64_t *out, uint64_t cap)
+uint64_t paging_collect_tables(uint64_t root_phys, uint64_t *out, uint64_t cap)
 {
-    if (pml4 == 0)
+    if (!root_ok(root_phys))
+        return 0;
+
+    const uint64_t *l4 = paging_phys_to_ptr(root_phys);
+    if (l4 == 0)
         return 0;
 
     uint64_t count = 0;
-    count += (uint64_t)push_unique(out, cap, count, (uint64_t)(uintptr_t)pml4);
+    count += (uint64_t)push_unique(out, cap, count, root_phys);
 
     for (uint64_t i = 0; i < 512; i++) {
-        uint64_t e = pml4[i];
+        uint64_t e = l4[i];
         if ((e & PTE_P) == 0 || (e & PTE_PS))
             continue;
 
-        const uint64_t *pdpt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
-        count += (uint64_t)push_unique(out, cap, count, (uint64_t)(uintptr_t)pdpt);
+        uint64_t pdpt_pa = e & PTE_ADDR_MASK;
+        count += (uint64_t)push_unique(out, cap, count, pdpt_pa);
+        const uint64_t *pdpt = paging_phys_to_ptr(pdpt_pa);
+        if (pdpt == 0)
+            continue;
 
         for (uint64_t j = 0; j < 512; j++) {
             uint64_t pe = pdpt[j];
             if ((pe & PTE_P) == 0 || (pe & PTE_PS))
                 continue;
 
-            const uint64_t *pd = (const uint64_t *)(uintptr_t)(pe & PTE_ADDR_MASK);
-            count += (uint64_t)push_unique(out, cap, count, (uint64_t)(uintptr_t)pd);
+            uint64_t pd_pa = pe & PTE_ADDR_MASK;
+            count += (uint64_t)push_unique(out, cap, count, pd_pa);
+            const uint64_t *pd = paging_phys_to_ptr(pd_pa);
+            if (pd == 0)
+                continue;
 
             for (uint64_t k = 0; k < 512; k++) {
                 uint64_t de = pd[k];
                 if ((de & PTE_P) == 0 || (de & PTE_PS))
                     continue;
-                const uint64_t *pt = (const uint64_t *)(uintptr_t)(de & PTE_ADDR_MASK);
-                count += (uint64_t)push_unique(out, cap, count, (uint64_t)(uintptr_t)pt);
+                uint64_t pt_pa = de & PTE_ADDR_MASK;
+                count += (uint64_t)push_unique(out, cap, count, pt_pa);
             }
         }
     }
     return count;
 }
 
-uint64_t paging_walk_entry(const uint64_t *pml4, uint64_t va)
-{
-    if (pml4 == 0)
-        return 0;
-
-    uint64_t e = pml4[PML4_INDEX(va)];
-    if ((e & PTE_P) == 0 || (e & PTE_PS))
-        return 0;
-
-    const uint64_t *pdpt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
-    e = pdpt[PDPT_INDEX(va)];
-    if ((e & PTE_P) == 0)
-        return 0;
-    if (e & PTE_PS)
-        return e;
-
-    const uint64_t *pd = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
-    e = pd[PD_INDEX(va)];
-    if ((e & PTE_P) == 0)
-        return 0;
-    if (e & PTE_PS)
-        return e;
-
-    const uint64_t *pt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
-    e = pt[PT_INDEX(va)];
-    if ((e & PTE_P) == 0)
-        return 0;
-    return e;
-}
+/* --- flags / split ----------------------------------------------------- */
 
 uint64_t paging_kernel_flags(uint64_t va, uint64_t text_start, uint64_t rodata_start,
                              uint64_t data_start, uint64_t kernel_end, int nx)
@@ -131,8 +200,13 @@ uint64_t paging_kernel_flags(uint64_t va, uint64_t text_start, uint64_t rodata_s
     return PTE_P | PTE_RW | nx_bit; /* .data/.bss: writable, NX */
 }
 
-int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt)
+int paging_split_large(uint64_t pd_phys, uint64_t index, uint64_t pt_phys)
 {
+    if (index > 511)
+        return 0;
+
+    uint64_t *pd = paging_phys_to_ptr(pd_phys);
+    uint64_t *pt = paging_phys_to_ptr(pt_phys);
     if (pd == 0 || pt == 0)
         return 0;
 
@@ -156,11 +230,8 @@ int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt)
     return 1;
 }
 
-/* --- N8.4.3.2: pemetaan berakar --------------------------------------- */
+/* --- pemetaan berakar -------------------------------------------------- */
 
-/* Berkas ini sengaja tidak menyertakan pmm.h (lihat catatan di kepala
- * berkas), jadi ukuran halaman ditulis lokal. Nilainya harus sama dengan
- * WOS_PAGE_SIZE. */
 #define PAGE_BYTES 4096ULL
 
 int paging_va_canonical(uint64_t va)
@@ -170,19 +241,13 @@ int paging_va_canonical(uint64_t va)
     return (hi == 0 || hi == -1) ? 1 : 0;
 }
 
-static int root_ok(uint64_t root_phys)
-{
-    return (root_phys != 0 && (root_phys & 0xFFFULL) == 0) ? 1 : 0;
-}
-
 int paging_walk_root(uint64_t root_phys, uint64_t va, uint64_t *pa_out,
                      uint64_t *flags_out)
 {
     if (!root_ok(root_phys) || !paging_va_canonical(va))
         return 0;
 
-    const uint64_t *l4 = (const uint64_t *)(uintptr_t)root_phys;
-    uint64_t e = paging_walk_entry(l4, va);
+    uint64_t e = walk_entry_pa(root_phys, va);
     if ((e & PTE_P) == 0)
         return 0;
     if (pa_out != 0)
@@ -196,21 +261,19 @@ int paging_walk_root(uint64_t root_phys, uint64_t va, uint64_t *pa_out,
 #define MAP_MAX_NEW_TABLES 3
 
 /*
- * Mengembalikan tabel pada level berikutnya, mengalokasikannya bila perlu.
- * *created di-set 1 HANYA bila halaman baru benar-benar dibuat; pemanggil
- * memakai penanda itu untuk rollback. Tanpa pemisahan ini, level yang sudah
- * ada akan ikut terhitung dan rollback akan menyentuh slot yang tidak pernah
- * diisi.
+ * Mengembalikan alamat fisik tabel pada level berikutnya, mengalokasikannya
+ * bila perlu. *created di-set 1 HANYA bila halaman baru benar-benar dibuat.
  */
-static uint64_t *map_next_level(uint64_t *entry, const paging_alloc_t *alloc,
-                                uint64_t *made_page, uint64_t **made_slot,
-                                int *created)
+static int map_next_level(uint64_t *entry, const paging_alloc_t *alloc,
+                          uint64_t *made_page, uint64_t **made_slot,
+                          uint64_t *child_pa, int *created)
 {
     *created = 0;
     if ((*entry & PTE_P) != 0) {
         if ((*entry & PTE_PS) != 0)
             return 0; /* halaman besar: tidak dipecah di jalur ini */
-        return (uint64_t *)(uintptr_t)(*entry & PTE_ADDR_MASK);
+        *child_pa = *entry & PTE_ADDR_MASK;
+        return 1;
     }
 
     uint64_t page = alloc->alloc(alloc->ctx);
@@ -219,7 +282,11 @@ static uint64_t *map_next_level(uint64_t *entry, const paging_alloc_t *alloc,
     if ((page & 0xFFFULL) != 0)
         return 0; /* alokator wajib memberi halaman selaras 4096 */
 
-    volatile uint8_t *z = (volatile uint8_t *)(uintptr_t)page;
+    uint8_t *z = paging_phys_to_ptr(page);
+    if (z == 0) {
+        alloc->release(alloc->ctx, page);
+        return 0;
+    }
     for (uint64_t i = 0; i < PAGE_BYTES; i++)
         z[i] = 0;
 
@@ -227,7 +294,8 @@ static uint64_t *map_next_level(uint64_t *entry, const paging_alloc_t *alloc,
     *made_page = page;
     *made_slot = entry;
     *created = 1;
-    return (uint64_t *)(uintptr_t)page;
+    *child_pa = page;
+    return 1;
 }
 
 int paging_map4k_into(uint64_t root_phys, uint64_t va, uint64_t pa, uint64_t flags,
@@ -248,34 +316,40 @@ int paging_map4k_into(uint64_t root_phys, uint64_t va, uint64_t pa, uint64_t fla
     if (alloc == 0 || alloc->alloc == 0 || alloc->release == 0)
         return 0;
 
-    uint64_t *l4 = (uint64_t *)(uintptr_t)root_phys;
+    uint64_t *l4 = paging_phys_to_ptr(root_phys);
+    if (l4 == 0)
+        return 0;
 
     uint64_t made_page[MAP_MAX_NEW_TABLES];
     uint64_t *made_slot[MAP_MAX_NEW_TABLES];
     uint64_t made = 0;
-    uint64_t *pdpt = 0;
-    uint64_t *pd = 0;
-    uint64_t *pt = 0;
-
+    uint64_t pdpt_pa = 0, pd_pa = 0, pt_pa = 0;
     int created = 0;
 
-    pdpt = map_next_level(&l4[PML4_INDEX(va)], alloc, &made_page[made],
-                          &made_slot[made], &created);
+    if (!map_next_level(&l4[PML4_INDEX(va)], alloc, &made_page[made],
+                        &made_slot[made], &pdpt_pa, &created))
+        goto fail;
+    made += (uint64_t)created;
+
+    uint64_t *pdpt = paging_phys_to_ptr(pdpt_pa);
     if (pdpt == 0)
         goto fail;
+    if (!map_next_level(&pdpt[PDPT_INDEX(va)], alloc, &made_page[made],
+                        &made_slot[made], &pd_pa, &created))
+        goto fail;
     made += (uint64_t)created;
 
-    pd = map_next_level(&pdpt[PDPT_INDEX(va)], alloc, &made_page[made],
-                        &made_slot[made], &created);
+    uint64_t *pd = paging_phys_to_ptr(pd_pa);
     if (pd == 0)
         goto fail;
-    made += (uint64_t)created;
-
-    pt = map_next_level(&pd[PD_INDEX(va)], alloc, &made_page[made],
-                        &made_slot[made], &created);
-    if (pt == 0)
+    if (!map_next_level(&pd[PD_INDEX(va)], alloc, &made_page[made],
+                        &made_slot[made], &pt_pa, &created))
         goto fail;
     made += (uint64_t)created;
+
+    uint64_t *pt = paging_phys_to_ptr(pt_pa);
+    if (pt == 0)
+        goto fail;
 
     {
         uint64_t idx = PT_INDEX(va);
@@ -307,22 +381,30 @@ int paging_unmap4k_into(uint64_t root_phys, uint64_t va)
     if ((va & 0xFFFULL) != 0)
         return 0;
 
-    uint64_t *l4 = (uint64_t *)(uintptr_t)root_phys;
+    uint64_t *l4 = paging_phys_to_ptr(root_phys);
+    if (l4 == 0)
+        return 0;
 
     uint64_t e = l4[PML4_INDEX(va)];
     if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
         return 0;
-    uint64_t *pdpt = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    uint64_t *pdpt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pdpt == 0)
+        return 0;
 
     e = pdpt[PDPT_INDEX(va)];
     if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
         return 0;
-    uint64_t *pd = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    uint64_t *pd = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pd == 0)
+        return 0;
 
     e = pd[PD_INDEX(va)];
     if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
         return 0;
-    uint64_t *pt = (uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK);
+    uint64_t *pt = paging_phys_to_ptr(e & PTE_ADDR_MASK);
+    if (pt == 0)
+        return 0;
 
     uint64_t idx = PT_INDEX(va);
     if ((pt[idx] & PTE_P) == 0)

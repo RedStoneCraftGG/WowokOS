@@ -92,6 +92,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-paging.log") (page table)"
     || { cat "$CI/test-vmm-root.log"; fail "unit test pemetaan berakar gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-root.log") (vmm root: isolasi, validasi, rollback, unmap)"
 
+"$ROOT/build/test_mmio_plan.exe" > "$CI/test-mmio-plan.log" 2>&1 \
+    || { cat "$CI/test-mmio-plan.log"; fail "unit test rencana MMIO gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-mmio-plan.log") (mmio plan: batas, dedupe, LAPIC/IOAPIC)"
+
 "$ROOT/build/test_vmm_guard.exe" > "$CI/test-vmm-guard.log" 2>&1 \
     || { cat "$CI/test-vmm-guard.log"; fail "unit test guard VMM gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-guard.log") (vmm guard: shared slot, range kanonik)"
@@ -237,7 +241,8 @@ ok "PMM: statistik dilaporkan, allocated kembali 0 setelah self-test"
 grep -q "vmm_switched = 1" "$NORM" || fail "CR3 tidak berpindah"
 grep -q "vmm_identity_kept = 1" "$NORM" || fail "identity mapping tidak dipertahankan"
 # 4 tabel level atas + 8 page directory identitas + PT kernel + PT alias identity
-grep -q "vmm_table_pages = 14" "$NORM" || fail "jumlah halaman page table tidak sesuai"
+# + tabel physmap PML4[511] PDPT[0..7]: 1 PD (PDPT[0]) + PT head/tail 4 KiB.
+grep -q "vmm_table_pages = 22" "$NORM" || fail "jumlah halaman page table tidak sesuai"
 grep -q "vmm_loader_tables_freed = 0" "$NORM" || fail "page table loader dibebaskan terlalu awal"
 old_cr3=$(grep -o 'vmm_old_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
 new_cr3=$(grep -o 'vmm_new_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
@@ -777,6 +782,42 @@ grep -q "high_half_map_ok = 1" "$HGHNORM" || fail "walk setelah map gagal"
 grep -q "high_half_unmap_ok = 1" "$HGHNORM" || fail "unmap tidak menghilangkan mapping"
 grep -q "high_half_pmm_ok = 1" "$HGHNORM" || fail "PMM tidak kembali ke baseline"
 ok "high-half: PML4[300] map+walk+unmap, PMM baseline"
+
+# ---------------------------------------------------------------- #
+# N8.4.4.1: verifikasi direct physical map PML4[511] PDPT[0..7].
+step "physmap: PML4[511] PDPT[0..7] flags, cakupan, MMIO, root privat"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_DEMO_PHYSMAP" bash "$ROOT/build.sh" \
+    > "$CI/build-physmap.log" 2>&1 \
+    || { tail -20 "$CI/build-physmap.log"; fail "build demo physmap gagal"; }
+PMLOG="$CI/serial-physmap.log"
+PMNORM="$CI/serial-physmap.norm"
+boot "$PMLOG"
+pmrc=$?
+sed 's/\r$//' "$PMLOG" > "$PMNORM"
+[ "$pmrc" -eq 33 ] || fail "physmap: exit $pmrc, bukan 33"
+grep -q '^BOOTOK$' "$PMNORM" || fail "physmap: BOOTOK tidak muncul"
+for pmk in physmap_demo_ok physmap_struct_ok physmap_flags_ok physmap_count_ok \
+           physmap_mmio_ok physmap_priv_ok physmap_pmm_ok; do
+    grep -q "  $pmk = 1" "$PMNORM" || fail "physmap: $pmk bukan 1"
+done
+ok "physmap: flags P/RW/NX/supervisor, cakupan = bitmap PMM, MMIO tanpa alias, root privat via resolver"
+
+# ---------------------------------------------------------------- #
+# N8.4.4.1: jalur fallback PIC ketika APIC tidak siap.
+step "fallback PIC: APIC dipaksa gagal, boot tetap selesai"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_FAULT_PIC" bash "$ROOT/build.sh" \
+    > "$CI/build-pic.log" 2>&1 \
+    || { tail -20 "$CI/build-pic.log"; fail "build fault PIC gagal"; }
+PICLOG="$CI/serial-pic.log"
+PICNORM="$CI/serial-pic.norm"
+boot "$PICLOG"
+picrc=$?
+sed 's/\r$//' "$PICLOG" > "$PICNORM"
+[ "$picrc" -eq 33 ] || fail "fault PIC: exit $picrc, bukan 33"
+grep -q '^BOOTOK$' "$PICNORM" || fail "fault PIC: BOOTOK tidak muncul"
+grep -q "  apic_fallback_pic = 1" "$PICNORM" || fail "fault PIC: fallback_pic bukan 1"
+grep -q "  apic_mmio_failed = 0" "$PICNORM" || fail "fault PIC: MMIO tetap disentuh"
+ok "fault PIC: APIC gagal -> fallback PIC, tanpa akses MMIO"
 
 # ---------------------------------------------------------------- #
 # N8.4.3.6: jalur gagal high_half_demo - cleanup tetap membebaskan.

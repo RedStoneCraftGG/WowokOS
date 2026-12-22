@@ -1,0 +1,223 @@
+/*
+ * WowokOS Next - unit test rencana reservasi halaman MMIO (N8.4.4.1)
+ *
+ * Menguji mmio_add_page / mmio_add_range / mmio_collect_lapic /
+ * mmio_collect_ioapic: batas alamat (1 MiB..8 GiB), alignment, dedupe,
+ * kapasitas penuh, kandidat LAPIC independen (MSR, MADT, efektif),
+ * dan IOAPIC hanya dari MADT.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../kernel/src/mmio_plan.h"
+#include "wos/apic.h"
+#include "wos/madt.h"
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (cond)                                                            \
+            g_pass++;                                                        \
+        else {                                                               \
+            g_fail++;                                                        \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);         \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_EQ(a, b) CHECK((unsigned long long)(a) == (unsigned long long)(b))
+
+static int has_page(const mmio_page_t *l, int n, uint64_t p)
+{
+    for (int i = 0; i < n; i++)
+        if (l[i].page == p)
+            return 1;
+    return 0;
+}
+
+static void test_add_page(void)
+{
+    printf("[mmio_add_page batas, dedupe, kapasitas]\n");
+    mmio_page_t l[WOS_MMIO_PAGE_CAP];
+    int n = 0;
+
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 0), 1);
+    CHECK_EQ(n, 0);
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00800ULL), 1); /* tak selaras */
+    CHECK_EQ(n, 0);
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 0x80000ULL), 1);   /* < 1 MiB */
+    CHECK_EQ(n, 0);
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 8ULL << 30), 1);   /* di luar window */
+    CHECK_EQ(n, 0);
+
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL), 1);
+    CHECK_EQ(n, 1);
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL), 1); /* dedupe */
+    CHECK_EQ(n, 1);
+
+    /* > 4 GiB tetapi di dalam identity window 8 GiB */
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, 0x140000000ULL), 1);
+    CHECK_EQ(n, 2);
+    CHECK(has_page(l, n, 0x140000000ULL));
+
+    /* tepat satu halaman terakhir di dalam window */
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, (8ULL << 30) - 4096), 1);
+    CHECK_EQ(n, 3);
+    CHECK_EQ(mmio_add_page(l, &n, WOS_MMIO_PAGE_CAP, (8ULL << 30)), 1);
+    CHECK_EQ(n, 3);
+
+    /* kapasitas penuh -> kegagalan eksplisit */
+    mmio_page_t full[4];
+    int fn = 0;
+    for (int i = 0; i < 4; i++)
+        CHECK_EQ(mmio_add_page(full, &fn, 4, 0x10000000ULL + (uint64_t)i * 4096), 1);
+    CHECK_EQ(fn, 4);
+    CHECK_EQ(mmio_add_page(full, &fn, 4, 0x20000000ULL), 0);
+    CHECK_EQ(fn, 4);
+    /* duplikat saat penuh tetap 1 (tidak butuh slot) */
+    CHECK_EQ(mmio_add_page(full, &fn, 4, 0x10000000ULL), 1);
+}
+
+static void test_add_range(void)
+{
+    printf("[mmio_add_range lintas halaman]\n");
+    mmio_page_t l[WOS_MMIO_PAGE_CAP];
+    int n = 0;
+
+    /* 6 byte mulai di 0x...FFC -> dua halaman */
+    CHECK_EQ(mmio_add_range(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00FFCULL, 6), 1);
+    CHECK_EQ(n, 2);
+    CHECK(has_page(l, n, 0xFEE00000ULL));
+    CHECK(has_page(l, n, 0xFEE01000ULL));
+
+    /* sejajar satu halaman */
+    CHECK_EQ(mmio_add_range(l, &n, WOS_MMIO_PAGE_CAP, 0xFEC00000ULL, 6), 1);
+    CHECK_EQ(n, 3);
+
+    /* overflow / kosong diabaikan */
+    CHECK_EQ(mmio_add_range(l, &n, WOS_MMIO_PAGE_CAP, 0xFFFFFFFFFFFFF000ULL, 0x2000), 1);
+    CHECK_EQ(mmio_add_range(l, &n, WOS_MMIO_PAGE_CAP, 0, 6), 1);
+    CHECK_EQ(mmio_add_range(l, &n, WOS_MMIO_PAGE_CAP, 0xFEC00000ULL, 0), 1);
+    CHECK_EQ(n, 3);
+}
+
+static void test_lapic(void)
+{
+    printf("[LAPIC: MSR, MADT, efektif independen]\n");
+    mmio_page_t l[WOS_MMIO_PAGE_CAP];
+    int n = 0;
+    apic_platform_result_t pr;
+    madt_info_t m;
+
+    /* MSR 0xFEE00000, MADT override 0xFEE01000 -> kedua halaman */
+    memset(&m, 0, sizeof(m));
+    memset(&pr, 0, sizeof(pr));
+    m.local_apic_address = 0xFEE01000ULL;
+    m.address_overridden = 1;
+    pr.status = WOS_APIC_OK;
+    pr.phys = 0xFEE01000ULL;
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL | (1ULL << 11),
+                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+    CHECK_EQ(n, 2);
+    CHECK(has_page(l, n, 0xFEE00000ULL));
+    CHECK(has_page(l, n, 0xFEE01000ULL));
+
+    /* MSR == MADT -> satu halaman (dedupe) */
+    m.local_apic_address = 0xFEE00000ULL;
+    pr.phys = 0xFEE00000ULL;
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL | (1ULL << 11),
+                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+    CHECK_EQ(n, 1);
+
+    /* APIC disabled: MSR tetap direservasi, MADT tetap direservasi */
+    pr.status = WOS_APIC_DISABLED;
+    pr.phys = 0;
+    m.local_apic_address = 0xFEE02000ULL;
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL,
+                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+    CHECK_EQ(n, 2);
+    CHECK(has_page(l, n, 0xFEE00000ULL));
+    CHECK(has_page(l, n, 0xFEE02000ULL));
+
+    /* bit reserved MSR aktif -> alamat MSR tidak dipakai, MADT tetap */
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP,
+                                0xFEE00000ULL | (1ULL << 9) | (1ULL << 11),
+                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+    CHECK_EQ(n, 1);
+    CHECK(has_page(l, n, 0xFEE02000ULL));
+
+    /* MADT di luar window / tidak selaras diabaikan */
+    m.local_apic_address = 8ULL << 30;
+    pr.status = WOS_APIC_OK;
+    pr.phys = 0x140000000ULL; /* > 4 GiB, valid */
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0,
+                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+    CHECK_EQ(n, 1);
+    CHECK(has_page(l, n, 0x140000000ULL));
+
+    /* tanpa MADT dan tanpa pr OK: hanya MSR valid */
+    n = 0;
+    pr.status = WOS_APIC_NO_CPUID;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL | (1ULL << 11),
+                                WOS_APIC_BASE_MASK, &pr, 0), 1);
+    CHECK_EQ(n, 1);
+    CHECK(has_page(l, n, 0xFEE00000ULL));
+}
+
+static void test_ioapic(void)
+{
+    printf("[IOAPIC hanya dari MADT]\n");
+    mmio_page_t l[WOS_MMIO_PAGE_CAP];
+    int n = 0;
+    madt_info_t m;
+
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, 0), 1);
+    CHECK_EQ(n, 0);
+
+    memset(&m, 0, sizeof(m));
+    m.ioapic_count = 3;
+    m.ioapic[0].address = 0xFEC00000u;
+    m.ioapic[1].address = 0xFEC00000u; /* duplikat */
+    m.ioapic[2].address = 0xFEC01000u;
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m), 1);
+    CHECK_EQ(n, 2);
+    CHECK(has_page(l, n, 0xFEC00000ULL));
+    CHECK(has_page(l, n, 0xFEC01000ULL));
+
+    /* alamat tidak valid dilewati */
+    m.ioapic_count = 3;
+    m.ioapic[0].address = 0;
+    m.ioapic[1].address = 0xFEC00800u; /* tak selaras */
+    m.ioapic[2].address = 0x80000u;    /* < 1 MiB */
+    n = 0;
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m), 1);
+    CHECK_EQ(n, 0);
+
+    /* kapasitas penuh -> gagal */
+    mmio_page_t small[2];
+    int sn = 0;
+    m.ioapic_count = 3;
+    m.ioapic[0].address = 0xFEC00000u;
+    m.ioapic[1].address = 0xFEC01000u;
+    m.ioapic[2].address = 0xFEC02000u;
+    CHECK_EQ(mmio_collect_ioapic(small, &sn, 2, &m), 0);
+    CHECK_EQ(sn, 2);
+}
+
+int main(void)
+{
+    printf("WowokOS Next - unit test rencana MMIO\n\n");
+    test_add_page();
+    test_add_range();
+    test_lapic();
+    test_ioapic();
+    printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -127,7 +127,7 @@ int madt_parse(madt_info_t *out, const void *table, uint32_t length)
         case WOS_MADT_TYPE_LAPIC_OVERRIDE:
             if (elen < 12)
                 return 0;
-            out->local_apic_address = (uint32_t)rd64(t + off + 4);
+            out->local_apic_address = rd64(t + off + 4);
             out->address_overridden = 1;
             break;
 

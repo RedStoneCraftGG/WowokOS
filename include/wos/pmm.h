@@ -40,6 +40,7 @@ typedef struct pmm {
     uint64_t free_pages;      /* usable - allocated */
     uint64_t limit_bytes;     /* batas alamat yang dikelola */
     uint64_t next_hint;       /* titik awal pencarian berikutnya */
+    uint64_t invalid_desc;    /* descriptor memory map yang dilewati (overflow) */
     uint8_t *map;
     uint64_t map_bytes;
 } pmm_t;
@@ -56,5 +57,14 @@ uint64_t pmm_alloc_contig(pmm_t *p, uint64_t pages);
 int pmm_free(pmm_t *p, uint64_t addr, uint64_t pages);
 
 int pmm_state(const pmm_t *p, uint64_t pfn);
+
+/*
+ * N8.4.4.1: menandai rentang [base, base+length) sebagai RESERVED secara
+ * atomik dua tahap. Semua halaman divalidasi lebih dulu; bila ada halaman
+ * ALLOCATED atau state tidak valid, tidak ada perubahan sama sekali.
+ * Idempoten: halaman yang sudah RESERVED tidak dihitung ulang.
+ * 1 = berhasil, 0 = ditolak.
+ */
+int pmm_reserve(pmm_t *p, uint64_t base, uint64_t length);
 
 #endif /* WOS_PMM_H */

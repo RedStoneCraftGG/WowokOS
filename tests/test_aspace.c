@@ -908,8 +908,20 @@ static void test_slot_exhaustion(void)
         CHECK_EQ(aspace_destroy(&h[i]), 1);
 }
 
+
+/* Resolver identitas host: alamat fisik simulasi == pointer host. */
+static int test_identity_resolve(void *ctx, uint64_t pa, void **out)
+{
+    (void)ctx;
+    if (out == 0)
+        return 0;
+    *out = (void *)(uintptr_t)pa;
+    return 1;
+}
+
 int main(void)
 {
+    paging_set_resolver(test_identity_resolve, 0);
     test_create_basic();
     test_claim_owner();
     test_claim_rejects_kernel_root();

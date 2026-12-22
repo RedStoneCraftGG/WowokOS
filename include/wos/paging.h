@@ -4,13 +4,15 @@
 #include <stdint.h>
 
 /*
- * Operasi page table 4-level x86_64 (N7.2).
+ * Operasi page table 4-level x86_64 (N7.2, N8.4.4.1).
  *
- * Murni: bekerja pada pointer yang diberikan pemanggil. Di kernel, entri
- * berisi alamat fisik yang sama dengan alamat virtual selama identity
- * mapping masih aktif — dan memang itu alasan identity mapping
- * dipertahankan pada migrasi pertama N7.2. Di host, entri berisi pointer
- * memori biasa, sehingga fungsi ini dapat diuji tanpa QEMU.
+ * Seluruh API publik menerima ALAMAT FISIK (uint64_t), bukan pointer.
+ * Akses ke halaman tabel dilakukan lewat resolver dua fase (N8.4.4.1):
+ *   - bootstrap: identity mapping loader (sebelum CR3 berpindah)
+ *   - physmap   : direct physical map di PML4[511] (setelah CR3 berpindah)
+ * Tidak ada lagi ketergantungan pada identity mapping PML4[0] untuk
+ * mengakses halaman page table. Di host test, resolver adalah backend
+ * arena yang menerjemahkan alamat fisik simulasi ke pointer host.
  */
 #define PTE_P 0x001ULL
 #define PTE_RW 0x002ULL
@@ -34,11 +36,20 @@
 #define PD_INDEX(va) ((((uint64_t)(va)) >> 21) & 0x1FFULL)
 #define PT_INDEX(va) ((((uint64_t)(va)) >> 12) & 0x1FFULL)
 
-/* Alamat fisik untuk `va`, 0 bila tidak dipetakan. */
-uint64_t paging_walk(const uint64_t *pml4, uint64_t va);
+/* --- Resolver alamat fisik -> pointer (N8.4.4.1) ---------------------- */
+typedef int (*paging_phys_resolve_fn)(void *ctx, uint64_t pa, void **out);
+void paging_set_resolver(paging_phys_resolve_fn fn, void *ctx);
 
-/* Entri leaf untuk `va` (termasuk bit permission), 0 bila tidak dipetakan. */
-uint64_t paging_walk_entry(const uint64_t *pml4, uint64_t va);
+/* Menerjemahkan alamat fisik halaman tabel ke pointer yang dapat dibaca.
+ * NULL bila resolver belum dipasang atau translasi gagal (tidak pernah
+ * mengembalikan pointer semu). */
+void *paging_phys_to_ptr(uint64_t pa);
+
+/* Alamat fisik untuk `va` pada root `root_phys`, 0 bila tidak dipetakan. */
+uint64_t paging_walk(uint64_t root_phys, uint64_t va);
+
+/* Entri leaf untuk `va` pada root `root_phys`, 0 bila tidak dipetakan. */
+uint64_t paging_walk_entry(uint64_t root_phys, uint64_t va);
 
 /*
  * Kebijakan permission image kernel berdasarkan section.
@@ -51,11 +62,12 @@ uint64_t paging_kernel_flags(uint64_t va, uint64_t text_start, uint64_t rodata_s
                              uint64_t data_start, uint64_t kernel_end, int nx);
 
 /*
- * Menghitung halaman page table yang dijangkau dari `pml4` (PML4 itu sendiri
- * termasuk). Hasil unik disimpan ke `out` bila tidak NULL; mengembalikan
- * jumlahnya. `cap` membatasi berapa alamat yang ditulis.
+ * Menghitung halaman page table yang dijangkau dari `root_phys` (PML4 itu
+ * sendiri termasuk). Hasil unik disimpan ke `out` sebagai ALAMAT FISIK
+ * (bukan pointer virtual physmap) bila tidak NULL; mengembalikan jumlahnya.
+ * `cap` membatasi berapa alamat yang ditulis.
  */
-uint64_t paging_collect_tables(const uint64_t *pml4, uint64_t *out, uint64_t cap);
+uint64_t paging_collect_tables(uint64_t root_phys, uint64_t *out, uint64_t cap);
 
 /*
  * Memecah satu entri 2 MiB pada `pd[index]` menjadi 512 entri 4 KiB di `pt`.
@@ -65,7 +77,7 @@ uint64_t paging_collect_tables(const uint64_t *pml4, uint64_t *out, uint64_t cap
  *
  * 1 bila berhasil, 0 bila entri tidak present, bukan 2 MiB, atau memakai PAT.
  */
-int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt);
+int paging_split_large(uint64_t pd_phys, uint64_t index, uint64_t pt_phys);
 
 /*
  * Atribut untuk halaman MMIO perangkat: present, writable, NX, dan
@@ -77,10 +89,10 @@ int paging_split_large(uint64_t *pd, uint64_t index, uint64_t *pt);
  * --- Pemetaan berakar (N8.4.3.2) ---
  *
  * `root_phys` adalah ALAMAT FISIK PML4 yang selaras 4096. Halaman tabel
- * diakses lewat identity map (PML4[0]), jadi parameter ini bukan pointer
- * sembarang: pemanggil harus memberikan alamat fisik, bukan alamat virtual.
- * Kontrak ini divalidasi (bukan diasumsikan): root 0 atau tidak selaras
- * ditolak.
+ * diakses lewat resolver (paging_phys_to_ptr), bukan lewat identity map.
+ * Parameter ini bukan pointer sembarang: pemanggil harus memberikan alamat
+ * fisik, bukan alamat virtual. Kontrak ini divalidasi (bukan diasumsikan):
+ * root 0 atau tidak selaras ditolak.
  *
  * Fungsi di bawah TIDAK PERNAH menulis CR3, tidak melakukan flush, dan tidak
  * menyentuh root lain. Pemanggil yang memetakan ke root AKTIF bertanggung

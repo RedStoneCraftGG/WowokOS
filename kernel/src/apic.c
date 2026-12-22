@@ -15,6 +15,7 @@
 #include "wos/apic.h"
 #include "wos/irq.h"
 #include "wos/string.h"
+#include "wos/vmm.h"
 
 const char *apic_status_name(apic_status_t s)
 {
@@ -24,12 +25,18 @@ const char *apic_status_name(apic_status_t s)
     case WOS_APIC_DISABLED: return "apic-disabled";
     case WOS_APIC_X2APIC: return "x2apic-belum-didukung";
     case WOS_APIC_BAD_ADDRESS: return "alamat-tidak-valid";
+    case WOS_APIC_MSR_UNAVAILABLE: return "msr-tidak-tersedia";
+    case WOS_APIC_MSR_RESERVED: return "msr-reserved";
+    case WOS_APIC_BAD_MODE: return "mode-tidak-valid";
+    case WOS_APIC_BAD_MAXPHYADDR: return "maxphyaddr-tidak-valid";
     default: return "tidak-dikenal";
     }
 }
 
-void apic_platform_check(int cpuid_apic, uint64_t apic_base_msr, uint32_t madt_addr,
-                         int madt_addr_overridden, apic_platform_result_t *out)
+void apic_platform_check(int cpuid_apic, int msr_valid, uint64_t apic_base_msr,
+                         uint32_t max_phyaddr, int max_phyaddr_valid,
+                         uint64_t madt_addr, int madt_addr_overridden,
+                         apic_platform_result_t *out)
 {
     if (out == 0)
         return;
@@ -40,23 +47,39 @@ void apic_platform_check(int cpuid_apic, uint64_t apic_base_msr, uint32_t madt_a
         out->status = WOS_APIC_NO_CPUID;
         return;
     }
-    /* x2APIC aktif berarti akses MMIO xAPIC tidak lagi sah. Jangan
-     * diam-diam memakai MMIO. */
-    if (apic_base_msr & WOS_APIC_BASE_X2APIC) {
-        out->status = WOS_APIC_X2APIC;
+    if (!msr_valid) {
+        out->status = WOS_APIC_MSR_UNAVAILABLE;
         return;
     }
-    if ((apic_base_msr & WOS_APIC_BASE_ENABLE) == 0) {
-        out->status = WOS_APIC_DISABLED;
+    if (!max_phyaddr_valid || max_phyaddr < 36u || max_phyaddr > 52u) {
+        out->status = WOS_APIC_BAD_MAXPHYADDR;
         return;
     }
 
-    uint64_t base = apic_base_msr & WOS_APIC_BASE_MASK;
+    uint64_t addr_mask = ((1ULL << max_phyaddr) - 1ULL) & ~0xFFFULL;
+    uint64_t ctrl_mask = WOS_APIC_BASE_BSP | WOS_APIC_BASE_X2APIC | WOS_APIC_BASE_ENABLE;
+    if ((apic_base_msr & ~(addr_mask | ctrl_mask)) != 0) {
+        out->status = WOS_APIC_MSR_RESERVED;
+        return;
+    }
+
+    int extd = (apic_base_msr & WOS_APIC_BASE_X2APIC) != 0;
+    int en = (apic_base_msr & WOS_APIC_BASE_ENABLE) != 0;
+    if (!en) {
+        out->status = extd ? WOS_APIC_BAD_MODE : WOS_APIC_DISABLED;
+        return;
+    }
+    if (extd) {
+        out->status = WOS_APIC_X2APIC;
+        return;
+    }
+
+    uint64_t base = apic_base_msr & addr_mask;
 
     if (madt_addr_overridden) {
         base = madt_addr;
         out->used_override = 1;
-    } else if (madt_addr != 0 && (uint32_t)base != madt_addr) {
+    } else if (madt_addr != 0 && base != madt_addr) {
         out->madt_mismatch = 1;
     }
 
@@ -66,13 +89,20 @@ void apic_platform_check(int cpuid_apic, uint64_t apic_base_msr, uint32_t madt_a
         out->madt_mismatch = 1;
     }
 
-    if (base == 0 || (base & 0xFFF) != 0 || base < 0x100000ULL ||
-        base + WOS_APIC_PAGE_SIZE > 0x100000000ULL) {
+    if (base == 0 || (base & 0xFFFULL) != 0 || base < 0x100000ULL) {
         out->status = WOS_APIC_BAD_ADDRESS;
         return;
     }
+    if ((base & ~addr_mask) != 0) {
+        out->status = WOS_APIC_BAD_ADDRESS; /* melebihi MAXPHYADDR */
+        return;
+    }
+    if (base > WOS_VMM_IDENTITY_BYTES - WOS_APIC_PAGE_SIZE) {
+        out->status = WOS_APIC_BAD_ADDRESS; /* di luar identity window */
+        return;
+    }
 
-    out->phys = (uint32_t)base;
+    out->phys = base;
     out->status = WOS_APIC_OK;
 }
 

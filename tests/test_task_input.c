@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "wos/paging.h"
 #include "wos/keyboard.h"
 #include "wos/task.h"
 
@@ -395,10 +396,22 @@ static void test_two_tasks_do_not_share(void)
     end_task(b);
 }
 
+
+/* Resolver identitas host: alamat fisik simulasi == pointer host. */
+static int test_identity_resolve(void *ctx, uint64_t pa, void **out)
+{
+    (void)ctx;
+    if (out == 0)
+        return 0;
+    *out = (void *)(uintptr_t)pa;
+    return 1;
+}
+
 int main(void)
 {
     /* N8.4.3.4.2: root kernel sintetis untuk konteks task di host. */
     task_set_kernel_root(0x0000000010000000ULL);
+    paging_set_resolver(test_identity_resolve, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("WowokOS Next - unit test antrean input task\n\n");
 

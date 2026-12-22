@@ -430,6 +430,71 @@ static void test_madt_override(void)
     CHECK_EQ(madt_parse(&m, raw, len), 1);
     CHECK_EQ(m.address_overridden, 1);
     CHECK_EQ(m.local_apic_address, 0xFEE01000u);
+
+    /* override 64-bit di atas 4 GiB tidak boleh terpotong menjadi 32-bit */
+    put64(raw + off + 4, 0x1FEE01000ULL);
+    fix_checksum(raw, len);
+    CHECK_EQ(madt_parse(&m, raw, len), 1);
+    CHECK_EQ(m.address_overridden, 1);
+    CHECK_EQ(m.local_apic_address, 0x1FEE01000ULL);
+}
+
+
+/* --- N8.4.4.1: validasi batas identity window, fallback XSDT->RSDT --- */
+
+static void test_window_and_fallback(void)
+{
+    printf("[batas identity window dan fallback XSDT/RSDT]\n");
+    memset(g_buf, 0, BUF_SIZE);
+
+    /* RSDP di luar identity window (8 GiB): ditolak tanpa dereference */
+    wos_acpi_t a;
+    CHECK_EQ(acpi_init(&a, 0x200000000ULL), 0);
+    CHECK_EQ(a.valid, 0);
+
+    /* XSDT checksum rusak, RSDT valid -> fallback ke RSDT */
+    uint64_t spcr = build_spcr(g_buf, OFF_SPCR, 0, 0xFEE00000ULL, 3);
+    uint64_t xsdt = build_xsdt(g_buf, spcr);
+    uint64_t rsdt = build_rsdt(g_buf, (uint32_t)spcr);
+    g_buf[OFF_XSDT + 9] ^= 0xFF; /* rusakkan checksum XSDT */
+    uint64_t rsdp = build_rsdp(g_buf, xsdt, (uint32_t)rsdt, 2);
+    CHECK_EQ(acpi_init(&a, rsdp), 1);
+    CHECK_EQ(a.use_xsdt, 0);
+    CHECK_EQ(a.xsdt_phys, 0);
+    CHECK(a.rsdt_phys != 0);
+    CHECK(acpi_find(&a, "SPCR") != NULL);
+
+    /* XSDT dan RSDT sama-sama rusak -> ACPI tidak tersedia */
+    g_buf[OFF_RSDT + 9] ^= 0xFF;
+    CHECK_EQ(acpi_init(&a, rsdp), 0);
+    CHECK_EQ(a.valid, 0);
+
+    /* XSDT payload bukan kelipatan 8 -> XSDT ditolak */
+    memset(g_buf, 0, BUF_SIZE);
+    spcr = build_spcr(g_buf, OFF_SPCR, 0, 0xFEE00000ULL, 3);
+    xsdt = build_xsdt(g_buf, spcr);
+    put32(g_buf + OFF_XSDT + 4, 36 + 12); /* bukan kelipatan 8 */
+    g_buf[OFF_XSDT + 9] = 0;
+    fix_checksum(g_buf + OFF_XSDT, 36 + 12);
+    rsdp = build_rsdp(g_buf, xsdt, 0, 2);
+    CHECK_EQ(acpi_init(&a, rsdp), 0);
+
+    /* Length SDT melewati identity window -> ditolak */
+    memset(g_buf, 0, BUF_SIZE);
+    spcr = build_spcr(g_buf, OFF_SPCR, 0, 0xFEE00000ULL, 3);
+    xsdt = build_xsdt(g_buf, spcr);
+    put32(g_buf + OFF_XSDT + 4, 0xFFFFFFF0u); /* len raksasa */
+    g_buf[OFF_XSDT + 9] = 0;
+    fix_checksum(g_buf + OFF_XSDT, 36 + 8);
+    rsdp = build_rsdp(g_buf, xsdt, 0, 2);
+    CHECK_EQ(acpi_init(&a, rsdp), 0);
+
+    /* Entri XSDT menunjuk alamat di luar window -> dilewati tanpa dereference */
+    memset(g_buf, 0, BUF_SIZE);
+    xsdt = build_xsdt(g_buf, 0x200000000ULL); /* 8 GiB */
+    rsdp = build_rsdp(g_buf, xsdt, 0, 2);
+    CHECK_EQ(acpi_init(&a, rsdp), 1);
+    CHECK(acpi_find(&a, "SPCR") == NULL);
 }
 
 int main(void)
@@ -450,6 +515,7 @@ int main(void)
     test_madt_ok();
     test_madt_failures();
     test_madt_override();
+    test_window_and_fallback();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

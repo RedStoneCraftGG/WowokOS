@@ -2815,8 +2815,13 @@ hardware fisik, VMware, atau SMP.
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | `test_vmm_guard.exe` | 37 |
-| 26 suite lain (N1–N8.2) | 10673 |
-| **Total** | **31 suite / 14602 assertion, 0 gagal** |
+| `test_acpi.exe` | 74 |
+| `test_apic.exe` | 467 |
+| `test_paging.exe` | 93 |
+| `test_pmm.exe` | 562 |
+| `test_mmio_plan.exe` | 66 |
+| 20 suite lain (N1–N8.2) | 9636 |
+| **Total** | **32 suite / 14827 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3627,6 +3632,47 @@ dibebaskan, PMM kembali ke baseline. `PREUNMAP` memastikan unmap tetap
 dijalankan walau pemeriksaan sebelum unmap gagal (`unmap_ok = 1`); `UNMAP`
 memastikan kegagalan unmap terdeteksi (`unmap_ok = 0`) dan cleanup tetap
 membebaskan AS sebelum halaman data.
+
+## N8.4.4.1 — Direct Physical Map (IMPLEMENTATION & TEST)
+
+Akses halaman page table tidak lagi bergantung pada identity mapping
+`PML4[0]`. Seluruh API paging publik menerima alamat fisik; dereference lewat
+resolver dua fase (`paging_set_resolver`):
+
+1. **Identity resolver** (`vmm_resolver_bootstrap()`) dipasang sebelum
+   `vmm_build()`/`vmm_validate()` — selama CR3 loader masih aktif.
+2. **Physmap resolver** dipasang di dalam `vmm_switch()` tepat setelah CR3
+   berpindah, sebelum pemanggilan API paging berikutnya.
+
+Physmap: `PML4[511]` PDPT[0..7], base `0xFFFFFF8000000000`, 8 GiB, flag
+`P|RW|NX`, supervisor. Isi = run PFN dengan `pmm_state != RESERVED` (bitmap
+PMM final adalah sumber kebenaran). Head/tail 4 KiB, tengah 2 MiB.
+
+`paging_collect_tables()` mengembalikan alamat fisik (bukan pointer).
+
+### Host test baru
+
+| Area | Suite | Isi |
+|---|---|---|
+| PMM | `test_pmm` | `pmm_reserve` dua tahap (idempoten, tolak ALLOCATED tanpa mutasi, overflow, pembulatan), `mark_range` overflow-safe, descriptor overflow (`invalid_desc`), `pages` dibulatkan ke atas, invariant counter |
+| Paging | `test_paging` | resolver arena PA→pointer host, PA di luar arena gagal, `collect_tables` mengembalikan PA |
+| APIC | `test_apic` | MAXPHYADDR 36–52 + malformed (0, 35, 53), MSR tidak tersedia, bit reserved, EN/EXTD 4 kombinasi, 4/5 GiB valid, 64 GiB invalid, 8 GiB ditolak window, override 64-bit |
+| ACPI | `test_acpi` | RSDP/XSDT/RSDT di luar window, len melewati window, payload bukan kelipatan entri, fallback XSDT→RSDT, keduanya invalid, override LAPIC 64-bit tidak terpotong |
+| MMIO plan | `test_mmio_plan` | batas 1 MiB..8 GiB, alignment, dedupe, kapasitas penuh, LAPIC MSR/MADT/efektif independen, IOAPIC hanya dari MADT |
+
+### QEMU
+
+| Run | Marker |
+|---|---|
+| normal boot | `cpuid_max_phyaddr = 40`, `cpuid_max_phyaddr_valid = 1`, `mmio_reserved_pages = 2`, `apic_status = ok`, `task_invariants = 0`, `sys_ok = 1` |
+| `-DWOS_DEMO_PHYSMAP` | `physmap_demo_ok = 1`, `physmap_struct_ok = 1`, `physmap_flags_ok = 1`, `physmap_count_ok = 1`, `physmap_mmio_ok = 1`, `physmap_priv_ok = 1`, `physmap_pmm_ok = 1`; 4K head di `0x100000`, 2M middle di `0x400000` |
+| `-DWOS_FAULT_PIC` | `apic_fallback_pic = 1`, `apic_mmio_failed = 0`, `BOOTOK` |
+
+`physmap_demo` memeriksa: `PML4[0]` dan `PML4[511]` utuh; seluruh entri
+physmap ber-flag `P|RW|NX`, tanpa `US/PCD/PWT`, PA = VA − base; setiap halaman
+terpetakan non-`RESERVED` dan jumlahnya sama dengan `usable_pages`; halaman low
+reserve dan MMIO APIC tidak punya alias WB; root privat nonaktif diakses lewat
+resolver physmap (map/walk/collect PA/unmap/destroy, PMM baseline).
 
 ## Temuan yang ditunda (status N7.7.6)
 

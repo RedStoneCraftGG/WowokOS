@@ -25,6 +25,10 @@ typedef struct wos_cpu {
     int has_leaf1;
     int has_ext;
     int has_leaf7;
+
+    /* N8.4.4.1: MAXPHYADDR dari CPUID 0x80000008 EAX[7:0]. */
+    uint32_t max_phyaddr;      /* 36..52 bila valid, 36 untuk leaf tidak tersedia */
+    int max_phyaddr_valid;     /* 0 = CPUID malformed (di luar 36..52) */
 } wos_cpu_t;
 
 enum {
@@ -63,6 +67,10 @@ uint64_t cpu_read_cr3(void);
 uint64_t cpu_read_cr4(void);
 uint64_t cpu_read_efer(void);
 uint64_t cpu_read_msr(uint32_t msr);
+
+/* N8.4.4.1: baca IA32_APIC_BASE hanya bila CPUID APIC dan MSR tersedia.
+ * 1 = berhasil (*valid=1), 0 = tidak tersedia/tidak didukung (*valid=0). */
+int cpu_read_apic_base(const wos_cpu_t *c, uint64_t *out, int *valid);
 void cpu_write_msr(uint32_t msr, uint64_t value);
 void cpu_write_cr0(uint64_t value);
 

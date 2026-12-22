@@ -13,6 +13,7 @@
 #include "wos/io.h"
 #include "wos/serial.h"
 #include "wos/terminal.h"
+#include "wos/vmm.h"
 
 #define DEFAULT_COM1 0x3F8u
 
@@ -24,6 +25,23 @@ static int g_has_serial;
 static int g_has_fb;
 static int g_serial_from_spcr;
 
+/* N8.4.4.1: rentang MMIO SPCR yang tervalidasi (offset register 0..5). */
+#define UART_REG_SPAN 6ULL
+static uint64_t g_spcr_mmio_base;
+static uint64_t g_spcr_mmio_len;
+static int g_spcr_mmio_valid;
+
+int console_spcr_mmio_range(uint64_t *base, uint64_t *len)
+{
+    if (!g_spcr_mmio_valid)
+        return 0;
+    if (base)
+        *base = g_spcr_mmio_base;
+    if (len)
+        *len = g_spcr_mmio_len;
+    return 1;
+}
+
 void console_early_init(void)
 {
     uart_init(&g_uart, DEFAULT_COM1, 0, 115200);
@@ -31,16 +49,27 @@ void console_early_init(void)
     g_serial_from_spcr = 0;
 }
 
-void console_platform_init(const wos_bootinfo_t *bi)
+void console_platform_init(const wos_bootinfo_t *bi, const wos_acpi_t *acpi)
 {
     /* --- serial: SPCR bila ada, jika tidak COM1 --- */
     int serial_ok = 0;
-    if (bi != NULL && (bi->flags & WOS_BI_FLAG_ACPI)) {
-        wos_acpi_t acpi;
-        if (acpi_init(&acpi, bi->rsdp_phys)) {
-            wos_spcr_t spcr;
-            acpi_read_spcr(&acpi, &spcr);
-            if (spcr.present && spcr.base != 0) {
+    if (bi != NULL && acpi != NULL) {
+        wos_spcr_t spcr;
+        acpi_read_spcr(acpi, &spcr);
+        if (spcr.present && spcr.base != 0) {
+            int usable = 0;
+            if (!spcr.mmio) {
+                usable = 1; /* port I/O: tidak butuh reservasi halaman */
+            } else if (spcr.base <= WOS_VMM_IDENTITY_BYTES - UART_REG_SPAN &&
+                       spcr.base + UART_REG_SPAN >= spcr.base) {
+                /* Catat rentang SEBELUM uart_init mengakses register;
+                 * tetap tercatat walau loopback gagal dan fallback COM1. */
+                g_spcr_mmio_base = spcr.base;
+                g_spcr_mmio_len = UART_REG_SPAN;
+                g_spcr_mmio_valid = 1;
+                usable = 1;
+            }
+            if (usable) {
                 uart_init(&g_uart, (uintptr_t)spcr.base, spcr.mmio, spcr.baud);
                 if (g_uart.present) {
                     serial_ok = 1;

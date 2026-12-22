@@ -5,7 +5,9 @@
 
 typedef struct wos_acpi {
     uint64_t rsdp_phys;
-    uint64_t sdt_phys; /* XSDT bila tersedia, jika tidak RSDT */
+    uint64_t sdt_phys;  /* kandidat utama (XSDT bila valid, jika tidak RSDT) */
+    uint64_t xsdt_phys; /* 0 bila tidak ada/tidak valid */
+    uint64_t rsdt_phys; /* 0 bila tidak ada/tidak valid */
     int use_xsdt;
     int valid;
 } wos_acpi_t;

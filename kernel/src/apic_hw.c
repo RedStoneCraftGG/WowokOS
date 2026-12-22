@@ -60,16 +60,21 @@ static void mmio_fail(apic_state_t *st, const char *why)
 }
 
 int apic_platform_init(apic_state_t *st, const wos_cpu_t *cpu, const madt_info_t *madt,
-                       pmm_t *pmm)
+                       pmm_t *pmm, const apic_platform_result_t *pr)
 {
-    if (st == 0 || cpu == 0 || pmm == 0)
+    if (st == 0 || cpu == 0 || pmm == 0 || pr == 0)
         return 0;
 
     memset(st, 0, sizeof(*st));
 
     st->cpuid_apic = cpu_has(cpu, WOS_FEAT_APIC);
     st->cpuid_x2apic = cpu_has(cpu, WOS_FEAT_X2APIC);
-    st->base_msr = cpu_read_msr(WOS_APIC_BASE_MSR);
+    {
+        uint64_t msr = 0;
+        int msr_valid = 0;
+        (void)cpu_read_apic_base(cpu, &msr, &msr_valid);
+        st->base_msr = msr_valid ? msr : 0;
+    }
     /* CPUID.1:EBX[31:24] = initial APIC ID prosesor yang menjalankan kode. */
     st->boot_apic_id = (cpu->f_ebx >> 24) & 0xFFu;
 
@@ -80,17 +85,12 @@ int apic_platform_init(apic_state_t *st, const wos_cpu_t *cpu, const madt_info_t
     return 0;
 #endif
 
-    apic_platform_result_t pr;
-    apic_platform_check(st->cpuid_apic, st->base_msr,
-                        madt ? madt->local_apic_address : 0,
-                        madt ? madt->address_overridden : 0, &pr);
+    st->status = pr->status;
+    st->madt_mismatch = pr->madt_mismatch;
+    st->used_override = pr->used_override;
+    st->lapic_phys = pr->phys;
 
-    st->status = pr.status;
-    st->madt_mismatch = pr.madt_mismatch;
-    st->used_override = pr.used_override;
-    st->lapic_phys = pr.phys;
-
-    if (pr.status != WOS_APIC_OK) {
+    if (pr->status != WOS_APIC_OK) {
         st->fallback_pic = 1;
         return 0;
     }

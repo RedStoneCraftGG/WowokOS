@@ -104,55 +104,94 @@ static void test_platform_check(void)
     apic_platform_result_t r;
 
     /* CPUID tanpa APIC */
-    apic_platform_check(0, 0xFEE00900ULL, 0xFEE00000u, 0, &r);
+    apic_platform_check(0, 1, 0xFEE00900ULL, 36, 1, 0xFEE00000u, 0, &r);
     CHECK_EQ(r.status, WOS_APIC_NO_CPUID);
 
-    /* APIC disabled di MSR */
-    apic_platform_check(1, 0xFEE00000ULL, 0xFEE00000u, 0, &r);
-    CHECK_EQ(r.status, WOS_APIC_DISABLED);
+    /* MSR tidak tersedia (CPUID MSR/APIC tidak mendukung) */
+    apic_platform_check(1, 0, 0, 36, 1, 0xFEE00000u, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_MSR_UNAVAILABLE);
 
-    /* x2APIC aktif: harus dilaporkan, bukan dipakai sebagai xAPIC MMIO */
-    apic_platform_check(1, 0xFEE00C00ULL, 0xFEE00000u, 0, &r);
+    /* MAXPHYADDR malformed */
+    apic_platform_check(1, 1, 0xFEE00900ULL, 0, 0, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_BAD_MAXPHYADDR);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 35, 0, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_BAD_MAXPHYADDR);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 53, 0, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_BAD_MAXPHYADDR);
+
+    /* bit reserved aktif (bit 9) -> ditolak, bukan dimask diam-diam */
+    apic_platform_check(1, 1, 0xFEE00000ULL | (1ULL << 9) | (1ULL << 11), 36, 1, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_MSR_RESERVED);
+    /* bit di atas MAXPHYADDR juga reserved */
+    apic_platform_check(1, 1, (1ULL << 40) | (1ULL << 11), 36, 1, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_MSR_RESERVED);
+
+    /* kombinasi EN/EXTD */
+    apic_platform_check(1, 1, 0xFEE00000ULL, 36, 1, 0, 0, &r);              /* EN=0 EXTD=0 */
+    CHECK_EQ(r.status, WOS_APIC_DISABLED);
+    apic_platform_check(1, 1, 0xFEE00000ULL | (1ULL << 10), 36, 1, 0, 0, &r); /* EN=0 EXTD=1 */
+    CHECK_EQ(r.status, WOS_APIC_BAD_MODE);
+    apic_platform_check(1, 1, 0xFEE00000ULL | (1ULL << 10) | (1ULL << 11), 36, 1, 0, 0, &r);
     CHECK_EQ(r.status, WOS_APIC_X2APIC);
 
-    /* bit rendah MSR adalah reserved: dimask, bukan dianggap tidak selaras */
-    apic_platform_check(1, 0xFEE00800ULL | (1ULL << 11), 0xFEE00000u, 0, &r);
+    /* BSP boleh 1, tidak memengaruhi alamat */
+    apic_platform_check(1, 1, 0xFEE00900ULL | (1ULL << 8), 36, 1, 0xFEE00000u, 0, &r);
     CHECK_EQ(r.status, WOS_APIC_OK);
-    CHECK_EQ(r.phys, 0xFEE00000u);
+    CHECK_EQ(r.phys, 0xFEE00000ULL);
+
+    /* MAXPHYADDR 36: 4 GiB dan 5 GiB valid, 64 GiB tidak */
+    apic_platform_check(1, 1, 0x100000000ULL | (1ULL << 11), 36, 1, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_OK);
+    CHECK_EQ(r.phys, 0x100000000ULL);
+    apic_platform_check(1, 1, 0x140000000ULL | (1ULL << 11), 36, 1, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_OK);
+    CHECK_EQ(r.phys, 0x140000000ULL);
+    /* 64 GiB hanya bisa datang dari override MADT (bit 36 di MSR reserved) */
+    apic_platform_check(1, 1, 0xFEE00900ULL, 36, 1, 0x1000000000ULL, 1, &r);
+    CHECK_EQ(r.status, WOS_APIC_BAD_ADDRESS);
+
+    /* MAXPHYADDR 52: 5 GiB valid, 8 GiB ditolak identity window */
+    apic_platform_check(1, 1, 0x140000000ULL | (1ULL << 11), 52, 1, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_OK);
+    apic_platform_check(1, 1, 0x200000000ULL | (1ULL << 11), 52, 1, 0, 0, &r);
+    CHECK_EQ(r.status, WOS_APIC_BAD_ADDRESS);
 
     /* alamat tidak selaras hanya bisa datang dari override MADT */
-    apic_platform_check(1, 0xFEE00900ULL, 0xFEE00800u, 1, &r);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 36, 1, 0xFEE00800u, 1, &r);
     CHECK_EQ(r.status, WOS_APIC_BAD_ADDRESS);
 
     /* alamat nol */
-    apic_platform_check(1, 0x00000800ULL, 0, 0, &r);
-    CHECK_EQ(r.status, WOS_APIC_BAD_ADDRESS);
-
-    /* alamat di atas 4 GiB */
-    apic_platform_check(1, 0x100000000ULL | (1ULL << 11), 0, 0, &r);
+    apic_platform_check(1, 1, 0x00000800ULL, 36, 1, 0, 0, &r);
     CHECK_EQ(r.status, WOS_APIC_BAD_ADDRESS);
 
     /* valid */
-    apic_platform_check(1, 0xFEE00900ULL, 0xFEE00000u, 0, &r);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 36, 1, 0xFEE00000u, 0, &r);
     CHECK_EQ(r.status, WOS_APIC_OK);
-    CHECK_EQ(r.phys, 0xFEE00000u);
+    CHECK_EQ(r.phys, 0xFEE00000ULL);
     CHECK_EQ(r.madt_mismatch, 0);
     CHECK_EQ(r.used_override, 0);
 
     /* MADT berbeda dengan MSR: dilaporkan, MSR tetap dipakai */
-    apic_platform_check(1, 0xFEE00900ULL, 0xFEE01000u, 0, &r);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 36, 1, 0xFEE01000u, 0, &r);
     CHECK_EQ(r.status, WOS_APIC_OK);
     CHECK_EQ(r.madt_mismatch, 1);
-    CHECK_EQ(r.phys, 0xFEE00000u);
+    CHECK_EQ(r.phys, 0xFEE00000ULL);
 
     /* Local APIC Address Override menang */
-    apic_platform_check(1, 0xFEE00900ULL, 0xFEE01000u, 1, &r);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 36, 1, 0xFEE01000u, 1, &r);
     CHECK_EQ(r.status, WOS_APIC_OK);
     CHECK_EQ(r.used_override, 1);
-    CHECK_EQ(r.phys, 0xFEE01000u);
+    CHECK_EQ(r.phys, 0xFEE01000ULL);
+
+    /* override 64-bit tidak dipotong: nilai di atas 4 GiB ditolak eksplisit */
+    apic_platform_check(1, 1, 0xFEE00900ULL, 52, 1, 0x140000000ULL, 1, &r);
+    CHECK_EQ(r.status, WOS_APIC_OK);
+    CHECK_EQ(r.phys, 0x140000000ULL);
+    apic_platform_check(1, 1, 0xFEE00900ULL, 36, 1, 0x1000000000ULL, 1, &r);
+    CHECK_EQ(r.status, WOS_APIC_BAD_ADDRESS);
 
     /* nama status tidak pernah NULL */
-    for (int s = 0; s <= 4; s++)
+    for (int s = 0; s <= 8; s++)
         CHECK(apic_status_name((apic_status_t)s) != NULL);
 }
 

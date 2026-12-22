@@ -46,6 +46,7 @@ void mem_dump(void)
     kprintf_kv("pmm_usable_bytes", g_pmm.usable_pages * WOS_PAGE_SIZE);
     kprintf_kv("pmm_limit_bytes", g_pmm.limit_bytes);
     kprintf_kv("pmm_map_bytes", g_pmm.map_bytes);
+    kprintf_kv("pmm_invalid_desc", g_pmm.invalid_desc);
 }
 
 int mem_selftest(void)

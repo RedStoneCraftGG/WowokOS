@@ -348,8 +348,20 @@ static void test_map_many_pages(void)
     CHECK_EQ(got, d2);
 }
 
+
+/* Resolver identitas host: alamat fisik simulasi == pointer host. */
+static int test_identity_resolve(void *ctx, uint64_t pa, void **out)
+{
+    (void)ctx;
+    if (out == 0)
+        return 0;
+    *out = (void *)(uintptr_t)pa;
+    return 1;
+}
+
 int main(void)
 {
+    paging_set_resolver(test_identity_resolve, 0);
     test_map_into_foreign_root();
     test_active_root_untouched();
     test_two_roots_isolated();

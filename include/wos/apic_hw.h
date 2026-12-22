@@ -30,7 +30,7 @@ typedef struct {
     int madt_ok;
     const char *madt_reason;
 
-    uint32_t lapic_phys;
+    uint64_t lapic_phys;
     uint64_t lapic_va;
     vmm_mmio_stat_t lapic_mmio;
 
@@ -58,7 +58,7 @@ typedef struct {
  * diset dan PIC tetap dimask — kernel tetap boleh lanjut boot.
  */
 int apic_platform_init(apic_state_t *st, const wos_cpu_t *cpu, const madt_info_t *madt,
-                       pmm_t *pmm);
+                       pmm_t *pmm, const apic_platform_result_t *pr);
 
 void apic_dump(const apic_state_t *st);
 

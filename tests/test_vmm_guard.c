@@ -186,8 +186,20 @@ static void test_pa_range(void)
     CHECK_EQ(vmm_pa_range_ok(0xFFFFFFFFFFFFF000ULL, 8192), 0); /* overflow */
 }
 
+
+/* Resolver identitas host: alamat fisik simulasi == pointer host. */
+static int test_identity_resolve(void *ctx, uint64_t pa, void **out)
+{
+    (void)ctx;
+    if (out == 0)
+        return 0;
+    *out = (void *)(uintptr_t)pa;
+    return 1;
+}
+
 int main(void)
 {
+    paging_set_resolver(test_identity_resolve, 0);
     test_slot_policy();
     test_range_basic();
     test_range_invalid();

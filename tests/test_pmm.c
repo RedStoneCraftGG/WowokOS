@@ -245,6 +245,158 @@ static void test_init_edges(void)
     CHECK_EQ(pmm_alloc(&p), 0);
 }
 
+
+/* --- N8.4.4.1: pmm_reserve dan descriptor overflow --- */
+
+static void check_invariants(void)
+{
+    CHECK_EQ(g_pmm.usable_pages + g_pmm.reserved_pages, g_pmm.pages);
+    CHECK_EQ(g_pmm.free_pages, g_pmm.usable_pages - g_pmm.allocated_pages);
+}
+
+static void test_reserve_basic(void)
+{
+    printf("[pmm_reserve dasar]\n");
+    reset();
+    uint64_t free0 = g_pmm.free_pages, usable0 = g_pmm.usable_pages;
+    uint64_t res0 = g_pmm.reserved_pages;
+
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x100000, WOS_PAGE_SIZE), 1);
+    CHECK_EQ(pmm_state(&g_pmm, 0x100000 / WOS_PAGE_SIZE), WOS_PMM_RESERVED);
+    CHECK_EQ(g_pmm.free_pages, free0 - 1);
+    CHECK_EQ(g_pmm.usable_pages, usable0 - 1);
+    CHECK_EQ(g_pmm.reserved_pages, res0 + 1);
+    check_invariants();
+
+    /* multi-halaman */
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x101000, 4 * WOS_PAGE_SIZE), 1);
+    CHECK_EQ(g_pmm.free_pages, free0 - 5);
+    check_invariants();
+
+    /* pmm_alloc tidak pernah mengembalikan halaman yang direservasi */
+    for (int i = 0; i < 32; i++) {
+        uint64_t a = pmm_alloc(&g_pmm);
+        CHECK(a != 0);
+        if (a >= 0x100000 && a < 0x105000)
+            CHECK(0);
+    }
+}
+
+static void test_reserve_idempotent(void)
+{
+    printf("[pmm_reserve idempoten]\n");
+    reset();
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x100000, 2 * WOS_PAGE_SIZE), 1);
+    uint64_t free1 = g_pmm.free_pages, usable1 = g_pmm.usable_pages;
+    uint64_t res1 = g_pmm.reserved_pages;
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x100000, 2 * WOS_PAGE_SIZE), 1);
+    CHECK_EQ(g_pmm.free_pages, free1);
+    CHECK_EQ(g_pmm.usable_pages, usable1);
+    CHECK_EQ(g_pmm.reserved_pages, res1);
+    check_invariants();
+}
+
+static void test_reserve_overlap_states(void)
+{
+    printf("[pmm_reserve overlap FREE/RESERVED]\n");
+    reset();
+    /* 0x09F000 reserved; 0x0A0000.. belum dicakup; 0x100000 free */
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x100000, 2 * WOS_PAGE_SIZE), 1);
+    /* rentang campuran: 1 halaman sudah RESERVED + 1 FREE */
+    uint64_t free0 = g_pmm.free_pages;
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x101000, 2 * WOS_PAGE_SIZE), 1);
+    CHECK_EQ(g_pmm.free_pages, free0 - 1);
+    check_invariants();
+}
+
+static void test_reserve_rejects_allocated(void)
+{
+    printf("[pmm_reserve menolak ALLOCATED]\n");
+    reset();
+    /* sisakan wilayah 0x210000.. bebas agar tetangga halaman juga FREE */
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x100000, 0x110000), 1);
+    uint64_t a0 = pmm_alloc(&g_pmm);
+    uint64_t a1 = pmm_alloc(&g_pmm);
+    uint64_t a2 = pmm_alloc(&g_pmm);
+    CHECK_EQ(a0, 0x210000ULL);
+    CHECK_EQ(a1, 0x211000ULL);
+    CHECK_EQ(a2, 0x212000ULL);
+    uint64_t free0 = g_pmm.free_pages, usable0 = g_pmm.usable_pages;
+    uint64_t res0 = g_pmm.reserved_pages;
+
+    /* ALLOCATED di awal, tengah, akhir rentang */
+    CHECK_EQ(pmm_reserve(&g_pmm, a0, 3 * WOS_PAGE_SIZE), 0);
+    CHECK_EQ(pmm_reserve(&g_pmm, a1, WOS_PAGE_SIZE), 0);
+    CHECK_EQ(pmm_reserve(&g_pmm, a2, WOS_PAGE_SIZE), 0);
+    CHECK_EQ(g_pmm.free_pages, free0);
+    CHECK_EQ(g_pmm.usable_pages, usable0);
+    CHECK_EQ(g_pmm.reserved_pages, res0);
+    CHECK_EQ(pmm_state(&g_pmm, a0 / WOS_PAGE_SIZE), WOS_PMM_ALLOCATED);
+    CHECK_EQ(pmm_state(&g_pmm, 0x213000 / WOS_PAGE_SIZE), WOS_PMM_FREE);
+    check_invariants();
+
+    /* campuran ALLOCATED + FREE: tidak boleh ada mutasi parsial */
+    CHECK_EQ(pmm_reserve(&g_pmm, a2, 2 * WOS_PAGE_SIZE), 0);
+    CHECK_EQ(g_pmm.free_pages, free0);
+    CHECK_EQ(pmm_state(&g_pmm, 0x213000 / WOS_PAGE_SIZE), WOS_PMM_FREE);
+    check_invariants();
+}
+
+static void test_reserve_overflow_and_rounding(void)
+{
+    printf("[pmm_reserve overflow dan pembulatan]\n");
+    reset();
+    uint64_t free0 = g_pmm.free_pages;
+    CHECK_EQ(pmm_reserve(&g_pmm, 0xFFFFFFFFFFFFF000ULL, 0x2000), 0);
+    CHECK_EQ(g_pmm.free_pages, free0);
+
+    /* tidak selaras: dibulatkan keluar ke 2 halaman */
+    CHECK_EQ(pmm_reserve(&g_pmm, 0x100800, 0x1000), 1);
+    CHECK_EQ(pmm_state(&g_pmm, 0x100000 / WOS_PAGE_SIZE), WOS_PMM_RESERVED);
+    CHECK_EQ(pmm_state(&g_pmm, 0x101000 / WOS_PAGE_SIZE), WOS_PMM_RESERVED);
+    CHECK_EQ(g_pmm.free_pages, free0 - 2);
+
+    /* melewati p->pages: dipotong, tidak menulis di luar bitmap */
+    uint64_t free1 = g_pmm.free_pages;
+    CHECK_EQ(pmm_reserve(&g_pmm, g_pmm.pages * WOS_PAGE_SIZE - WOS_PAGE_SIZE, 4 * WOS_PAGE_SIZE), 1);
+    CHECK_EQ(g_pmm.free_pages, free1); /* halaman terakhir sudah reserved */
+    check_invariants();
+}
+
+static void test_descriptor_overflow(void)
+{
+    printf("[descriptor overflow dan invalid_desc]\n");
+    static const wos_memdesc_t bad[] = {
+        { 0x100000, 0x100000, WOS_MEM_USABLE, 0 },
+        { 0xFFFFFFFFFFFFF000ULL, 0x2000, WOS_MEM_USABLE, 0 }, /* base+length overflow */
+        { 0x210000, 0x100000, WOS_MEM_USABLE, 0 },
+    };
+    memset(g_bitmap, 0xAA, sizeof(g_bitmap));
+    memset(&g_pmm, 0, sizeof(g_pmm));
+    CHECK(pmm_init(&g_pmm, bad, 3, g_bitmap, MAP_BYTES));
+    CHECK_EQ(g_pmm.invalid_desc, 1);
+    CHECK_EQ(g_pmm.pages, 0x310000ULL / WOS_PAGE_SIZE);
+    /* halaman yang tidak terkait descriptor valid tetap RESERVED */
+    CHECK_EQ(pmm_state(&g_pmm, 0x220000 / WOS_PAGE_SIZE), WOS_PMM_FREE);
+    CHECK_EQ(pmm_state(&g_pmm, 0x310000 / WOS_PAGE_SIZE - 1), WOS_PMM_FREE);
+    CHECK_EQ(pmm_state(&g_pmm, 0x100000 / WOS_PAGE_SIZE - 1), WOS_PMM_RESERVED);
+    check_invariants();
+}
+
+static void test_pages_round_up(void)
+{
+    printf("[pmm_init pembulatan pages ke atas]\n");
+    static const wos_memdesc_t m[] = {
+        { 0x100000, 0x1500, WOS_MEM_USABLE, 0 }, /* limit 0x101500 -> 0x102 halaman */
+    };
+    memset(g_bitmap, 0xAA, sizeof(g_bitmap));
+    memset(&g_pmm, 0, sizeof(g_pmm));
+    CHECK(pmm_init(&g_pmm, m, 1, g_bitmap, MAP_BYTES));
+    CHECK_EQ(g_pmm.pages, 0x102ULL);
+    CHECK_EQ(g_pmm.limit_bytes, 0x102ULL * WOS_PAGE_SIZE);
+    CHECK_EQ(pmm_state(&g_pmm, 0x101), WOS_PMM_FREE);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -259,6 +411,13 @@ int main(void)
     test_contig();
     test_stats_consistency();
     test_init_edges();
+    test_reserve_basic();
+    test_reserve_idempotent();
+    test_reserve_overlap_states();
+    test_reserve_rejects_allocated();
+    test_reserve_overflow_and_rounding();
+    test_descriptor_overflow();
+    test_pages_round_up();
 
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

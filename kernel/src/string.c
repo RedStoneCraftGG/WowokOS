@@ -15,7 +15,15 @@ void *memcpy(void *dst, const void *src, size_t n)
     return dst;
 }
 
-void *memmove(void *dst, const void *src, size_t n)
+/*
+ * Dipisah ke awal halaman (N8.4.4.1): loop salin 8-byte hasil optimasi
+ * compiler harus berada dalam satu halaman 4 KiB. Bila loop melintasi batas
+ * halaman, TCG QEMU memecah translation block dan setiap iterasi menyeberang
+ * dua TB - fb_scroll_up (memmove 4 MiB per baris) menjadi ~3x lebih lambat
+ * dan boot melewati ambang tick demo timer. Penempatan ini hanya tata letak,
+ * semantik tidak berubah.
+ */
+__attribute__((aligned(4096))) void *memmove(void *dst, const void *src, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;

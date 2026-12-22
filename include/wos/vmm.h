@@ -20,6 +20,10 @@
 #define WOS_VMM_FB_VMA 0xFFFFFFFFA0000000ULL
 #define WOS_VMM_IDENTITY_BYTES (8ULL << 30)
 
+/* N8.4.4.1: direct physical map di PML4[511] PDPT[0..7], 8 GiB. */
+#define WOS_PHYS_MAP_BASE 0xFFFFFF8000000000ULL
+#define WOS_PHYS_MAP_BYTES (8ULL << 30)
+
 typedef struct vmm_state {
     uint64_t old_cr3;
     uint64_t new_cr3;
@@ -83,6 +87,10 @@ int vmm_map_range(pmm_t *pmm, uint64_t va, uint64_t bytes, uint64_t *pages_out,
  * memiliki terjemahan di TLB perangkat keras ini.
  */
 uint64_t vmm_active_root(void);
+
+/* N8.4.4.1: pasang resolver identity (bootstrap) sebelum API paging dipakai.
+ * Resolver physmap dipasang otomatis oleh vmm_switch() setelah CR3 berpindah. */
+void vmm_resolver_bootstrap(void);
 
 /* Memetakan rentang fisik eksplisit (flags ditentukan pemanggil). */
 int vmm_map_phys_into(pmm_t *pmm, uint64_t root_phys, uint64_t va, uint64_t pa,

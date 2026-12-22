@@ -22,9 +22,13 @@ static void mark_range(pmm_t *p, uint64_t base, uint64_t length, uint8_t state)
 {
     if (length == 0)
         return;
+    if (base + length < base)
+        return; /* overflow: descriptor invalid diabaikan */
 
+    uint64_t end = base + length;
     uint64_t first = base / WOS_PAGE_SIZE;
-    uint64_t last = (base + length + WOS_PAGE_SIZE - 1) / WOS_PAGE_SIZE; /* eksklusif */
+    /* Pembulatan keluar tanpa penambahan yang bisa overflow. */
+    uint64_t last = (end / WOS_PAGE_SIZE) + ((end % WOS_PAGE_SIZE) != 0 ? 1ULL : 0ULL);
 
     if (first >= p->pages)
         return;
@@ -47,13 +51,21 @@ int pmm_init(pmm_t *p, const wos_memdesc_t *desc, uint64_t count, uint8_t *map,
     p->free_pages = 0;
     p->limit_bytes = 0;
     p->next_hint = 0;
+    p->invalid_desc = 0;
 
     if (map == 0 || map_bytes == 0 || desc == 0)
         return 0;
 
-    /* Batas: alamat tertinggi pada memory map, dibatasi jendela identitas. */
+    /* Batas: alamat tertinggi pada memory map, dibatasi jendela identitas.
+     * Descriptor yang base+length-nya overflow dilewati dan dicatat. */
     uint64_t limit = 0;
     for (uint64_t i = 0; i < count; i++) {
+        if (desc[i].length == 0)
+            continue;
+        if (desc[i].base + desc[i].length < desc[i].base) {
+            p->invalid_desc++;
+            continue;
+        }
         uint64_t end = desc[i].base + desc[i].length;
         if (end > limit)
             limit = end;
@@ -61,10 +73,13 @@ int pmm_init(pmm_t *p, const wos_memdesc_t *desc, uint64_t count, uint8_t *map,
     if (limit > WOS_PMM_MAX_BYTES)
         limit = WOS_PMM_MAX_BYTES;
 
-    uint64_t pages = limit / WOS_PAGE_SIZE;
-    uint64_t cap = map_bytes * 4; /* 4 halaman per byte */
+    /* Pembulatan ke atas, overflow-safe. */
+    uint64_t pages = (limit / WOS_PAGE_SIZE) + ((limit % WOS_PAGE_SIZE) != 0 ? 1ULL : 0ULL);
+    uint64_t cap = (map_bytes > (UINT64_MAX / 4)) ? UINT64_MAX : map_bytes * 4;
     if (pages > cap)
         pages = cap;
+    if (pages > WOS_PMM_MAX_PAGES)
+        pages = WOS_PMM_MAX_PAGES;
     if (pages == 0)
         return 0;
 
@@ -175,4 +190,41 @@ int pmm_state(const pmm_t *p, uint64_t pfn)
     if (pfn >= p->pages)
         return -1;
     return (int)state_get(p, pfn);
+}
+
+int pmm_reserve(pmm_t *p, uint64_t base, uint64_t length)
+{
+    if (p == 0 || p->map == 0 || p->pages == 0)
+        return 0;
+    if (length == 0)
+        return 1;
+    if (base + length < base)
+        return 0; /* overflow */
+
+    uint64_t end = base + length;
+    uint64_t first = base / WOS_PAGE_SIZE;
+    uint64_t last = (end / WOS_PAGE_SIZE) + ((end % WOS_PAGE_SIZE) != 0 ? 1ULL : 0ULL);
+
+    if (first >= p->pages)
+        return 1;
+    if (last > p->pages)
+        last = p->pages;
+
+    /* Tahap 1: validasi seluruh halaman tanpa mutasi. */
+    for (uint64_t pfn = first; pfn < last; pfn++) {
+        uint8_t st = state_get(p, pfn);
+        if (st != WOS_PMM_FREE && st != WOS_PMM_RESERVED)
+            return 0; /* ALLOCATED atau state tidak valid */
+    }
+
+    /* Tahap 2: ubah hanya FREE -> RESERVED. */
+    for (uint64_t pfn = first; pfn < last; pfn++) {
+        if (state_get(p, pfn) != WOS_PMM_FREE)
+            continue;
+        state_set(p, pfn, WOS_PMM_RESERVED);
+        p->free_pages--;
+        p->usable_pages--;
+        p->reserved_pages++;
+    }
+    return 1;
 }
