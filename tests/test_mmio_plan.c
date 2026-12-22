@@ -120,7 +120,7 @@ static void test_lapic(void)
     pr.phys = 0xFEE01000ULL;
     n = 0;
     CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL | (1ULL << 11),
-                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+                                WOS_APIC_BASE_MASK, &pr, &m, 0, 0), 1);
     CHECK_EQ(n, 2);
     CHECK(has_page(l, n, 0xFEE00000ULL));
     CHECK(has_page(l, n, 0xFEE01000ULL));
@@ -130,7 +130,7 @@ static void test_lapic(void)
     pr.phys = 0xFEE00000ULL;
     n = 0;
     CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL | (1ULL << 11),
-                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+                                WOS_APIC_BASE_MASK, &pr, &m, 0, 0), 1);
     CHECK_EQ(n, 1);
 
     /* APIC disabled: MSR tetap direservasi, MADT tetap direservasi */
@@ -139,7 +139,7 @@ static void test_lapic(void)
     m.local_apic_address = 0xFEE02000ULL;
     n = 0;
     CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL,
-                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+                                WOS_APIC_BASE_MASK, &pr, &m, 0, 0), 1);
     CHECK_EQ(n, 2);
     CHECK(has_page(l, n, 0xFEE00000ULL));
     CHECK(has_page(l, n, 0xFEE02000ULL));
@@ -148,7 +148,7 @@ static void test_lapic(void)
     n = 0;
     CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP,
                                 0xFEE00000ULL | (1ULL << 9) | (1ULL << 11),
-                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+                                WOS_APIC_BASE_MASK, &pr, &m, 0, 0), 1);
     CHECK_EQ(n, 1);
     CHECK(has_page(l, n, 0xFEE02000ULL));
 
@@ -158,7 +158,7 @@ static void test_lapic(void)
     pr.phys = 0x140000000ULL; /* > 4 GiB, valid */
     n = 0;
     CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0,
-                                WOS_APIC_BASE_MASK, &pr, &m), 1);
+                                WOS_APIC_BASE_MASK, &pr, &m, 0, 0), 1);
     CHECK_EQ(n, 1);
     CHECK(has_page(l, n, 0x140000000ULL));
 
@@ -166,7 +166,7 @@ static void test_lapic(void)
     n = 0;
     pr.status = WOS_APIC_NO_CPUID;
     CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0xFEE00000ULL | (1ULL << 11),
-                                WOS_APIC_BASE_MASK, &pr, 0), 1);
+                                WOS_APIC_BASE_MASK, &pr, 0, 0, 0), 1);
     CHECK_EQ(n, 1);
     CHECK(has_page(l, n, 0xFEE00000ULL));
 }
@@ -178,7 +178,7 @@ static void test_ioapic(void)
     int n = 0;
     madt_info_t m;
 
-    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, 0), 1);
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, 0, 0, 0), 1);
     CHECK_EQ(n, 0);
 
     memset(&m, 0, sizeof(m));
@@ -186,7 +186,7 @@ static void test_ioapic(void)
     m.ioapic[0].address = 0xFEC00000u;
     m.ioapic[1].address = 0xFEC00000u; /* duplikat */
     m.ioapic[2].address = 0xFEC01000u;
-    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m), 1);
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m, 0, 0), 1);
     CHECK_EQ(n, 2);
     CHECK(has_page(l, n, 0xFEC00000ULL));
     CHECK(has_page(l, n, 0xFEC01000ULL));
@@ -197,7 +197,7 @@ static void test_ioapic(void)
     m.ioapic[1].address = 0xFEC00800u; /* tak selaras */
     m.ioapic[2].address = 0x80000u;    /* < 1 MiB */
     n = 0;
-    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m), 1);
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m, 0, 0), 1);
     CHECK_EQ(n, 0);
 
     /* kapasitas penuh -> gagal */
@@ -207,8 +207,78 @@ static void test_ioapic(void)
     m.ioapic[0].address = 0xFEC00000u;
     m.ioapic[1].address = 0xFEC01000u;
     m.ioapic[2].address = 0xFEC02000u;
-    CHECK_EQ(mmio_collect_ioapic(small, &sn, 2, &m), 0);
+    CHECK_EQ(mmio_collect_ioapic(small, &sn, 2, &m, 0, 0), 0);
     CHECK_EQ(sn, 2);
+}
+
+
+/* --- R3: alamat perangkat tidak boleh tumpang tindih RAM usable (T5/T6) --- */
+
+static const wos_memdesc_t g_mm[] = {
+    { 0x0ULL, 0x9F000ULL, WOS_MEM_USABLE, 0 },
+    { 0x100000ULL, 0x1000000ULL, WOS_MEM_USABLE, 0 }, /* 1 MiB..17 MiB usable */
+    { 0x80000000ULL, 0x100000ULL, WOS_MEM_FRAMEBUFFER, 0 },
+};
+
+static void test_memmap_overlap(void)
+{
+    printf("[R3 memory map: usable RAM tidak boleh jadi kandidat perangkat]\n");
+    mmio_page_t l[WOS_MMIO_PAGE_CAP];
+    int n = 0;
+    madt_info_t m;
+    apic_platform_result_t pr;
+
+    /* mmio_range_valid: batas, overflow, window, overlap */
+    CHECK_EQ(mmio_range_valid(0xFEE00000ULL, 4096, g_mm, 3), 1);
+    CHECK_EQ(mmio_range_valid(0x200000ULL, 4096, g_mm, 3), 0);   /* di dalam usable */
+    CHECK_EQ(mmio_range_valid(0x1000000ULL, 4096, g_mm, 3), 0);  /* page terakhir usable */
+    CHECK_EQ(mmio_range_valid(0x1100000ULL, 4096, g_mm, 3), 1);  /* tepat setelah usable */
+    CHECK_EQ(mmio_range_valid(0xFFF000ULL, 4096, g_mm, 3), 0);   /* 0x1000000 overlap */
+    CHECK_EQ(mmio_range_valid(0xFFFFFFFFFFFFF000ULL, 8192, g_mm, 3), 0);
+    CHECK_EQ(mmio_range_valid(0, 4096, g_mm, 3), 0);
+    CHECK_EQ(mmio_range_valid(8ULL << 30, 4096, g_mm, 3), 0);
+
+    /* T5: IOAPIC di dalam RAM usable -> ditolak, tidak masuk daftar */
+    memset(&m, 0, sizeof(m));
+    m.ioapic_count = 2;
+    m.ioapic[0].address = 0x200000u;    /* usable */
+    m.ioapic[1].address = 0xFEC00000u;  /* valid */
+    n = 0;
+    CHECK_EQ(mmio_collect_ioapic(l, &n, WOS_MMIO_PAGE_CAP, &m, g_mm, 3), 1);
+    CHECK_EQ(n, 1);
+    CHECK(has_page(l, n, 0xFEC00000ULL));
+    CHECK(!has_page(l, n, 0x200000ULL));
+
+    madt_filter_devices(&m, g_mm, 3);
+    CHECK_EQ(m.ioapic_count, 1);
+    CHECK_EQ(m.ioapic[0].address, 0xFEC00000u);
+
+    /* T6: LAPIC MSR/MADT/efektif di dalam RAM usable -> ditolak semua */
+    memset(&m, 0, sizeof(m));
+    memset(&pr, 0, sizeof(pr));
+    m.local_apic_address = 0x300000ULL; /* usable */
+    m.address_overridden = 1;
+    pr.status = WOS_APIC_OK;
+    pr.phys = 0x300000ULL; /* usable */
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP,
+                                0x300000ULL | (1ULL << 11), WOS_APIC_BASE_MASK,
+                                &pr, &m, g_mm, 3), 1);
+    CHECK_EQ(n, 0);
+
+    madt_filter_devices(&m, g_mm, 3);
+    CHECK_EQ(m.local_apic_address, 0);
+    CHECK_EQ(m.address_overridden, 0);
+
+    /* LAPIC valid di luar usable tetap diterima */
+    m.local_apic_address = 0xFEE00000ULL;
+    m.address_overridden = 1;
+    pr.phys = 0xFEE00000ULL;
+    n = 0;
+    CHECK_EQ(mmio_collect_lapic(l, &n, WOS_MMIO_PAGE_CAP, 0, WOS_APIC_BASE_MASK,
+                                &pr, &m, g_mm, 3), 1);
+    CHECK_EQ(n, 1);
+    CHECK(has_page(l, n, 0xFEE00000ULL));
 }
 
 int main(void)
@@ -218,6 +288,7 @@ int main(void)
     test_add_range();
     test_lapic();
     test_ioapic();
+    test_memmap_overlap();
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

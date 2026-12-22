@@ -2815,13 +2815,14 @@ hardware fisik, VMware, atau SMP.
 | `test_syscall.exe` | 272 |
 | `test_vmm_root.exe` | 93 |
 | `test_vmm_guard.exe` | 37 |
-| `test_acpi.exe` | 74 |
+| `test_acpi.exe` | 85 |
 | `test_apic.exe` | 467 |
 | `test_paging.exe` | 93 |
 | `test_pmm.exe` | 562 |
-| `test_mmio_plan.exe` | 66 |
-| 20 suite lain (N1–N8.2) | 9636 |
-| **Total** | **32 suite / 14827 assertion, 0 gagal** |
+| `test_mmio_plan.exe` | 87 |
+| `test_spcr.exe` | 120 |
+| 21 suite lain (N1–N8.2) | 9636 |
+| **Total** | **33 suite / 14979 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3673,6 +3674,55 @@ physmap ber-flag `P|RW|NX`, tanpa `US/PCD/PWT`, PA = VA − base; setiap halaman
 terpetakan non-`RESERVED` dan jumlahnya sama dengan `usable_pages`; halaman low
 reserve dan MMIO APIC tidak punya alias WB; root privat nonaktif diakses lewat
 resolver physmap (map/walk/collect PA/unmap/destroy, PMM baseline).
+
+## N8.4.4.1 revisi — Targeted fixes R1–R6 (READY FOR AUDIT)
+
+Perbaikan atas temuan audit independen pada commit `8a3894f`:
+
+- **R1 MADT trailing byte**: `madt_parse` menolak sisa byte setelah entri
+  terakhir (`off != length`), header entri wajib lengkap, `elen` tidak boleh
+  melewati sisa tabel.
+- **R2 MADT capacity overflow**: entri LAPIC/IOAPIC/ISO yang melebihi
+  kapasitas (8/4/16) menolak seluruh tabel (return 0), tanpa truncation.
+- **R3 validasi alamat perangkat**: `madt_device_addr_ok()` memeriksa
+  alignment, >= 1 MiB, overflow, identity window, dan overlap dengan RAM
+  `WOS_MEM_USABLE`; `madt_filter_devices()` menolak kandidat LAPIC/IOAPIC
+  yang overlap RAM tanpa mengarang alamat pengganti; `mmio_plan` memvalidasi
+  ulang setiap kandidat dan `main` menolak `apic_pr.phys` yang overlap RAM
+  (fallback PIC).
+- **R4 SPCR dua tahap**: `console_platform_init` hanya mem-parse dan menyimpan
+  kandidat SPCR; COM1 tetap early console; rentang SPCR masuk `mmio_plan`,
+  direservasi sebelum `mem_selftest`, baru dipetakan dan diaktifkan setelah
+  `vmm_switch` + `vmm_post_check`.
+- **R5 UC SPCR**: `console_spcr_activate` memetakan via `vmm_map_mmio()`
+  (setelah CR3 final), lalu memverifikasi nyata tiap PTE lewat
+  `paging_walk_entry` + `pat_type_from_pte == UC`; gagal = fallback COM1.
+- **R6 GAS/interface**: `spcr_parse_table` hanya menerima interface 0x00
+  (16550), GAS width 8 / offset 0 / access byte, space 0/1, alamat I/O
+  16-bit yang seluruh registernya muat, dan rentang MMIO di dalam identity
+  window; halaman dibulatkan keluar (1–2 halaman). `uart_init` menjaga
+  batas port/alamat.
+
+### Pengujian revisi
+
+| ID | Bukti |
+|---|---|
+| T1–T4 | `test_acpi`: trailing byte, kapasitas LAPIC/IOAPIC/ISO (plus batas tepat) |
+| T5–T6 | `test_mmio_plan`: IOAPIC/LAPIC overlap RAM usable ditolak; `mmio_range_valid` |
+| T7–T9 | `test_spcr`: interface/GAS/port 16-bit ditolak |
+| T10–T11 | `test_spcr`: pembulatan halaman & lintas 2 halaman (rencana + reservasi) |
+| T12–T13 | `test_spcr`: aktivasi sebelum map UC ditolak; urutan map→verify→uart ditegakkan; fixture integrasi memakai PMM nyata + backend paging palsu |
+
+QEMU seam `-DWOS_TEST_SPCR` (tabel SPCR sintetis di 0xFEDC0000): melewati
+parse → plan → reserve (`mmio_reserved_pages = 3`) → CR3 switch → peta UC
+nyata via `vmm_map_mmio` → verifikasi PTE UC nyata
+(`spcr_state_after_activate = 4`, `spcr_uc_verified = 1`) → UART loopback
+palsu gagal → `spcr_active = 0`, `spcr_fallback_com1 = 1`. CI memeriksa
+urutan penanda parse < reserve < switch < UC verified.
+
+Keterbatasan: QEMU/OVMF tidak menyediakan SPCR nyata; aktivasi UART SPCR
+yang sukses (loopback 0xAE) hanya diuji di host dengan backend UART palsu.
+Jalur paging nyata (vmm_map_mmio + walk PTE + PAT) diuji di QEMU seam.
 
 ## Temuan yang ditunda (status N7.7.6)
 

@@ -9,6 +9,7 @@
 
 #include "wos/acpi.h"
 #include "wos/vmm.h"
+#include "spcr.h"
 
 #define SDT_HEADER_SIZE 36u
 #define ACPI_MAX_TABLE 0x100000u
@@ -162,33 +163,12 @@ const void *acpi_find(const wos_acpi_t *a, const char sig[4])
 
 void acpi_read_spcr(const wos_acpi_t *a, wos_spcr_t *out)
 {
-    static const uint32_t bauds[] = { 9600, 19200, 57600, 115200, 230400, 460800, 921600 };
-
+    if (out == 0)
+        return;
     memset(out, 0, sizeof(*out));
     const uint8_t *t = (const uint8_t *)acpi_find(a, "SPCR");
     if (t == NULL)
         return;
-
     uint32_t len = rd32(t + 4);
-    if (len < 52)
-        return;
-
-    uint8_t space = t[40];
-    uint64_t addr = rd64(t + 44);
-    if (addr == 0)
-        return;
-    if (space != 0 && space != 1)
-        return; /* alamat tidak dapat dipakai kernel saat ini */
-
-    out->interface_type = t[36];
-    out->base = addr;
-    out->mmio = (space == 0);
-    out->irq = (len > 53) ? t[53] : 0;
-    out->baud = 115200;
-    if (len > 58) {
-        uint8_t b = t[58];
-        if (b < 7)
-            out->baud = bauds[b];
-    }
-    out->present = 1;
+    (void)spcr_parse_table(t, len, out);
 }

@@ -4026,6 +4026,20 @@ kini overflow-safe; descriptor invalid dilewati dan dicatat di
 batas identity window 8 GiB dan fallback XSDT→RSDT; `apic_platform_check()`
 menerima MAXPHYADDR (36..52) dan menolak bit reserved/mode tidak valid.
 
+## N8.4.4.1 revisi — Targeted fixes (R1–R6)
+
+- MADT menolak trailing byte dan kapasitas LAPIC/IOAPIC/ISO yang meluap
+  (tanpa truncation).
+- Kandidat alamat LAPIC/IOAPIC divalidasi terhadap memory map: tidak boleh
+  tumpang tindih RAM `WOS_MEM_USABLE`; kandidat tidak valid dibuang dan
+  jalur fallback APIC/PIC dipakai.
+- SPCR diparse/di validasi (interface 16550, GAS 8-bit offset 0 access byte,
+  port I/O 16-bit, MMIO dalam identity window) tanpa mengakses register;
+  COM1 tetap early console. Rentang MMIO SPCR masuk rencana reservasi PMM,
+  dipetakan UC dengan `vmm_map_mmio()` setelah CR3 final, diverifikasi PTE-nya
+  (PCD|PWT + PAT UC) lewat walk nyata, baru UART SPCR diaktifkan; kegagalan
+  apa pun kembali ke COM1.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

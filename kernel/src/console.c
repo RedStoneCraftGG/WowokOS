@@ -12,8 +12,14 @@
 #include "wos/framebuffer.h"
 #include "wos/io.h"
 #include "wos/serial.h"
+#include "wos/string.h"
 #include "wos/terminal.h"
 #include "wos/vmm.h"
+#include "wos/paging.h"
+#include "wos/pat.h"
+
+#include "console_spcr.h"
+#include "spcr.h"
 
 #define DEFAULT_COM1 0x3F8u
 
@@ -25,20 +31,119 @@ static int g_has_serial;
 static int g_has_fb;
 static int g_serial_from_spcr;
 
-/* N8.4.4.1: rentang MMIO SPCR yang tervalidasi (offset register 0..5). */
-#define UART_REG_SPAN 6ULL
-static uint64_t g_spcr_mmio_base;
-static uint64_t g_spcr_mmio_len;
-static int g_spcr_mmio_valid;
+/* N8.4.4.1 revisi: kandidat SPCR ditahan sampai peta UC terverifikasi. */
+static spcr_flow_t g_spcr_flow;
+static wos_uart_t g_spcr_uart;
 
-int console_spcr_mmio_range(uint64_t *base, uint64_t *len)
+static int console_spcr_map_uc(void *ctx, uint64_t page_base, uint64_t page_len,
+                               uint64_t *va_out)
 {
-    if (!g_spcr_mmio_valid)
+    pmm_t *pmm = (pmm_t *)ctx;
+    uint64_t va = 0;
+    vmm_mmio_stat_t st;
+    memset(&st, 0, sizeof(st));
+    if (!vmm_map_mmio(pmm, page_base, page_len, &va, &st))
         return 0;
-    if (base)
-        *base = g_spcr_mmio_base;
-    if (len)
-        *len = g_spcr_mmio_len;
+    if (va != page_base)
+        return 0;
+    if (va_out)
+        *va_out = va;
+    return 1;
+}
+
+/* Verifikasi nyata: walk page table aktif dan buktikan tiap halaman SPCR
+ * memakai PTE 4 KiB dengan PCD|PWT dan tipe PAT UC (bukan sekadar map sukses). */
+static int console_spcr_verify_uc(void *ctx, uint64_t page_base, uint64_t page_len)
+{
+    (void)ctx;
+    uint64_t root = vmm_active_root();
+    if (root == 0)
+        return 0;
+    if (page_base + page_len < page_base)
+        return 0;
+    pat_table_t pat;
+    pat_decode(vmm_pat_read(), &pat);
+    if (!pat_mmio_is_uc(&pat))
+        return 0;
+    for (uint64_t a = page_base; a < page_base + page_len; a += WOS_PAGE_SIZE) {
+        uint64_t leaf = paging_walk_entry(root, a);
+        if ((leaf & PTE_P) == 0 || (leaf & PTE_PS) != 0)
+            return 0;
+        if ((leaf & (PTE_PCD | PTE_PWT)) != (PTE_PCD | PTE_PWT))
+            return 0;
+        if ((leaf & PTE_ADDR_MASK) != a)
+            return 0;
+        if (pat_type_from_pte(&pat, leaf, 0) != WOS_PAT_TYPE_UC)
+            return 0;
+    }
+    return 1;
+}
+
+static int console_spcr_uart_init(void *ctx, uint64_t base, int mmio, uint32_t baud,
+                                  int *present)
+{
+    (void)ctx;
+    wos_uart_t u;
+    uart_init(&u, (uintptr_t)base, mmio, baud);
+    if (present)
+        *present = u.present;
+    if (!u.present)
+        return 0;
+    g_spcr_uart = u;
+    return 1;
+}
+
+int console_spcr_candidate(void)
+{
+    return (g_spcr_flow.state != SPCR_FLOW_NONE) ? 1 : 0;
+}
+
+int console_spcr_state(void)
+{
+    return g_spcr_flow.state;
+}
+
+const wos_spcr_t *console_spcr_info(void)
+{
+    return console_spcr_candidate() ? &g_spcr_flow.spcr : 0;
+}
+
+int console_spcr_offer_table(const uint8_t *t, uint32_t len,
+                             const wos_memdesc_t *mm, uint64_t mm_count)
+{
+    return spcr_flow_offer_table(&g_spcr_flow, t, len, mm, mm_count);
+}
+
+int console_spcr_plan_mmio(mmio_page_t *list, int *n, int cap)
+{
+    if (g_spcr_flow.state == SPCR_FLOW_NONE)
+        return 1;
+    return spcr_flow_plan(&g_spcr_flow, list, n, cap);
+}
+
+int console_spcr_reserve(pmm_t *pmm)
+{
+    if (g_spcr_flow.state == SPCR_FLOW_NONE)
+        return 1;
+    return spcr_flow_reserve(&g_spcr_flow, pmm);
+}
+
+int console_spcr_activate(pmm_t *pmm)
+{
+    if (g_spcr_flow.state == SPCR_FLOW_NONE)
+        return 0;
+    spcr_backend_t b;
+    b.map_uc = console_spcr_map_uc;
+    b.verify_uc = console_spcr_verify_uc;
+    b.uart_init = console_spcr_uart_init;
+    b.ctx = pmm;
+    if (!spcr_flow_map_uc(&g_spcr_flow, &b))
+        return 0;
+    if (!spcr_flow_activate(&g_spcr_flow, &b))
+        return 0;
+    g_uart = g_spcr_uart;
+    g_has_serial = 1;
+    g_serial_from_spcr = 1;
     return 1;
 }
 
@@ -51,40 +156,28 @@ void console_early_init(void)
 
 void console_platform_init(const wos_bootinfo_t *bi, const wos_acpi_t *acpi)
 {
-    /* --- serial: SPCR bila ada, jika tidak COM1 --- */
-    int serial_ok = 0;
+    /* R4: parse metadata SPCR dan simpan kandidat; JANGAN sentuh register
+     * UART SPCR di sini. COM1 tetap early console sampai pemetaan UC
+     * terverifikasi setelah CR3 final. */
+    spcr_flow_init(&g_spcr_flow);
     if (bi != NULL && acpi != NULL) {
         wos_spcr_t spcr;
         acpi_read_spcr(acpi, &spcr);
-        if (spcr.present && spcr.base != 0) {
-            int usable = 0;
-            if (!spcr.mmio) {
-                usable = 1; /* port I/O: tidak butuh reservasi halaman */
-            } else if (spcr.base <= WOS_VMM_IDENTITY_BYTES - UART_REG_SPAN &&
-                       spcr.base + UART_REG_SPAN >= spcr.base) {
-                /* Catat rentang SEBELUM uart_init mengakses register;
-                 * tetap tercatat walau loopback gagal dan fallback COM1. */
-                g_spcr_mmio_base = spcr.base;
-                g_spcr_mmio_len = UART_REG_SPAN;
-                g_spcr_mmio_valid = 1;
-                usable = 1;
-            }
-            if (usable) {
-                uart_init(&g_uart, (uintptr_t)spcr.base, spcr.mmio, spcr.baud);
-                if (g_uart.present) {
-                    serial_ok = 1;
-                    g_serial_from_spcr = 1;
-                }
-            }
+        if (spcr.present) {
+            const wos_memdesc_t *mm = (const wos_memdesc_t *)(uintptr_t)bi->memmap_ptr;
+            uint64_t cnt = bi->memmap_count;
+            int ok = 1;
+            if (spcr.mmio)
+                ok = mmio_range_valid(spcr.page_base, spcr.page_len, mm, cnt);
+            if (ok)
+                (void)spcr_flow_load(&g_spcr_flow, &spcr);
         }
     }
-    if (!serial_ok) {
+    if (!g_has_serial) {
         uart_init(&g_uart, DEFAULT_COM1, 0, 115200);
         g_has_serial = g_uart.present;
-        g_serial_from_spcr = 0;
-    } else {
-        g_has_serial = 1;
     }
+    g_serial_from_spcr = 0;
 
     /* --- framebuffer --- */
     g_has_fb = 0;

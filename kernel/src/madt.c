@@ -6,6 +6,7 @@
  */
 #include "wos/madt.h"
 #include "wos/string.h"
+#include "wos/vmm.h"
 
 #define MADT_HEADER 36u
 #define MADT_MIN_LENGTH 44u /* header + local apic address + flags */
@@ -53,6 +54,68 @@ const char *madt_trigger_name(int trigger)
     }
 }
 
+static int range_overlaps_usable(uint64_t addr, uint64_t len, const wos_memdesc_t *mm,
+                                 uint64_t mm_count)
+{
+    if (len == 0 || mm == 0 || mm_count == 0)
+        return 0;
+    if (addr + len < addr)
+        return 1; /* overflow: anggap tumpang tindih */
+    uint64_t end = addr + len;
+    for (uint64_t i = 0; i < mm_count; i++) {
+        if (mm[i].type != WOS_MEM_USABLE || mm[i].length == 0)
+            continue;
+        uint64_t dbase = mm[i].base;
+        uint64_t dend = dbase + mm[i].length;
+        if (dend < dbase)
+            dend = UINT64_MAX; /* descriptor malformed: konservatif */
+        if (addr < dend && dbase < end)
+            return 1;
+    }
+    return 0;
+}
+
+int madt_device_addr_ok(uint64_t addr, uint64_t len, const wos_memdesc_t *mm,
+                        uint64_t mm_count)
+{
+    if (addr == 0 || len == 0)
+        return 0;
+    if ((addr & 0xFFFULL) != 0)
+        return 0;
+    if (addr < 0x100000ULL)
+        return 0;
+    if (addr + len < addr)
+        return 0; /* overflow */
+    if (addr + len > WOS_VMM_IDENTITY_BYTES)
+        return 0; /* di luar identity window */
+    if (range_overlaps_usable(addr, len, mm, mm_count))
+        return 0;
+    return 1;
+}
+
+void madt_filter_devices(madt_info_t *out, const wos_memdesc_t *mm, uint64_t mm_count)
+{
+    if (out == 0)
+        return;
+
+    if (out->local_apic_address != 0 &&
+        !madt_device_addr_ok(out->local_apic_address, 4096ULL, mm, mm_count)) {
+        out->local_apic_address = 0;
+        out->address_overridden = 0;
+    }
+
+    int keep = 0;
+    for (int i = 0; i < out->ioapic_count; i++) {
+        uint64_t a = (uint64_t)out->ioapic[i].address;
+        if (!madt_device_addr_ok(a, 4096ULL, mm, mm_count))
+            continue;
+        if (keep != i)
+            out->ioapic[keep] = out->ioapic[i];
+        keep++;
+    }
+    out->ioapic_count = keep;
+}
+
 int madt_parse(madt_info_t *out, const void *table, uint32_t length)
 {
     if (out == 0)
@@ -78,20 +141,24 @@ int madt_parse(madt_info_t *out, const void *table, uint32_t length)
     out->flags = rd32(t + MADT_HEADER + 4);
 
     uint32_t off = MADT_MIN_LENGTH;
-    while (off + 2 <= length) {
+    while (off < length) {
+        /* Header entri harus lengkap (minimal type + length). */
+        if (length - off < 2)
+            return 0;
         uint8_t type = t[off];
         uint8_t elen = t[off + 1];
 
-        /* Panjang sub-entri wajib masuk akal; kalau tidak, kita tidak bisa
-         * melangkah dengan aman dan harus berhenti. */
-        if (elen < 2 || (uint32_t)off + elen > length)
+        /* Panjang sub-entri wajib masuk akal dan tidak melewati sisa tabel. */
+        if (elen < 2 || (uint32_t)elen > length - off)
             return 0;
 
         switch (type) {
         case WOS_MADT_TYPE_LAPIC:
             if (elen < 8)
                 return 0;
-            if (out->lapic_count < WOS_MADT_MAX_LAPIC) {
+            if (out->lapic_count >= WOS_MADT_MAX_LAPIC)
+                return 0; /* R2: kapasitas penuh menolak tabel, tanpa truncation */
+            {
                 madt_lapic_t *l = &out->lapic[out->lapic_count++];
                 l->processor_id = t[off + 2];
                 l->apic_id = t[off + 3];
@@ -102,7 +169,9 @@ int madt_parse(madt_info_t *out, const void *table, uint32_t length)
         case WOS_MADT_TYPE_IOAPIC:
             if (elen < 12)
                 return 0;
-            if (out->ioapic_count < WOS_MADT_MAX_IOAPIC) {
+            if (out->ioapic_count >= WOS_MADT_MAX_IOAPIC)
+                return 0; /* R2 */
+            {
                 madt_ioapic_t *io = &out->ioapic[out->ioapic_count++];
                 io->id = t[off + 2];
                 io->address = rd32(t + off + 4);
@@ -113,7 +182,9 @@ int madt_parse(madt_info_t *out, const void *table, uint32_t length)
         case WOS_MADT_TYPE_ISO:
             if (elen < 10)
                 return 0;
-            if (out->iso_count < WOS_MADT_MAX_ISO) {
+            if (out->iso_count >= WOS_MADT_MAX_ISO)
+                return 0; /* R2 */
+            {
                 madt_iso_t *s = &out->iso[out->iso_count++];
                 s->bus = t[off + 2];
                 s->source = t[off + 3];
@@ -139,6 +210,10 @@ int madt_parse(madt_info_t *out, const void *table, uint32_t length)
 
         off += elen;
     }
+
+    /* R1: tidak boleh ada sisa byte (mis. trailing 1 byte) setelah entri. */
+    if (off != length)
+        return 0;
 
     return 1;
 }

@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "wos/bootinfo.h"
+
 /*
  * Parser MADT / ACPI APIC table (N7.5a).
  *
@@ -66,6 +68,22 @@ typedef struct {
 /* 1 bila tabel valid dan selesai diparse. 0 bila signature/panjang/checksum
  * salah atau ada sub-entri dengan panjang tidak masuk akal. */
 int madt_parse(madt_info_t *out, const void *table, uint32_t length);
+
+/*
+ * N8.4.4.1 revisi (R3): validasi alamat perangkat LAPIC/IOAPIC terhadap
+ * memory map. Alamat harus selaras halaman, >= 1 MiB, seluruh rentangnya
+ * di dalam identity window, tidak overflow, dan tidak tumpang tindih dengan
+ * RAM WOS_MEM_USABLE. `mm` boleh NULL (tanpa pemeriksaan memory map).
+ */
+int madt_device_addr_ok(uint64_t addr, uint64_t len, const wos_memdesc_t *mm,
+                        uint64_t mm_count);
+
+/*
+ * Menyaring kandidat perangkat MADT: LAPIC yang tidak valid dinolkan
+ * (override dibatalkan) dan IOAPIC tidak valid dibuang dari daftar. Tidak
+ * pernah mengarang alamat pengganti.
+ */
+void madt_filter_devices(madt_info_t *out, const wos_memdesc_t *mm, uint64_t mm_count);
 
 const char *madt_polarity_name(int polarity);
 const char *madt_trigger_name(int trigger);

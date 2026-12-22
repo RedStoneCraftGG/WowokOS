@@ -96,6 +96,10 @@ ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-root.log") (vmm root: isolas
     || { cat "$CI/test-mmio-plan.log"; fail "unit test rencana MMIO gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-mmio-plan.log") (mmio plan: batas, dedupe, LAPIC/IOAPIC)"
 
+"$ROOT/build/test_spcr.exe" > "$CI/test-spcr.log" 2>&1 \
+    || { cat "$CI/test-spcr.log"; fail "unit test alur SPCR gagal"; }
+ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-spcr.log") (SPCR: interface/GAS, halaman, urutan UC)"
+
 "$ROOT/build/test_vmm_guard.exe" > "$CI/test-vmm-guard.log" 2>&1 \
     || { cat "$CI/test-vmm-guard.log"; fail "unit test guard VMM gagal"; }
 ok "$(grep -o '[0-9]* lulus, 0 gagal' "$CI/test-vmm-guard.log") (vmm guard: shared slot, range kanonik)"
@@ -244,6 +248,9 @@ grep -q "vmm_identity_kept = 1" "$NORM" || fail "identity mapping tidak dipertah
 # + tabel physmap PML4[511] PDPT[0..7]: 1 PD (PDPT[0]) + PT head/tail 4 KiB.
 grep -q "vmm_table_pages = 22" "$NORM" || fail "jumlah halaman page table tidak sesuai"
 grep -q "vmm_loader_tables_freed = 0" "$NORM" || fail "page table loader dibebaskan terlalu awal"
+grep -q "  spcr_present = 0" "$NORM" || fail "normal boot: SPCR tak terduga"
+grep -q "  spcr_fallback_com1 = 1" "$NORM" || fail "normal boot: COM1 bukan fallback"
+grep -q "  spcr_reserved_ok = 1" "$NORM" || fail "normal boot: reservasi SPCR gagal"
 old_cr3=$(grep -o 'vmm_old_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
 new_cr3=$(grep -o 'vmm_new_cr3 = 0x[0-9a-f]*' "$NORM" | awk '{print $3}')
 [ -n "$old_cr3" ] && [ -n "$new_cr3" ] || fail "CR3 tidak dilaporkan"
@@ -818,6 +825,45 @@ grep -q '^BOOTOK$' "$PICNORM" || fail "fault PIC: BOOTOK tidak muncul"
 grep -q "  apic_fallback_pic = 1" "$PICNORM" || fail "fault PIC: fallback_pic bukan 1"
 grep -q "  apic_mmio_failed = 0" "$PICNORM" || fail "fault PIC: MMIO tetap disentuh"
 ok "fault PIC: APIC gagal -> fallback PIC, tanpa akses MMIO"
+
+# ---------------------------------------------------------------- #
+# N8.4.4.1 revisi (R4-R6): seam SPCR sintetis melewati jalur nyata
+# parse -> plan -> reserve -> CR3 switch -> peta UC -> verifikasi PTE.
+step "SPCR: parse -> plan -> reserve -> switch -> peta UC -> verifikasi PTE"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_TEST_SPCR" bash "$ROOT/build.sh" \
+    > "$CI/build-spcr.log" 2>&1 \
+    || { tail -20 "$CI/build-spcr.log"; fail "build seam SPCR gagal"; }
+SPCRLOG="$CI/serial-spcr.log"
+SPCRNORM="$CI/serial-spcr.norm"
+boot "$SPCRLOG"
+spcrc=$?
+sed 's/\r$//' "$SPCRLOG" > "$SPCRNORM"
+[ "$spcrc" -eq 33 ] || fail "SPCR: exit $spcrc, bukan 33"
+grep -q '^BOOTOK$' "$SPCRNORM" || fail "SPCR: BOOTOK tidak muncul"
+grep -q "  spcr_test_offered = 1" "$SPCRNORM" || fail "SPCR: tabel sintetis ditolak"
+grep -q "  spcr_present = 1" "$SPCRNORM" || fail "SPCR: kandidat tidak tersimpan"
+grep -q "  spcr_mmio = 1" "$SPCRNORM" || fail "SPCR: bukan MMIO"
+grep -q "  spcr_base = 0x00000000fedc0000" "$SPCRNORM" || fail "SPCR: base salah"
+grep -q "  spcr_page_len = 4096" "$SPCRNORM" || fail "SPCR: page_len salah"
+grep -q "  mmio_reserved_pages = 3" "$SPCRNORM" || fail "SPCR: halaman tidak masuk rencana MMIO"
+grep -q "  spcr_reserved_ok = 1" "$SPCRNORM" || fail "SPCR: reservasi PMM gagal"
+grep -q "  spcr_state_after_activate = 4" "$SPCRNORM" || fail "SPCR: peta UC tidak terverifikasi"
+grep -q "  spcr_uc_verified = 1" "$SPCRNORM" || fail "SPCR: verifikasi PTE UC gagal"
+grep -q "  spcr_active = 0" "$SPCRNORM" || fail "SPCR: UART palsu dianggap aktif"
+grep -q "  spcr_fallback_com1 = 1" "$SPCRNORM" || fail "SPCR: COM1 bukan fallback"
+grep -q "  task_invariants = 0" "$SPCRNORM" || fail "SPCR: invarian task rusak"
+lp=$(grep -n "  spcr_present = 1" "$SPCRNORM" | head -1 | cut -d: -f1)
+lr=$(grep -n "  spcr_reserved_ok = 1" "$SPCRNORM" | head -1 | cut -d: -f1)
+ls=$(grep -n "  vmm_switched = 1" "$SPCRNORM" | head -1 | cut -d: -f1)
+la=$(grep -n "  spcr_stage_after_switch = 1" "$SPCRNORM" | head -1 | cut -d: -f1)
+lu=$(grep -n "  spcr_uc_verified = 1" "$SPCRNORM" | head -1 | cut -d: -f1)
+if [ -z "$lp" ] || [ -z "$lr" ] || [ -z "$ls" ] || [ -z "$la" ] || [ -z "$lu" ]; then
+    fail "SPCR: penanda urutan tidak lengkap"
+fi
+if [ "$lp" -lt "$lr" ] && [ "$lr" -lt "$ls" ] && [ "$ls" -lt "$la" ] && [ "$la" -lt "$lu" ]; then :; else
+    fail "SPCR: urutan parse/reserve/switch/UC salah ($lp,$lr,$ls,$la,$lu)"
+fi
+ok "SPCR: reserved sebelum CR3 switch, UC dipetakan+terverifikasi setelah switch, UART gagal -> COM1"
 
 # ---------------------------------------------------------------- #
 # N8.4.3.6: jalur gagal high_half_demo - cleanup tetap membebaskan.

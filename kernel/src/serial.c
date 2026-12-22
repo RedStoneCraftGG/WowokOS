@@ -42,6 +42,14 @@ void uart_init(wos_uart_t *u, uintptr_t base, int mmio, uint32_t baud)
     u->present = 0;
     if (base == 0)
         return;
+    if (!mmio) {
+        /* R6: port I/O 16-bit; seluruh register 0..5 harus muat. */
+        if (base > 0xFFFFu || base > 0x10000u - 6u)
+            return;
+    } else {
+        if (base > UINTPTR_MAX - 5u)
+            return; /* overflow alamat register MMIO */
+    }
     if (baud == 0 || baud > 115200)
         baud = 115200;
 

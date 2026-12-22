@@ -68,7 +68,7 @@ for f in ${WOS_EXTRA_KERNEL_CFLAGS:-}; do
     esac
 done
 
-KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm vmm_guard mmio_plan heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task process aspace sync ipc input_ipc syscall"
+KSRC="main console string fb terminal font8x16 acpi serial cpu gdt idt exception log panic ps2 scancode kbqueue input linein shell pmm mem paging vmm vmm_guard mmio_plan spcr heap kmem madt irq apic irqroute apic_hw pat timer timer_hw irq_dispatch irqres kwork idle task process aspace sync ipc input_ipc syscall"
 
 echo "== kernel (N1-N4) =="
 KOBJS=()
@@ -131,7 +131,12 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -o "$BUILD/test_acpi.exe" \
           "$ROOT/tests/test_acpi.c" \
           "$ROOT/kernel/src/acpi.c" \
-          "$ROOT/kernel/src/madt.c"
+          "$ROOT/kernel/src/madt.c" \
+          "$ROOT/kernel/src/spcr.c" \
+          "$ROOT/kernel/src/mmio_plan.c" \
+          "$ROOT/kernel/src/apic.c" \
+          "$ROOT/kernel/src/irqroute.c" \
+          "$ROOT/kernel/src/pmm.c"
     echo "   ld  test_acpi.exe"
 
     echo "== unit test host (dump exception) =="
@@ -181,9 +186,21 @@ if [ "${WOS_SKIP_TESTS:-0}" != "1" ]; then
     "${HOSTCC[@]}" -o "$BUILD/test_mmio_plan.exe" \
           "$ROOT/tests/test_mmio_plan.c" \
           "$ROOT/kernel/src/mmio_plan.c" \
+          "$ROOT/kernel/src/madt.c" \
           "$ROOT/kernel/src/apic.c" \
           "$ROOT/kernel/src/irqroute.c"
     echo "   ld  test_mmio_plan.exe"
+
+    echo "== unit test host (alur SPCR) =="
+    "${HOSTCC[@]}" -o "$BUILD/test_spcr.exe" \
+          "$ROOT/tests/test_spcr.c" \
+          "$ROOT/kernel/src/spcr.c" \
+          "$ROOT/kernel/src/mmio_plan.c" \
+          "$ROOT/kernel/src/madt.c" \
+          "$ROOT/kernel/src/apic.c" \
+          "$ROOT/kernel/src/irqroute.c" \
+          "$ROOT/kernel/src/pmm.c"
+    echo "   ld  test_spcr.exe"
 
     echo "== unit test host (address space) =="
     "${HOSTCC[@]}" -DWOS_HOST_TEST -o "$BUILD/test_aspace.exe" \

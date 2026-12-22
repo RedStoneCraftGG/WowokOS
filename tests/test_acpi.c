@@ -324,6 +324,83 @@ static uint64_t build_madt(uint8_t *buf, uint32_t *len_out)
     return (uint64_t)(uintptr_t)t;
 }
 
+/* R1/R2: builder MADT dengan jumlah entri arbitrer + trailing byte. */
+static uint64_t build_madt_counts(uint8_t *buf, int n_lapic, int n_ioapic, int n_iso,
+                                  int trailing, uint32_t *len_out)
+{
+    uint8_t *t = buf + OFF_MADT;
+    memset(t, 0, 512);
+    memcpy(t, "APIC", 4);
+    t[8] = 4;
+    put32(t + 36, 0xFEE00000u);
+    put32(t + 40, 1);
+    uint32_t len = 44;
+    for (int i = 0; i < n_lapic; i++) {
+        t[len + 0] = 0; t[len + 1] = 8; t[len + 2] = (uint8_t)i; t[len + 3] = (uint8_t)i;
+        put32(t + len + 4, 1);
+        len += 8;
+    }
+    for (int i = 0; i < n_ioapic; i++) {
+        t[len + 0] = 1; t[len + 1] = 12; t[len + 2] = (uint8_t)i; t[len + 3] = 0;
+        put32(t + len + 4, 0xFEC00000u + (uint32_t)i * 0x1000u);
+        put32(t + len + 8, 0);
+        len += 12;
+    }
+    for (int i = 0; i < n_iso; i++) {
+        t[len + 0] = 2; t[len + 1] = 10; t[len + 2] = 0; t[len + 3] = (uint8_t)i;
+        put32(t + len + 4, (uint32_t)i);
+        put16(t + len + 8, 0);
+        len += 10;
+    }
+    if (trailing) {
+        t[len] = 0xAA; /* sisa 1 byte yang tidak membentuk header entri */
+        len += 1;
+    }
+    put32(t + 4, len);
+    fix_checksum(t, len);
+    if (len_out)
+        *len_out = len;
+    return (uint64_t)(uintptr_t)t;
+}
+
+/* T1: trailing byte; T2-T4: kapasitas LAPIC/IOAPIC/ISO. */
+static void test_madt_trailing_capacity(void)
+{
+    printf("[MADT trailing byte dan kapasitas]\n");
+    uint32_t len = 0;
+    madt_info_t m;
+
+    /* T1: trailing 1 byte ditolak */
+    uint64_t t = build_madt_counts(g_buf, 1, 1, 1, 1, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 0);
+    /* trailing byte nol pun ditolak */
+    uint8_t *raw = (uint8_t *)(uintptr_t)t;
+    raw[len - 1] = 0;
+    fix_checksum(raw, len);
+    CHECK_EQ(madt_parse(&m, raw, len), 0);
+
+    /* T2: 9 LAPIC > 8 ditolak; tepat 8 diterima */
+    t = build_madt_counts(g_buf, 9, 0, 0, 0, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 0);
+    t = build_madt_counts(g_buf, 8, 0, 0, 0, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 1);
+    CHECK_EQ(m.lapic_count, 8);
+
+    /* T3: 5 IOAPIC > 4 ditolak; tepat 4 diterima */
+    t = build_madt_counts(g_buf, 0, 5, 0, 0, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 0);
+    t = build_madt_counts(g_buf, 0, 4, 0, 0, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 1);
+    CHECK_EQ(m.ioapic_count, 4);
+
+    /* T4: 17 ISO > 16 ditolak; tepat 16 diterima */
+    t = build_madt_counts(g_buf, 0, 0, 17, 0, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 0);
+    t = build_madt_counts(g_buf, 0, 0, 16, 0, &len);
+    CHECK_EQ(madt_parse(&m, (const void *)(uintptr_t)t, len), 1);
+    CHECK_EQ(m.iso_count, 16);
+}
+
 static void test_madt_ok(void)
 {
     printf("[MADT valid]\n");
@@ -513,6 +590,7 @@ int main(void)
     test_failures();
     test_no_spcr();
     test_madt_ok();
+    test_madt_trailing_capacity();
     test_madt_failures();
     test_madt_override();
     test_window_and_fallback();

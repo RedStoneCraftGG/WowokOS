@@ -30,6 +30,8 @@
 #include "wos/mem.h"
 #include "wos/paging.h"
 #include "mmio_plan.h"
+#include "spcr.h"
+#include "console_spcr.h"
 #include "wos/pmm.h"
 #include "wos/vmm.h"
 #include "wos/panic.h"
@@ -4043,8 +4045,40 @@ void kernel_main(const wos_bootinfo_t *bi)
     if ((bi->flags & WOS_BI_FLAG_ACPI) != 0)
         have_acpi = acpi_init(&acpi, bi->rsdp_phys);
 
-    /* Baru setelah kontrak valid: aktifkan SPCR dan terminal. */
+    const wos_memdesc_t *mm_desc = (const wos_memdesc_t *)(uintptr_t)bi->memmap_ptr;
+    uint64_t mm_count = bi->memmap_count;
+
+    /* Baru setelah kontrak valid: parse kandidat SPCR + terminal. UART SPCR
+     * belum diakses di sini (R4). */
     console_platform_init(bi, have_acpi ? &acpi : 0);
+#ifdef WOS_TEST_SPCR
+    {
+        /* Test seam QEMU: tabel SPCR sintetis melewati jalur validasi/flow
+         * yang sama (spcr_parse_table + mmio_range_valid). Alamat MMIO
+         * 0xFEDC0000 tidak berada di RAM usable dan tidak punya UART nyata:
+         * loopback gagal -> fallback COM1; peta UC + verifikasi PTE tetap
+         * diuji nyata. */
+        uint8_t t[68];
+        memset(t, 0, sizeof(t));
+        t[0] = 'S'; t[1] = 'P'; t[2] = 'C'; t[3] = 'R';
+        t[4] = 68; t[8] = 2;
+        t[36] = 0x00; /* 16550 compatible */
+        t[40] = 0x00; /* System Memory */
+        t[41] = 8; t[42] = 0; t[43] = 1;
+        t[44] = 0x00; t[45] = 0x00; t[46] = 0xDC; t[47] = 0xFE; /* 0xFEDC0000 */
+        t[58] = 3; /* 115200 */
+        int offered = console_spcr_offer_table(t, sizeof(t), mm_desc, mm_count);
+        kprintf_kv("spcr_test_offered", (uint64_t)offered);
+    }
+#endif
+    kprintf_kv("spcr_present", (uint64_t)console_spcr_candidate());
+    if (console_spcr_candidate()) {
+        const wos_spcr_t *sp = console_spcr_info();
+        kprintf_kv("spcr_mmio", (uint64_t)sp->mmio);
+        kprintf_kh("spcr_base", sp->base);
+        kprintf_kv("spcr_page_len", sp->page_len);
+        kprintf_kv("spcr_baud", (uint64_t)sp->baud);
+    }
 
     console_set_color(WOS_COLOR_LIGHT_CYAN, WOS_COLOR_BLACK);
     kputs("\n");
@@ -4063,6 +4097,10 @@ void kernel_main(const wos_bootinfo_t *bi)
         if (apic_tbl != 0) {
             uint32_t len = rd32u((const uint8_t *)apic_tbl + 4);
             have_madt = madt_parse(&madt, apic_tbl, len);
+            if (have_madt) {
+                /* R3: kandidat perangkat tidak boleh menunjuk RAM usable. */
+                madt_filter_devices(&madt, mm_desc, mm_count);
+            }
         }
     }
 
@@ -4079,6 +4117,12 @@ void kernel_main(const wos_bootinfo_t *bi)
     apic_pr.status = WOS_APIC_BAD_ADDRESS;
     apic_pr.phys = 0;
 #endif
+    if (apic_pr.status == WOS_APIC_OK &&
+        !madt_device_addr_ok(apic_pr.phys, 4096ULL, mm_desc, mm_count)) {
+        klog(WOS_LOG_WARN, "APIC: alamat LAPIC tidak valid terhadap memory map; fallback PIC");
+        apic_pr.status = WOS_APIC_BAD_ADDRESS;
+        apic_pr.phys = 0;
+    }
 
     mmio_page_t mmio[WOS_MMIO_PAGE_CAP];
     int mmio_n = 0;
@@ -4087,14 +4131,11 @@ void kernel_main(const wos_bootinfo_t *bi)
     if (g_cpu.max_phyaddr_valid && g_cpu.max_phyaddr >= 36u && g_cpu.max_phyaddr <= 52u)
         lapic_mask = ((1ULL << g_cpu.max_phyaddr) - 1ULL) & ~0xFFFULL;
     mmio_ok = mmio_ok && mmio_collect_lapic(mmio, &mmio_n, WOS_MMIO_PAGE_CAP, apic_msr,
-                                            lapic_mask, &apic_pr, have_madt ? &madt : 0);
+                                            lapic_mask, &apic_pr, have_madt ? &madt : 0,
+                                            mm_desc, mm_count);
     mmio_ok = mmio_ok && mmio_collect_ioapic(mmio, &mmio_n, WOS_MMIO_PAGE_CAP,
-                                             have_madt ? &madt : 0);
-    {
-        uint64_t sb = 0, sl = 0;
-        if (console_spcr_mmio_range(&sb, &sl))
-            mmio_ok = mmio_ok && mmio_add_range(mmio, &mmio_n, WOS_MMIO_PAGE_CAP, sb, sl);
-    }
+                                             have_madt ? &madt : 0, mm_desc, mm_count);
+    mmio_ok = mmio_ok && console_spcr_plan_mmio(mmio, &mmio_n, WOS_MMIO_PAGE_CAP);
     if (!mmio_ok)
         kpanic("daftar halaman MMIO penuh");
 
@@ -4123,6 +4164,8 @@ void kernel_main(const wos_bootinfo_t *bi)
             kpanic("reservasi halaman MMIO gagal");
     }
     kprintf_kv("mmio_reserved_pages", (uint64_t)mmio_n);
+    int spcr_reserved = console_spcr_reserve((pmm_t *)mem_pmm());
+    kprintf_kv("spcr_reserved_ok", (uint64_t)spcr_reserved);
     if (!mem_selftest())
         kpanic("pmm self-test gagal");
     klog(WOS_LOG_INFO, "PMM siap; self-test alokasi/free/double-free lulus");
@@ -4151,6 +4194,22 @@ void kernel_main(const wos_bootinfo_t *bi)
         kpanic("baca sah dari .text/.rodata gagal");
     klog(WOS_LOG_INFO, "CR3 berpindah; proteksi NX/WP aktif dan akses terverifikasi");
     vmm_dump(&g_vmm);
+
+    /* R4/R5: setelah CR3 final aktif -> peta UC SPCR, verifikasi PTE, baru
+     * aktivasi UART. Gagal di tahap mana pun = COM1 tetap dipakai. */
+    kprintf_kv("spcr_stage_after_switch", 1);
+    {
+        int spcr_active = console_spcr_activate((pmm_t *)mem_pmm());
+        int spcr_state = console_spcr_state();
+        kprintf_kv("spcr_state_after_activate", (uint64_t)spcr_state);
+        kprintf_kv("spcr_uc_verified", (uint64_t)(spcr_state >= SPCR_FLOW_MAPPED_UC ? 1 : 0));
+        kprintf_kv("spcr_active", (uint64_t)spcr_active);
+        kprintf_kv("spcr_fallback_com1", (uint64_t)(spcr_active ? 0 : 1));
+        if (spcr_active)
+            klog(WOS_LOG_INFO, "SPCR UART aktif setelah peta UC terverifikasi");
+        else if (console_spcr_candidate())
+            klog(WOS_LOG_WARN, "SPCR tidak diaktifkan; COM1 tetap dipakai");
+    }
 
     /* --- N7.4: kernel heap --- */
     uint64_t heap_pages = 0;
