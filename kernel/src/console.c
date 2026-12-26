@@ -103,6 +103,11 @@ int console_spcr_state(void)
     return g_spcr_flow.state;
 }
 
+int console_spcr_uc_verified(void)
+{
+    return spcr_flow_uc_verified(&g_spcr_flow);
+}
+
 const wos_spcr_t *console_spcr_info(void)
 {
     return console_spcr_candidate() ? &g_spcr_flow.spcr : 0;

@@ -105,15 +105,26 @@ void madt_filter_devices(madt_info_t *out, const wos_memdesc_t *mm, uint64_t mm_
     }
 
     int keep = 0;
+    int rejected = out->ioapic_rejected;
     for (int i = 0; i < out->ioapic_count; i++) {
         uint64_t a = (uint64_t)out->ioapic[i].address;
-        if (!madt_device_addr_ok(a, 4096ULL, mm, mm_count))
+        if (!madt_device_addr_ok(a, 4096ULL, mm, mm_count)) {
+            rejected = 1; /* ACPI-04: kandidat ditolak -> topology tidak lengkap */
             continue;
+        }
         if (keep != i)
             out->ioapic[keep] = out->ioapic[i];
         keep++;
     }
     out->ioapic_count = keep;
+    out->ioapic_rejected = rejected;
+}
+
+int madt_topology_usable(const madt_info_t *m)
+{
+    if (m == 0)
+        return 0;
+    return m->ioapic_rejected ? 0 : 1;
 }
 
 int madt_parse(madt_info_t *out, const void *table, uint32_t length)

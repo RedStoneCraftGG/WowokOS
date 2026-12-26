@@ -26,7 +26,8 @@ enum {
     SPCR_FLOW_PARSED,
     SPCR_FLOW_PLANNED,
     SPCR_FLOW_RESERVED,
-    SPCR_FLOW_MAPPED_UC,
+    SPCR_FLOW_MAPPED_UC, /* MMIO: peta UC terverifikasi lewat page table */
+    SPCR_FLOW_IO_READY,  /* System I/O: siap, TANPA klaim verifikasi UC */
     SPCR_FLOW_ACTIVE
 };
 
@@ -62,5 +63,9 @@ int spcr_flow_plan(spcr_flow_t *f, mmio_page_t *list, int *n, int cap);
 int spcr_flow_reserve(spcr_flow_t *f, pmm_t *pmm);
 int spcr_flow_map_uc(spcr_flow_t *f, const spcr_backend_t *b);
 int spcr_flow_activate(spcr_flow_t *f, const spcr_backend_t *b);
+
+/* ACPI-05: 1 hanya bila SPCR MMIO benar-benar dipetakan dan PTE UC-nya
+ * terverifikasi. System I/O selalu 0 (tidak ada PTE MMIO yang diperiksa). */
+int spcr_flow_uc_verified(const spcr_flow_t *f);
 
 #endif /* WOS_SPCR_H */

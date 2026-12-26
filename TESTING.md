@@ -2819,10 +2819,10 @@ hardware fisik, VMware, atau SMP.
 | `test_apic.exe` | 467 |
 | `test_paging.exe` | 93 |
 | `test_pmm.exe` | 562 |
-| `test_mmio_plan.exe` | 87 |
-| `test_spcr.exe` | 120 |
+| `test_mmio_plan.exe` | 103 |
+| `test_spcr.exe` | 157 |
 | 21 suite lain (N1–N8.2) | 9636 |
-| **Total** | **33 suite / 14979 assertion, 0 gagal** |
+| **Total** | **33 suite / 15032 assertion, 0 gagal** |
 
 ### Cakupan `test_syscall.c`
 
@@ -3723,6 +3723,27 @@ urutan penanda parse < reserve < switch < UC verified.
 Keterbatasan: QEMU/OVMF tidak menyediakan SPCR nyata; aktivasi UART SPCR
 yang sukses (loopback 0xAE) hanya diuji di host dengan backend UART palsu.
 Jalur paging nyata (vmm_map_mmio + walk PTE + PAT) diuji di QEMU seam.
+
+## N8.4.4.1 revisi — ACPI-04 & ACPI-05 (READY FOR AUDIT)
+
+- **ACPI-04 partial IOAPIC topology**: `madt_filter_devices()` menandai
+  `ioapic_rejected` bila ada kandidat IOAPIC MADT yang ditolak; kandidat tetap
+  dibuang dari daftar. `madt_topology_usable()` mengembalikan 0 untuk topology
+  tidak lengkap; `apic_platform_require_complete_topology()` memaksa hasil
+  `apic_platform_check()` menjadi `WOS_APIC_BAD_ADDRESS` (phys 0) sehingga
+  `apic_platform_init()` keluar ke fallback PIC sebelum menyentuh MMIO.
+- **ACPI-05 System I/O vs UC verified**: state `SPCR_FLOW_IO_READY`
+  dipisahkan dari `SPCR_FLOW_MAPPED_UC`; `spcr_flow_uc_verified()` hanya 1
+  untuk SPCR MMIO yang PTE-nya terverifikasi (state MAPPED_UC/ACTIVE) dan
+  selalu 0 untuk System I/O. Diagnostik `spcr_uc_verified` di main memakai
+  helper tersebut.
+
+Regression: `test_mmio_plan` (ACPI-04: 1 valid + 1 invalid IOAPIC → rejected,
+count 1, topology unusable, APIC dipaksa BAD_ADDRESS; all-valid tetap OK),
+`test_spcr` (ACPI-05: System I/O → IO_READY/ACTIVE dengan uc_verified 0,
+map/verify calls 0; MMIO tetap verify PTE dan uc_verified 1 hanya setelah
+sukses). QEMU seam `-DWOS_TEST_MADT_PARTIAL` (fallback PIC, ioapic_count=0,
+mmio_failed=0) dan `-DWOS_TEST_SPCR_IO` (aktif, uc_verified=0).
 
 ## Temuan yang ditunda (status N7.7.6)
 

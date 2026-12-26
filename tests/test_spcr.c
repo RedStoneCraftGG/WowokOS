@@ -247,8 +247,8 @@ static int fake_uart_init(void *ctx, uint64_t base, int mmio, uint32_t baud, int
     (void)base;
     (void)mmio;
     (void)baud;
-    if (!f->verified)
-        return 0; /* aktivasi sebelum UC verified = pelanggaran */
+    if (mmio && !f->verified)
+        return 0; /* aktivasi MMIO sebelum UC verified = pelanggaran */
     f->uart_calls++;
     if (f->fail_uart) {
         if (present)
@@ -303,6 +303,7 @@ static void test_flow_integration(void)
     uint64_t free_before = g_pmm.free_pages;
     CHECK_EQ(spcr_flow_reserve(&f, &g_pmm), 1);
     CHECK_EQ(f.state, SPCR_FLOW_RESERVED);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
     CHECK_EQ(g_pmm.free_pages, free_before); /* halaman memang reserved (bukan usable) */
     CHECK_EQ(pmm_state(&g_pmm, 0xFEDC0000ULL / WOS_PAGE_SIZE), WOS_PMM_RESERVED);
     CHECK_EQ(pmm_state(&g_pmm, 0xFEDC1000ULL / WOS_PAGE_SIZE), WOS_PMM_RESERVED);
@@ -313,6 +314,7 @@ static void test_flow_integration(void)
     fk.fail_map = 1;
     CHECK_EQ(spcr_flow_map_uc(&f, &b), 0);
     CHECK_EQ(f.state, SPCR_FLOW_RESERVED);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
     CHECK_EQ(spcr_flow_activate(&f, &b), 0);
     CHECK_EQ(fk.uart_calls, 0);
 
@@ -321,6 +323,7 @@ static void test_flow_integration(void)
     fk.fail_verify = 1;
     CHECK_EQ(spcr_flow_map_uc(&f, &b), 0);
     CHECK_EQ(f.state, SPCR_FLOW_RESERVED);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
     CHECK_EQ(spcr_flow_activate(&f, &b), 0);
     CHECK_EQ(fk.uart_calls, 0);
 
@@ -331,6 +334,7 @@ static void test_flow_integration(void)
     fk.verify_calls = 0;
     CHECK_EQ(spcr_flow_map_uc(&f, &b), 1);
     CHECK_EQ(f.state, SPCR_FLOW_MAPPED_UC);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 1);
     CHECK_EQ(fk.mapped, 1);
     CHECK_EQ(fk.verified, 1);
     CHECK_EQ(fk.last_page_base, 0xFEDC0000ULL);
@@ -404,6 +408,66 @@ static void test_flow_reserve_marks_pages(void)
     CHECK_EQ(spcr_flow_activate(&f, &b), 1);
 }
 
+
+/* ACPI-05: System I/O siap tanpa klaim verifikasi UC / PTE MMIO. */
+static void test_system_io_state(void)
+{
+    printf("[ACPI-05 SPCR System I/O bukan UC verified]\n");
+    uint8_t t[68];
+    spcr_flow_t f;
+    fake_t fk;
+    mmio_page_t l[WOS_MMIO_PAGE_CAP];
+    int n = 0;
+
+    build_spcr(t, 0x00, 1, 8, 0, 1, 0x3F8, 3);
+    CHECK_EQ(spcr_flow_parse(&f, t, sizeof(t)), 1);
+    CHECK_EQ(f.spcr.mmio, 0);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
+
+    CHECK_EQ(pmm_setup(g_mm_real, 2), 1);
+    CHECK_EQ(spcr_flow_plan(&f, l, &n, WOS_MMIO_PAGE_CAP), 1);
+    CHECK_EQ(n, 0); /* port I/O tidak menambah halaman */
+    CHECK_EQ(spcr_flow_reserve(&f, &g_pmm), 1);
+    CHECK_EQ(f.state, SPCR_FLOW_RESERVED);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
+
+    memset(&fk, 0, sizeof(fk));
+    spcr_backend_t b = { fake_map_uc, fake_verify_uc, fake_uart_init, &fk };
+
+    /* aktivasi sebelum siap ditolak */
+    CHECK_EQ(spcr_flow_activate(&f, &b), 0);
+    CHECK_EQ(fk.uart_calls, 0);
+
+    CHECK_EQ(spcr_flow_map_uc(&f, &b), 1);
+    CHECK_EQ(f.state, SPCR_FLOW_IO_READY);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
+    CHECK_EQ(fk.map_calls, 0);    /* tidak ada pemetaan MMIO */
+    CHECK_EQ(fk.verify_calls, 0); /* tidak ada verifikasi PTE */
+    CHECK_EQ(fk.uart_calls, 0);
+
+    CHECK_EQ(spcr_flow_activate(&f, &b), 1);
+    CHECK_EQ(f.state, SPCR_FLOW_ACTIVE);
+    CHECK_EQ(fk.uart_calls, 1);
+    CHECK_EQ(fk.map_calls, 0);
+    CHECK_EQ(fk.verify_calls, 0); /* aktivasi IO tidak mengklaim verify */
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
+
+    /* MMIO tetap: uc_verified hanya setelah verify berhasil */
+    build_spcr(t, 0x00, 0, 8, 0, 1, 0xFEDC0000, 3);
+    CHECK_EQ(spcr_flow_offer_table(&f, t, sizeof(t), g_mm_real, 2), 1);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
+    CHECK_EQ(pmm_setup(g_mm_real, 2), 1);
+    n = 0;
+    CHECK_EQ(spcr_flow_plan(&f, l, &n, WOS_MMIO_PAGE_CAP), 1);
+    CHECK_EQ(spcr_flow_reserve(&f, &g_pmm), 1);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 0);
+    memset(&fk, 0, sizeof(fk));
+    CHECK_EQ(spcr_flow_map_uc(&f, &b), 1);
+    CHECK_EQ(f.state, SPCR_FLOW_MAPPED_UC);
+    CHECK_EQ(spcr_flow_uc_verified(&f), 1);
+    CHECK(fk.verify_calls > 0);
+}
+
 int main(void)
 {
     printf("WowokOS Next - unit test alur SPCR\n\n");
@@ -411,6 +475,7 @@ int main(void)
     test_mmio_pages();
     test_flow_integration();
     test_flow_reserve_marks_pages();
+    test_system_io_state();
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

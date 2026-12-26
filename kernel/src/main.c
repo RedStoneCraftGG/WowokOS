@@ -4071,6 +4071,23 @@ void kernel_main(const wos_bootinfo_t *bi)
         kprintf_kv("spcr_test_offered", (uint64_t)offered);
     }
 #endif
+#ifdef WOS_TEST_SPCR_IO
+    {
+        /* Seam uji ACPI-05: SPCR System I/O 0x3F8 (COM1). Tidak ada PTE MMIO;
+         * status siap/aktif tidak boleh mengklaim UC verified. */
+        uint8_t t[68];
+        memset(t, 0, sizeof(t));
+        t[0] = 'S'; t[1] = 'P'; t[2] = 'C'; t[3] = 'R';
+        t[4] = 68; t[8] = 2;
+        t[36] = 0x00; /* 16550 compatible */
+        t[40] = 0x01; /* System I/O */
+        t[41] = 8; t[42] = 0; t[43] = 1;
+        t[44] = 0xF8; t[45] = 0x03; /* 0x3F8 */
+        t[58] = 3; /* 115200 */
+        int offered = console_spcr_offer_table(t, sizeof(t), mm_desc, mm_count);
+        kprintf_kv("spcr_io_test_offered", (uint64_t)offered);
+    }
+#endif
     kprintf_kv("spcr_present", (uint64_t)console_spcr_candidate());
     if (console_spcr_candidate()) {
         const wos_spcr_t *sp = console_spcr_info();
@@ -4100,6 +4117,19 @@ void kernel_main(const wos_bootinfo_t *bi)
             if (have_madt) {
                 /* R3: kandidat perangkat tidak boleh menunjuk RAM usable. */
                 madt_filter_devices(&madt, mm_desc, mm_count);
+#ifdef WOS_TEST_MADT_PARTIAL
+                /* Seam uji ACPI-04: satu IOAPIC valid + satu overlap RAM
+                 * usable (0x100000 ada di descriptor usable QEMU). */
+                madt.ioapic_count = 2;
+                madt.ioapic[0].address = 0xFEC00000u;
+                madt.ioapic[1].address = 0x100000u;
+                madt.ioapic_rejected = 0;
+                madt_filter_devices(&madt, mm_desc, mm_count);
+                kprintf_kv("madt_partial_test_injected", 1);
+                kprintf_kv("madt_partial_ioapic_rejected", (uint64_t)madt.ioapic_rejected);
+                kprintf_kv("madt_partial_ioapic_count", (uint64_t)madt.ioapic_count);
+                kprintf_kv("madt_topology_usable", (uint64_t)madt_topology_usable(&madt));
+#endif
             }
         }
     }
@@ -4122,6 +4152,14 @@ void kernel_main(const wos_bootinfo_t *bi)
         klog(WOS_LOG_WARN, "APIC: alamat LAPIC tidak valid terhadap memory map; fallback PIC");
         apic_pr.status = WOS_APIC_BAD_ADDRESS;
         apic_pr.phys = 0;
+    }
+    if (have_madt) {
+        /* ACPI-04: kandidat IOAPIC yang ditolak = topology tidak lengkap;
+         * jangan inisialisasi APIC dengan daftar parsial. */
+        int topo_ok = madt_topology_usable(&madt);
+        if (!topo_ok)
+            klog(WOS_LOG_WARN, "MADT: kandidat IOAPIC ditolak; topology tidak lengkap -> fallback PIC");
+        apic_platform_require_complete_topology(&apic_pr, topo_ok);
     }
 
     mmio_page_t mmio[WOS_MMIO_PAGE_CAP];
@@ -4202,7 +4240,7 @@ void kernel_main(const wos_bootinfo_t *bi)
         int spcr_active = console_spcr_activate((pmm_t *)mem_pmm());
         int spcr_state = console_spcr_state();
         kprintf_kv("spcr_state_after_activate", (uint64_t)spcr_state);
-        kprintf_kv("spcr_uc_verified", (uint64_t)(spcr_state >= SPCR_FLOW_MAPPED_UC ? 1 : 0));
+        kprintf_kv("spcr_uc_verified", (uint64_t)console_spcr_uc_verified());
         kprintf_kv("spcr_active", (uint64_t)spcr_active);
         kprintf_kv("spcr_fallback_com1", (uint64_t)(spcr_active ? 0 : 1));
         if (spcr_active)

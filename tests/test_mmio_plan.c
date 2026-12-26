@@ -281,6 +281,59 @@ static void test_memmap_overlap(void)
     CHECK(has_page(l, n, 0xFEE00000ULL));
 }
 
+
+/* ACPI-04: satu IOAPIC valid + satu tidak valid -> topology tidak lengkap,
+ * fallback PIC dipaksa sebelum APIC init (tidak ada inisialisasi parsial). */
+static void test_partial_ioapic_topology(void)
+{
+    printf("[ACPI-04 topology IOAPIC parsial -> fallback PIC]\n");
+    madt_info_t m;
+    apic_platform_result_t pr;
+
+    memset(&m, 0, sizeof(m));
+    m.ioapic_count = 2;
+    m.ioapic[0].address = 0xFEC00000u; /* valid */
+    m.ioapic[1].address = 0x200000u;   /* tidak valid: overlap RAM usable */
+    CHECK_EQ(madt_topology_usable(&m), 1); /* belum difilter */
+    madt_filter_devices(&m, g_mm, 3);
+    CHECK_EQ(m.ioapic_rejected, 1);
+    CHECK_EQ(m.ioapic_count, 1); /* kandidat tidak valid dibuang, tanpa pengganti */
+    CHECK_EQ(m.ioapic[0].address, 0xFEC00000u);
+    CHECK_EQ(madt_topology_usable(&m), 0);
+
+    /* keputusan platform: APIC OK dari MSR tetap dipaksa BAD_ADDRESS */
+    memset(&pr, 0, sizeof(pr));
+    apic_platform_check(1, 1, 0xFEE00000ULL | (1ULL << 11), 36, 1, 0, 0, &pr);
+    CHECK_EQ(pr.status, WOS_APIC_OK);
+    apic_platform_require_complete_topology(&pr, madt_topology_usable(&m));
+    CHECK_EQ(pr.status, WOS_APIC_BAD_ADDRESS);
+    CHECK_EQ(pr.phys, 0);
+
+    /* semua valid -> topology lengkap, status OK dipertahankan */
+    memset(&m, 0, sizeof(m));
+    m.ioapic_count = 2;
+    m.ioapic[0].address = 0xFEC00000u;
+    m.ioapic[1].address = 0xFEC01000u;
+    madt_filter_devices(&m, g_mm, 3);
+    CHECK_EQ(m.ioapic_rejected, 0);
+    CHECK_EQ(m.ioapic_count, 2);
+    CHECK_EQ(madt_topology_usable(&m), 1);
+    memset(&pr, 0, sizeof(pr));
+    apic_platform_check(1, 1, 0xFEE00000ULL | (1ULL << 11), 36, 1, 0, 0, &pr);
+    apic_platform_require_complete_topology(&pr, madt_topology_usable(&m));
+    CHECK_EQ(pr.status, WOS_APIC_OK);
+    CHECK_EQ(pr.phys, 0xFEE00000ULL);
+
+    /* semua tidak valid -> count 0, rejected 1, tetap fallback */
+    memset(&m, 0, sizeof(m));
+    m.ioapic_count = 1;
+    m.ioapic[0].address = 0x300000u;
+    madt_filter_devices(&m, g_mm, 3);
+    CHECK_EQ(m.ioapic_rejected, 1);
+    CHECK_EQ(m.ioapic_count, 0);
+    CHECK_EQ(madt_topology_usable(&m), 0);
+}
+
 int main(void)
 {
     printf("WowokOS Next - unit test rencana MMIO\n\n");
@@ -289,6 +342,7 @@ int main(void)
     test_lapic();
     test_ioapic();
     test_memmap_overlap();
+    test_partial_ioapic_topology();
     printf("\n%d lulus, %d gagal\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

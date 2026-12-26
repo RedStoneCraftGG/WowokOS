@@ -140,6 +140,11 @@ void apic_platform_check(int cpuid_apic, int msr_valid, uint64_t apic_base_msr,
                          uint64_t madt_addr, int madt_addr_overridden,
                          apic_platform_result_t *out);
 
+/* ACPI-04: bila topology IOAPIC dari MADT tidak lengkap, paksa hasil menjadi
+ * BAD_ADDRESS (fallback PIC) sebelum apic_platform_init menyentuh MMIO. */
+void apic_platform_require_complete_topology(apic_platform_result_t *pr,
+                                             int topology_complete);
+
 /* 1 bila alamat I/O APIC dari MADT layak dipetakan. */
 int apic_ioapic_addr_valid(uint32_t addr);
 

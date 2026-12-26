@@ -63,6 +63,10 @@ typedef struct {
     madt_iso_t iso[WOS_MADT_MAX_ISO];
     uint32_t unknown_entries;
     int address_overridden;
+    /* ACPI-04: 1 bila ada kandidat IOAPIC MADT yang ditolak validasi alamat.
+     * Topology dianggap tidak lengkap; APIC tidak boleh diinisialisasi
+     * dengan daftar IOAPIC parsial. */
+    int ioapic_rejected;
 } madt_info_t;
 
 /* 1 bila tabel valid dan selesai diparse. 0 bila signature/panjang/checksum
@@ -84,6 +88,10 @@ int madt_device_addr_ok(uint64_t addr, uint64_t len, const wos_memdesc_t *mm,
  * pernah mengarang alamat pengganti.
  */
 void madt_filter_devices(madt_info_t *out, const wos_memdesc_t *mm, uint64_t mm_count);
+
+/* ACPI-04: 1 bila topology IOAPIC dari MADT lengkap (tidak ada kandidat
+ * yang ditolak). 0 = gunakan fallback PIC, bukan topology parsial. */
+int madt_topology_usable(const madt_info_t *m);
 
 const char *madt_polarity_name(int polarity);
 const char *madt_trigger_name(int trigger);

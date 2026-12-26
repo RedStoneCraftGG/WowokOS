@@ -16,6 +16,7 @@
 
 int console_spcr_candidate(void);
 int console_spcr_state(void);
+int console_spcr_uc_verified(void);
 const wos_spcr_t *console_spcr_info(void);
 
 /* Test seam: parse tabel SPCR mentah lewat jalur validasi yang sama dengan

@@ -4040,6 +4040,15 @@ menerima MAXPHYADDR (36..52) dan menolak bit reserved/mode tidak valid.
   (PCD|PWT + PAT UC) lewat walk nyata, baru UART SPCR diaktifkan; kegagalan
   apa pun kembali ke COM1.
 
+## N8.4.4.1 revisi — ACPI-04 & ACPI-05
+
+- MADT dengan kandidat IOAPIC tidak valid dianggap topology tidak lengkap;
+  APIC tidak diinisialisasi dengan daftar parsial dan sistem memakai fallback
+  PIC tanpa menyentuh MMIO APIC.
+- Status kesiapan SPCR System I/O dipisahkan dari status verifikasi PTE UC;
+  `spcr_uc_verified` hanya 1 untuk SPCR MMIO yang PTE UC-nya benar-benar
+  terverifikasi.
+
 ## Temuan yang ditunda (status N7.7.6)
 
 | ID | Lokasi | Ringkasan | Status |

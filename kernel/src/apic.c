@@ -106,6 +106,17 @@ void apic_platform_check(int cpuid_apic, int msr_valid, uint64_t apic_base_msr,
     out->status = WOS_APIC_OK;
 }
 
+void apic_platform_require_complete_topology(apic_platform_result_t *pr,
+                                             int topology_complete)
+{
+    if (pr == 0)
+        return;
+    if (!topology_complete && pr->status == WOS_APIC_OK) {
+        pr->status = WOS_APIC_BAD_ADDRESS;
+        pr->phys = 0;
+    }
+}
+
 int apic_ioapic_addr_valid(uint32_t addr)
 {
     if (addr == 0)

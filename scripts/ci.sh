@@ -866,6 +866,53 @@ fi
 ok "SPCR: reserved sebelum CR3 switch, UC dipetakan+terverifikasi setelah switch, UART gagal -> COM1"
 
 # ---------------------------------------------------------------- #
+# ACPI-05: SPCR System I/O siap/aktif tanpa klaim UC verified.
+step "SPCR System I/O: aktif tanpa klaim UC verified"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_TEST_SPCR_IO" bash "$ROOT/build.sh" \
+    > "$CI/build-spcr-io.log" 2>&1 \
+    || { tail -20 "$CI/build-spcr-io.log"; fail "build seam SPCR I/O gagal"; }
+SPIOLOG="$CI/serial-spcr-io.log"
+SPIONORM="$CI/serial-spcr-io.norm"
+boot "$SPIOLOG"
+spiorc=$?
+sed 's/\r$//' "$SPIOLOG" > "$SPIONORM"
+[ "$spiorc" -eq 33 ] || fail "SPCR I/O: exit $spiorc, bukan 33"
+grep -q '^BOOTOK$' "$SPIONORM" || fail "SPCR I/O: BOOTOK tidak muncul"
+grep -q "  spcr_io_test_offered = 1" "$SPIONORM" || fail "SPCR I/O: tabel ditolak"
+grep -q "  spcr_present = 1" "$SPIONORM" || fail "SPCR I/O: kandidat tidak tersimpan"
+grep -q "  spcr_mmio = 0" "$SPIONORM" || fail "SPCR I/O: bukan port I/O"
+grep -q "  spcr_state_after_activate = 6" "$SPIONORM" || fail "SPCR I/O: tidak ACTIVE"
+grep -q "  spcr_uc_verified = 0" "$SPIONORM" || fail "SPCR I/O: mengklaim UC verified"
+grep -q "  spcr_active = 1" "$SPIONORM" || fail "SPCR I/O: UART tidak aktif"
+grep -q "  spcr_fallback_com1 = 0" "$SPIONORM" || fail "SPCR I/O: fallback COM1 tak terduga"
+grep -q "  task_invariants = 0" "$SPIONORM" || fail "SPCR I/O: invarian task rusak"
+ok "SPCR I/O: aktif di port 0x3F8, state ACTIVE, uc_verified=0 (tidak mengklaim PTE MMIO)"
+
+# ---------------------------------------------------------------- #
+# ACPI-04: MADT parsial (1 IOAPIC valid + 1 overlap RAM usable).
+step "MADT parsial: IOAPIC ditolak -> topology tidak lengkap -> fallback PIC"
+WOS_EXTRA_KERNEL_CFLAGS="-DWOS_TEST_MADT_PARTIAL" bash "$ROOT/build.sh" \
+    > "$CI/build-madt-partial.log" 2>&1 \
+    || { tail -20 "$CI/build-madt-partial.log"; fail "build seam MADT parsial gagal"; }
+MPLOG="$CI/serial-madt-partial.log"
+MPNORM="$CI/serial-madt-partial.norm"
+boot "$MPLOG"
+mprc=$?
+sed 's/\r$//' "$MPLOG" > "$MPNORM"
+[ "$mprc" -eq 33 ] || fail "MADT parsial: exit $mprc, bukan 33"
+grep -q '^BOOTOK$' "$MPNORM" || fail "MADT parsial: BOOTOK tidak muncul"
+grep -q "  madt_partial_test_injected = 1" "$MPNORM" || fail "MADT parsial: injeksi tidak jalan"
+grep -q "  madt_partial_ioapic_rejected = 1" "$MPNORM" || fail "MADT parsial: kandidat tidak ditolak"
+grep -q "  madt_partial_ioapic_count = 1" "$MPNORM" || fail "MADT parsial: kandidat tidak valid masih tersisa"
+grep -q "  madt_topology_usable = 0" "$MPNORM" || fail "MADT parsial: topology dianggap lengkap"
+grep -q "  apic_fallback_pic = 1" "$MPNORM" || fail "MADT parsial: fallback PIC tidak aktif"
+grep -q "  apic_ioapic_count = 0" "$MPNORM" || fail "MADT parsial: APIC init topology parsial"
+grep -q "  apic_mmio_failed = 0" "$MPNORM" || fail "MADT parsial: MMIO APIC disentuh"
+grep -q "  apic_status = alamat-tidak-valid" "$MPNORM" || fail "MADT parsial: status APIC bukan BAD_ADDRESS"
+grep -q "  task_invariants = 0" "$MPNORM" || fail "MADT parsial: invarian task rusak"
+ok "MADT parsial: IOAPIC tidak valid dibuang, topology ditolak, APIC tidak init, fallback PIC tanpa MMIO"
+
+# ---------------------------------------------------------------- #
 # N8.4.3.6: jalur gagal high_half_demo - cleanup tetap membebaskan.
 for hf in "ROOT:aspace_root_of gagal" "DATA:pmm_alloc gagal" "MAP:mapping gagal" "PREUNMAP:pemeriksaan sebelum unmap gagal" "UNMAP:unmap gagal"; do
     hfk="${hf%%:*}"

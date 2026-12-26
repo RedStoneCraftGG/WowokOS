@@ -175,21 +175,41 @@ int spcr_flow_map_uc(spcr_flow_t *f, const spcr_backend_t *b)
             return 0;
         if (!b->verify_uc(b->ctx, f->spcr.page_base, f->spcr.page_len))
             return 0;
+        f->state = SPCR_FLOW_MAPPED_UC;
+        return 1;
     }
-    f->state = SPCR_FLOW_MAPPED_UC;
+    /* ACPI-05: System I/O tidak memakai pemetaan MMIO UC. Status siap
+     * dipisahkan; tidak ada map/verify yang diklaim. */
+    f->state = SPCR_FLOW_IO_READY;
     return 1;
+}
+
+int spcr_flow_uc_verified(const spcr_flow_t *f)
+{
+    if (f == 0 || !f->spcr.mmio)
+        return 0;
+    if (f->state == SPCR_FLOW_MAPPED_UC || f->state == SPCR_FLOW_ACTIVE)
+        return 1;
+    return 0;
 }
 
 int spcr_flow_activate(spcr_flow_t *f, const spcr_backend_t *b)
 {
-    /* T12: aktivasi UART ditolak bila UC mapping belum terverifikasi. */
-    if (f == 0 || f->state != SPCR_FLOW_MAPPED_UC)
+    /* T12: aktivasi UART ditolak bila kesiapan/UC verification belum ada. */
+    if (f == 0)
+        return 0;
+    if (f->state != SPCR_FLOW_MAPPED_UC && f->state != SPCR_FLOW_IO_READY)
         return 0;
     if (b == 0 || b->uart_init == 0)
         return 0;
-    if (f->spcr.mmio && b->verify_uc != 0) {
-        if (!b->verify_uc(b->ctx, f->spcr.page_base, f->spcr.page_len))
+    if (f->spcr.mmio) {
+        /* MMIO wajib masih MAPPED_UC dan verifikasi PTE diulang. */
+        if (f->state != SPCR_FLOW_MAPPED_UC)
             return 0;
+        if (b->verify_uc != 0) {
+            if (!b->verify_uc(b->ctx, f->spcr.page_base, f->spcr.page_len))
+                return 0;
+        }
     }
     int present = 0;
     if (!b->uart_init(b->ctx, f->spcr.base, f->spcr.mmio, f->spcr.baud, &present))
